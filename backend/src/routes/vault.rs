@@ -66,7 +66,10 @@ mod inline_batches;
 mod inline_uploads;
 #[path = "vault_metadata_paging.rs"]
 mod metadata_paging;
+#[path = "vault_move.rs"]
+mod move_node;
 pub use inline_uploads::publish_inline_uploads;
+pub use move_node::move_node;
 
 const OWNED_METADATA_PLANS_QUERY: &str = "
     WITH requested AS (
@@ -10156,6 +10159,20 @@ mod tests {
             .prepare(metadata_paging::SHARED_IDENTITY_QUERY)
             .await
             .expect("shared metadata batch query should prepare");
+        for (query, name) in [
+            (move_node::MOVE_DESTINATION_QUERY, "move destination"),
+            (
+                move_node::MOVE_DESTINATION_ANCESTRY_QUERY,
+                "move destination ancestry",
+            ),
+            (move_node::MOVE_SUBTREE_DEPTH_QUERY, "move subtree depth"),
+            (move_node::MOVE_SHARE_COVERAGE_QUERY, "move share coverage"),
+        ] {
+            client
+                .prepare(query)
+                .await
+                .unwrap_or_else(|failure| panic!("{name} query should prepare: {failure}"));
+        }
     }
 
     #[actix_web::test]

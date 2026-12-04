@@ -183,6 +183,7 @@ AI agents such as Claude Code and Claude Desktop can work with your vault throug
 | `read_file`                             | Read text, or see PNG, JPEG, GIF and WebP images                           |
 | `download_file`, `upload`               | Move files or whole folders between the vault and this computer            |
 | `write_file`, `create_folder`, `rename` | Create and change items; replacing a file needs `overwrite`                |
+| `move`                                  | Move a file or folder into another folder                                  |
 | `move_to_trash`, `restore_from_trash`   | Trash and restore; nothing is deleted permanently                          |
 
 ```bash
