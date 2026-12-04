@@ -19,6 +19,7 @@ import {
   getVaultMetadataPlans,
   mutateFileTree,
 } from "@/features/vault/vault-api";
+import { moveVaultNode } from "@/features/vault/vault-move";
 import {
   getItemNameError,
   normalizeItemName,
@@ -676,6 +677,51 @@ export class VaultOperations {
     const parentPath =
       node.path === null ? null : path.posix.dirname(node.path);
     return { from: node.name, to: name, path: joinVaultPath(parentPath, name) };
+  }
+
+  async move(
+    connection: Connection,
+    target: Target,
+    destination: Target,
+    signal?: AbortSignal,
+  ): Promise<{ from: string; to: string | null }> {
+    const node = await this.resolve(connection, target, signal);
+    if (!node.id) throw new Error("The root folder cannot be moved.");
+    const folder = await this.resolve(connection, destination, signal);
+    if (folder.type !== "folder") {
+      throw new Error(`${folder.path ?? folder.name} is not a folder.`);
+    }
+    if (folder.id === node.parentId) {
+      throw new Error(`${node.name} is already in that folder.`);
+    }
+    if (folder.id === node.id) {
+      throw new Error("A folder cannot be moved into itself.");
+    }
+    const siblings = await this.session.list(connection, {
+      folderId: folder.id,
+      signal,
+      maxEntries: 100_000,
+    });
+    if (siblings.entries.some((entry) => entry.name === node.name)) {
+      throw new Error(
+        `Something named “${node.name}” already exists in that folder.`,
+      );
+    }
+    await moveVaultNode(
+      {
+        client: connection.client,
+        csrfToken: connection.csrfToken,
+        openNode: (nodeId, plan, nodeSignal) =>
+          this.session.openNode(connection, nodeId, plan, nodeSignal),
+      },
+      node.id,
+      folder.id,
+      signal,
+    );
+    return {
+      from: node.path ?? node.name,
+      to: joinVaultPath(folder.path ?? siblings.path, node.name),
+    };
   }
 
   async moveToTrash(

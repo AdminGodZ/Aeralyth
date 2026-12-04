@@ -99,7 +99,7 @@ export async function renameVaultNode(
   }
 }
 
-function requiredParentId(error: unknown): string | null {
+export function requiredParentId(error: unknown): string | null {
   if (
     !(error instanceof VaultWorkerError) ||
     error.code !== "PARENT_KEY_REQUIRED"
@@ -111,7 +111,7 @@ function requiredParentId(error: unknown): string | null {
   return parentId || null;
 }
 
-function isStaleHead(error: unknown): boolean {
+export function isStaleHead(error: unknown): boolean {
   return (
     error instanceof VaultApiError &&
     error.status === 409 &&

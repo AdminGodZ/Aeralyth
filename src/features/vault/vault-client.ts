@@ -14,6 +14,7 @@ import type {
   VaultEncryptionInput,
   VaultEncryptionStart,
   VaultMetadataOpenResult,
+  VaultMoveInput,
   VaultOpenPlanResult,
   VaultRecoveryResult,
   VaultRenameInput,
@@ -358,6 +359,13 @@ export class VaultCryptoClient {
     ).result;
   }
 
+  async moveNode(input: VaultMoveInput): Promise<VaultRenameResult> {
+    return expectResult(
+      await this.send({ type: "moveNode", input }),
+      "moveNode",
+    ).result;
+  }
+
   async clearShareContextCache(cacheKey: string): Promise<void> {
     expectResult(
       await this.send({ type: "clearShareContextCache", cacheKey }),
@@ -668,6 +676,7 @@ function isExpectedResult(
     case "openPlan":
       return isObject(result) && isObject(result.manifest);
     case "renameNode":
+    case "moveNode":
       return (
         isObject(result) &&
         isObject(result.record) &&
