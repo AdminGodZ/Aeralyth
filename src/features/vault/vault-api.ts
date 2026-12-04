@@ -672,6 +672,31 @@ export function publishVaultRecord(
   );
 }
 
+/**
+ * Publishes a node's next record under the parent its owner wrapper names,
+ * moving the node there. The server accepts it only on top of the head it
+ * was built from.
+ */
+export function publishVaultMove(
+  csrfToken: string,
+  nodeId: string,
+  record: VaultNodeRecord,
+  signal?: AbortSignal,
+): Promise<VaultPublishResponse> {
+  const payload = encodeNodePublication([], record);
+  return runVaultUploadControl(
+    () =>
+      vaultBinaryMutation(
+        `/api/vault/nodes/${encodeURIComponent(nodeId)}/move`,
+        csrfToken,
+        payload,
+        signal,
+      ),
+    signal,
+    vaultPublishSlots,
+  );
+}
+
 export type VaultInlineUploadResult =
   | { published: VaultPublishResponse; failed?: undefined }
   | { published?: undefined; failed: { status: number; message: string } };

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { decodeBootstrap } from "@/features/vault/cbor";
+import { decodeBootstrap, decodeWrapper } from "@/features/vault/cbor";
 import {
   concatBytes,
   sha256,
@@ -310,6 +310,160 @@ describe("renaming an encrypted node", () => {
       send({
         type: "renameNode",
         input: { plan: { ...plan, share: {} }, name: "other.txt" },
+      }),
+    ).rejects.toMatchObject({ code: "NOT_OWNER" });
+  }, 60_000);
+});
+
+describe("moving an encrypted node", () => {
+  it("re-wraps the node key under the destination and keeps its content", async () => {
+    const source = await encryptNode({
+      parentId: null,
+      entryType: "folder",
+      name: "Inbox",
+    });
+    const destination = await encryptNode({
+      parentId: null,
+      entryType: "folder",
+      name: "Archive",
+    });
+    const content = new TextEncoder().encode("quarterly numbers");
+    const file = await encryptNode({
+      parentId: source.complete.nodeId,
+      entryType: "file",
+      name: "report.csv",
+      mimeType: "text/csv",
+      plaintext: content,
+    });
+
+    const moved = await send<VaultRenameResult>({
+      type: "moveNode",
+      input: {
+        plan: await planFor(file.complete, "file", file.complete.record),
+        parentId: destination.complete.nodeId,
+      },
+    });
+
+    expect(moved.recordVersion).toBe(2);
+    expect(moved.manifest.name).toBe("report.csv");
+    expect(moved.manifest.parentId).toBe(destination.complete.nodeId);
+    const [wrapper] = moved.record.wrappers.map((bytes) =>
+      decodeWrapper(bytes),
+    );
+    expect(wrapper.kind).toBe(2);
+    expect(wrapper.parentNodeId).toBe(destination.complete.nodeId);
+
+    // After a fresh unlock only the destination's key opens the file.
+    await relock();
+    const movedPlan = await planFor(file.complete, "file", moved.record);
+    await expect(
+      send<VaultOpenPlanResult>({ type: "openPlan", plan: movedPlan }),
+    ).rejects.toMatchObject({ code: "PARENT_KEY_REQUIRED" });
+    await send<VaultOpenPlanResult>({
+      type: "openPlan",
+      plan: await planFor(source.complete, "folder", source.complete.record),
+    });
+    await expect(
+      send<VaultOpenPlanResult>({ type: "openPlan", plan: movedPlan }),
+    ).rejects.toMatchObject({ code: "PARENT_KEY_REQUIRED" });
+    await send<VaultOpenPlanResult>({
+      type: "openPlan",
+      plan: await planFor(
+        destination.complete,
+        "folder",
+        destination.complete.record,
+      ),
+    });
+    const decrypted = await decryptAll(movedPlan, file.ciphertext);
+    expect(decrypted.name).toBe("report.csv");
+    expect(decrypted.bytes).toEqual(content);
+  }, 60_000);
+
+  it("moves a folder without touching its children, and back to the top level", async () => {
+    const outer = await encryptNode({
+      parentId: null,
+      entryType: "folder",
+      name: "Projects",
+    });
+    const inner = await encryptNode({
+      parentId: null,
+      entryType: "folder",
+      name: "Website",
+    });
+    const child = await encryptNode({
+      parentId: inner.complete.nodeId,
+      entryType: "file",
+      name: "index.html",
+      plaintext: new TextEncoder().encode("<h1>Hi</h1>"),
+    });
+
+    const intoOuter = await send<VaultRenameResult>({
+      type: "moveNode",
+      input: {
+        plan: await planFor(inner.complete, "folder", inner.complete.record),
+        parentId: outer.complete.nodeId,
+      },
+    });
+    await relock();
+    await send({
+      type: "openPlan",
+      plan: await planFor(outer.complete, "folder", outer.complete.record),
+    });
+    const innerPlan = await planFor(inner.complete, "folder", intoOuter.record);
+    expect(
+      (await send<VaultOpenPlanResult>({ type: "openPlan", plan: innerPlan }))
+        .manifest.name,
+    ).toBe("Website");
+    // The child's wrapper is untouched; the moved folder's own key opens it.
+    const childPlan = await planFor(
+      child.complete,
+      "file",
+      child.complete.record,
+    );
+    expect(
+      new TextDecoder().decode(
+        (await decryptAll(childPlan, child.ciphertext)).bytes,
+      ),
+    ).toBe("<h1>Hi</h1>");
+
+    const toTop = await send<VaultRenameResult>({
+      type: "moveNode",
+      input: { plan: innerPlan, parentId: null },
+    });
+    expect(toTop.recordVersion).toBe(3);
+    expect(decodeWrapper(toTop.record.wrappers[0]).kind).toBe(1);
+    await relock();
+    expect(
+      (
+        await send<VaultOpenPlanResult>({
+          type: "openPlan",
+          plan: await planFor(inner.complete, "folder", toTop.record),
+        })
+      ).manifest.parentId,
+    ).toBeNull();
+  }, 60_000);
+
+  it("rejects moving a folder into itself and a shared plan", async () => {
+    const folder = await encryptNode({
+      parentId: null,
+      entryType: "folder",
+      name: "Loop",
+    });
+    const plan = await planFor(
+      folder.complete,
+      "folder",
+      folder.complete.record,
+    );
+    await expect(
+      send({
+        type: "moveNode",
+        input: { plan, parentId: folder.complete.nodeId },
+      }),
+    ).rejects.toThrow("A folder cannot be moved into itself.");
+    await expect(
+      send({
+        type: "moveNode",
+        input: { plan: { ...plan, share: {} }, parentId: null },
       }),
     ).rejects.toMatchObject({ code: "NOT_OWNER" });
   }, 60_000);

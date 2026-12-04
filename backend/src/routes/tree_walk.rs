@@ -236,6 +236,7 @@ mod tests {
             ("files", include_str!("files.rs")),
             ("share_links", include_str!("share_links.rs")),
             ("vault", include_str!("vault.rs")),
+            ("vault_move", include_str!("vault_move.rs")),
         ] {
             let normalized = source.to_ascii_lowercase();
             assert!(

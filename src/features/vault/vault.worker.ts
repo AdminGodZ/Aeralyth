@@ -89,6 +89,7 @@ import type {
   VaultEncryptionInput,
   VaultEncryptionStart,
   VaultMetadataOpenResult,
+  VaultMoveInput,
   VaultOpenPlanResult,
   VaultPasswordRewrapResult,
   VaultRecoveryResult,
@@ -433,6 +434,13 @@ async function dispatch(
         result: {
           type: "renameNode",
           result: await renameNode(request.input),
+        },
+      };
+    case "moveNode":
+      return {
+        result: {
+          type: "moveNode",
+          result: await moveNode(request.input),
         },
       };
     case "clearShareContextCache":
@@ -3567,14 +3575,34 @@ function nullableEqualBytes(
  * and the stored content remain valid; only the manifest is re-encrypted and
  * the owner wrapper re-sealed for the new record version.
  */
-async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
-  const sessionGeneration = vaultSessionGeneration;
-  const activeIdentity = requireIdentity();
-  const { plan } = input;
-  if (plan.share) {
+function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
+  if (input.plan.share) {
     throw vaultError("NOT_OWNER", "Only the owner can rename this item.");
   }
-  const name = normalizeName(input.name);
+  return reviseOwnerRecord(input.plan, { name: normalizeName(input.name) });
+}
+
+/**
+ * Builds a node's next record under another parent folder. The node key is
+ * unwrapped with the current parent's key (or the root key) and wrapped again
+ * with the destination's, so descendants and content stay valid untouched.
+ */
+function moveNode(input: VaultMoveInput): Promise<VaultRenameResult> {
+  if (input.plan.share) {
+    throw vaultError("NOT_OWNER", "Only the owner can move this item.");
+  }
+  if (input.parentId === input.plan.nodeId) {
+    throw new Error("A folder cannot be moved into itself.");
+  }
+  return reviseOwnerRecord(input.plan, { parentId: input.parentId });
+}
+
+async function reviseOwnerRecord(
+  plan: VaultMetadataPlan,
+  changes: { name?: string; parentId?: string | null },
+): Promise<VaultRenameResult> {
+  const sessionGeneration = vaultSessionGeneration;
+  const activeIdentity = requireIdentity();
   const opened = await openAndVerifyPlanSingleFlight(plan);
   const nodeKey = opened.nodeKey ?? nodeKeys.get(plan.nodeId) ?? null;
   if (!nodeKey) throw new Error("The owner node key is unavailable.");
@@ -3592,7 +3620,13 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
   }
 
   const recordVersion = plan.recordVersion + 1;
+  const currentParentId =
+    ownerWrapper.kind === 2 ? ownerWrapper.parentNodeId : null;
+  const nextParentId =
+    changes.parentId === undefined ? currentParentId : changes.parentId;
+  const nextKind: 1 | 2 = nextParentId ? 2 : 1;
   const purpose = nodeWrapperPurpose(ownerWrapper.kind, plan.nodeId);
+  const nextPurpose = nodeWrapperPurpose(nextKind, plan.nodeId);
   const wrapperId = randomBytes(16);
   let nodeMaterial: Uint8Array | null = null;
   let wrapperCiphertext: Uint8Array | null = null;
@@ -3605,6 +3639,10 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
     ownerWrapper.kind === 2 && ownerWrapper.parentNodeId
       ? pinNodeKey(ownerWrapper.parentNodeId)
       : null;
+  const nextParentLease =
+    nextParentId && nextParentId !== currentParentId
+      ? pinNodeKey(nextParentId)
+      : null;
   try {
     const wrappingKey =
       ownerWrapper.kind === 1 ? requireRootKey() : (parentLease?.value ?? null);
@@ -3612,6 +3650,18 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
       throw vaultError(
         "PARENT_KEY_REQUIRED",
         `Unlock the parent folder first:${ownerWrapper.parentNodeId ?? ""}`,
+      );
+    }
+    const nextWrappingKey =
+      nextParentId === currentParentId
+        ? wrappingKey
+        : nextKind === 1
+          ? requireRootKey()
+          : (nextParentLease?.value ?? null);
+    if (!nextWrappingKey) {
+      throw vaultError(
+        "PARENT_KEY_REQUIRED",
+        `Unlock the destination folder first:${nextParentId ?? ""}`,
       );
     }
     nodeMaterial = await decryptDerivedRecord(
@@ -3626,9 +3676,9 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
       throw new Error("The node key has an invalid length.");
     }
     wrapperCiphertext = await encryptDerivedRecord(
-      wrappingKey,
+      nextWrappingKey,
       wrapperId,
-      purpose,
+      nextPurpose,
       toBase64Url(wrapperId),
       recordVersion,
       nodeMaterial,
@@ -3636,12 +3686,18 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
     assertVaultSession(sessionGeneration);
     wrapperBytes = encodeWrapper({
       ...ownerWrapper,
+      kind: nextKind,
+      parentNodeId: nextParentId,
       wrapperId,
       recordVersion,
       ciphertext: wrapperCiphertext,
     });
 
-    const manifest: VaultManifest = { ...opened.manifest, name };
+    const manifest: VaultManifest = {
+      ...opened.manifest,
+      name: changes.name ?? opened.manifest.name,
+      parentId: nextParentId,
+    };
     manifestPlaintext = encodeManifest(manifest);
     manifestAad = encodeRecordAad("manifest", plan.nodeId, recordVersion);
     const manifestKey = await deriveAesKey(
@@ -3701,6 +3757,7 @@ async function renameNode(input: VaultRenameInput): Promise<VaultRenameResult> {
     };
   } finally {
     parentLease?.release();
+    nextParentLease?.release();
     wipe(nodeMaterial, wrapperCiphertext, manifestPlaintext, manifestAad);
     if (!completed) wipe(wrapperId, wrapperBytes, encryptedManifest);
   }

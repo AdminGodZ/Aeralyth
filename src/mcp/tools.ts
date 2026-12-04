@@ -439,6 +439,64 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
         ),
     },
     {
+      name: "move",
+      title: "Move",
+      description:
+        "Move a file or folder (with everything in it) into another folder. Give the destination folder as destination (a vault path, “/” for the top level) or destination_id. Moving into or out of a shared folder is not supported yet.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          destination: {
+            type: "string",
+            description: "Absolute vault path of the destination folder.",
+          },
+          destination_id: {
+            type: "string",
+            description: "Id of the destination folder.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      handler: (args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const target = targetOf(args);
+            if (!target.path && !target.id) {
+              throw new Error("Name the item to move with path or id.");
+            }
+            const destination: Target = {
+              ...(typeof args.destination === "string"
+                ? { path: args.destination }
+                : {}),
+              ...(typeof args.destination_id === "string"
+                ? { id: args.destination_id }
+                : {}),
+            };
+            if (!destination.path && !destination.id) {
+              throw new Error(
+                "Name the destination folder with destination or destination_id.",
+              );
+            }
+            const moved = await operations.move(
+              connection,
+              target,
+              destination,
+              signal,
+            );
+            return text(`Moved ${moved.from} to ${moved.to ?? "the folder"}.`);
+          },
+          { repeatable: false },
+        ),
+    },
+    {
       name: "move_to_trash",
       title: "Move to trash",
       description:

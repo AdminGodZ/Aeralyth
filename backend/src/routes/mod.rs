@@ -210,6 +210,7 @@ pub fn configure(config: &mut web::ServiceConfig) {
                             web::post().to(vault::metadata_plans),
                         )
                         .route("/nodes/{id}/records", web::post().to(vault::publish_record))
+                        .route("/nodes/{id}/move", web::post().to(vault::move_node))
                         .route(
                             "/nodes/download-plans",
                             web::post().to(vault::download_plans),
@@ -287,6 +288,7 @@ mod hierarchy_query_tests {
             ("files", include_str!("files.rs")),
             ("share_links", include_str!("share_links.rs")),
             ("vault", include_str!("vault.rs")),
+            ("vault_move", include_str!("vault_move.rs")),
         ] {
             let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
             let mut remainder = production_source;

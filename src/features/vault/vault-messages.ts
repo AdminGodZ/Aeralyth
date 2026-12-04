@@ -124,6 +124,11 @@ export type VaultWorkerRequest =
     }
   | {
       id: number;
+      type: "moveNode";
+      input: VaultMoveInput;
+    }
+  | {
+      id: number;
       type: "clearShareContextCache";
       cacheKey: string;
     }
@@ -203,6 +208,12 @@ export type VaultEncryptionComplete = {
 export type VaultRenameInput = {
   plan: VaultMetadataPlan;
   name: string;
+};
+
+/** Moves a node under `parentId`, or to the top level when it is null. */
+export type VaultMoveInput = {
+  plan: VaultMetadataPlan;
+  parentId: string | null;
 };
 
 /**
@@ -357,6 +368,7 @@ export type VaultWorkerResult =
   | { type: "abortEncryption" }
   | { type: "createShareDirectory"; result: VaultShareDirectoryResult }
   | { type: "renameNode"; result: VaultRenameResult }
+  | { type: "moveNode"; result: VaultRenameResult }
   | { type: "clearShareContextCache" }
   | { type: "startDecryption"; result: VaultDecryptionStart }
   | { type: "decryptChunk"; result: VaultDecryptedChunk }

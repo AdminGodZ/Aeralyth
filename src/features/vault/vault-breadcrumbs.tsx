@@ -11,6 +11,11 @@ import type {
   VaultMetadataReference,
 } from "@/features/vault/protocol";
 import {
+  dispatchMoveDrop,
+  isMoveDrag,
+  readMoveDrag,
+} from "@/features/vault/vault-move-drag";
+import {
   getVaultNamePresentation,
   type VaultNameResolution,
 } from "@/features/vault/vault-name-presentation";
@@ -38,6 +43,34 @@ export function VaultBreadcrumbs({
   basePath?: "/files" | "/shared";
 }) {
   const vault = useVault();
+  // The folder a dragged item hovers, keyed "" for the top level.
+  const [dropKey, setDropKey] = useState<string | null>(null);
+  const dropProps = (destinationId: string | null) => {
+    if (basePath !== "/files") return {};
+    const key = destinationId ?? "";
+    return {
+      "data-drop-target": dropKey === key || undefined,
+      onDragEnter: (event: React.DragEvent) => {
+        if (!isMoveDrag(event.dataTransfer)) return;
+        event.preventDefault();
+        setDropKey(key);
+      },
+      onDragOver: (event: React.DragEvent) => {
+        if (!isMoveDrag(event.dataTransfer)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      },
+      onDragLeave: () =>
+        setDropKey((current) => (current === key ? null : current)),
+      onDrop: (event: React.DragEvent) => {
+        setDropKey(null);
+        const ids = readMoveDrag(event.dataTransfer);
+        if (!ids) return;
+        event.preventDefault();
+        dispatchMoveDrop({ ids, destinationId });
+      },
+    };
+  };
   const [resolutionState, setResolutionState] =
     useState<BreadcrumbResolutionState>({
       source: null,
@@ -155,8 +188,13 @@ export function VaultBreadcrumbs({
 
   return (
     <nav className="flex min-w-0 items-center gap-1" aria-label="Folder path">
-      <Button asChild variant="ghost" size="sm" className="shrink-0">
-        <Link href={{ pathname: basePath, query }}>
+      <Button
+        asChild
+        variant="ghost"
+        size="sm"
+        className="shrink-0 data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40"
+      >
+        <Link href={{ pathname: basePath, query }} {...dropProps(null)}>
           <Folder className="size-4" aria-hidden="true" />
           Files
         </Link>
@@ -196,7 +234,8 @@ export function VaultBreadcrumbs({
                   pathname: basePath,
                   query: { folder: breadcrumb.id, ...query },
                 }}
-                className="max-w-52 truncate text-muted-foreground transition-colors hover:text-foreground"
+                className="max-w-52 truncate rounded-sm px-1 text-muted-foreground transition-colors hover:text-foreground data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:text-foreground data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40"
+                {...dropProps(breadcrumb.id)}
               >
                 {label}
               </Link>

@@ -252,6 +252,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       "create_folder",
       "download_file",
       "list_folder",
+      "move",
       "move_to_trash",
       "read_file",
       "rename",
@@ -368,6 +369,54 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       expect(
         await mcp.failure("read_file", { path: "/Projects/Alpha/notes.md" }),
       ).toMatch(/Nothing named “notes\.md”/);
+
+      expect(
+        await mcp.text("move", {
+          path: "/Projects/Alpha/readme.md",
+          destination: "/Projects/site",
+        }),
+      ).toBe("Moved /Projects/Alpha/readme.md to /Projects/site/readme.md.");
+      expect(
+        await mcp.text("read_file", { path: "/Projects/site/readme.md" }),
+      ).toContain("Second version");
+      expect(
+        await mcp.text("list_folder", { path: "/Projects/Alpha" }),
+      ).not.toContain("readme.md");
+
+      // A moved folder keeps its children readable: their keys are wrapped
+      // by the folder's own key, which does not change.
+      await mcp.text("move", {
+        path: "/Projects/site/assets",
+        destination: "/",
+      });
+      expect(await mcp.text("list_folder", { path: "/assets" })).toContain(
+        "large.bin",
+      );
+      expect(
+        await mcp.failure("move", {
+          path: "/Projects",
+          destination: "/Projects/site",
+        }),
+      ).toMatch(/own subfolders/);
+      expect(
+        await mcp.failure("move", {
+          path: "/assets",
+          destination: "/",
+        }),
+      ).toMatch(/already in that folder/);
+      await mcp.text("move", {
+        path: "/assets",
+        destination: "/Projects/site",
+      });
+      expect(
+        await mcp.text("download_file", {
+          path: "/Projects/site/assets/large.bin",
+          destination: downloads,
+        }),
+      ).toMatch(/^Saved/);
+      expect(sha256(await readFile(path.join(downloads, "large.bin")))).toBe(
+        sha256(large),
+      );
 
       expect(
         await mcp.text("move_to_trash", { path: "/Projects/Alpha" }),

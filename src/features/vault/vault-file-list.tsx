@@ -9,6 +9,7 @@ import {
   FileArchive,
   FileText,
   Folder,
+  FolderInput,
   ImageIcon,
   Link2,
   ListFilter,
@@ -42,6 +43,7 @@ import { applyFileListOverlay } from "@/features/realtime/file-list-overlay";
 import { useRealtimeMutation } from "@/features/realtime/realtime-provider";
 import { downloadEncryptedFile } from "@/features/vault/encrypted-download";
 import { ImagePreviewDialog } from "@/features/vault/image-preview-dialog";
+import { MoveDialog } from "@/features/vault/move-dialog";
 import type {
   VaultMetadataPlan,
   VaultMetadataReference,
@@ -53,6 +55,7 @@ import {
   mutateFileTree,
   mutateFileTrees,
 } from "@/features/vault/vault-api";
+import { listFolderContents } from "@/features/vault/vault-folder-listing";
 import { removeEncryptedSelections } from "@/features/vault/vault-list-selection";
 import type { VaultMetadataOpenResult } from "@/features/vault/vault-messages";
 import {
@@ -60,6 +63,14 @@ import {
   recordVaultMetadataPerformance,
   vaultPerformanceNow,
 } from "@/features/vault/vault-metadata-performance";
+import { moveVaultNode } from "@/features/vault/vault-move";
+import {
+  isMoveDrag,
+  MOVE_DROP_EVENT,
+  type MoveDropDetail,
+  readMoveDrag,
+  writeMoveDrag,
+} from "@/features/vault/vault-move-drag";
 import {
   getVaultNamePresentation,
   type VaultNamePresentation,
@@ -212,6 +223,11 @@ function useVaultFileListController({
   const [shareEntry, setShareEntry] = useState<ResolvedEntry | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [renameEntry, setRenameEntry] = useState<ResolvedEntry | null>(null);
+  const [moveTargets, setMoveTargets] = useState<ResolvedEntry[] | null>(null);
+  const [moveError, setMoveError] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  // Ids being dragged; drag data itself is unreadable until the drop.
+  const draggingIdsRef = useRef<Set<string> | null>(null);
 
   // localEntries is an optimistic overlay; server refreshes replace its base.
   // react-doctor-disable-next-line react-doctor/no-mirror-prop-effect
@@ -250,6 +266,7 @@ function useVaultFileListController({
       setRenameEntry((current) =>
         current?.e2eeState === "encrypted" ? null : current,
       );
+      setMoveTargets(null);
     };
     window.addEventListener(VAULT_LOCKING_EVENT, cancelForLock);
     return () => window.removeEventListener(VAULT_LOCKING_EVENT, cancelForLock);
@@ -699,6 +716,161 @@ function useVaultFileListController({
     }
   }
 
+  /**
+   * Moves encrypted items into `destinationId` (null for the top level). The
+   * items leave the folder at once; any that fail come back with the reason.
+   * The returned promise rejects with that reason so the dialog can show it.
+   */
+  async function moveEntries(
+    targets: ResolvedEntry[],
+    destinationId: string | null,
+  ): Promise<void> {
+    const movable = targets.filter(
+      (entry) =>
+        isMovable(entry, sectionKey) &&
+        entry.parentId !== destinationId &&
+        entry.id !== destinationId,
+    );
+    if (movable.length === 0 || mutationBusyRef.current) return;
+    if (!vault.client || vault.state !== "unlocked") {
+      vault.requestUnlock();
+      throw new Error("Unlock the vault to move encrypted items.");
+    }
+    const { client } = vault;
+    mutationBusyRef.current = true;
+    setMutationBusy(true);
+    setMoveError(null);
+    const endRealtimeMutation = beginRealtimeMutation();
+    const leavesListing = sectionKey === "files";
+    const failed: ResolvedEntry[] = [];
+    let reason: string | null = null;
+    try {
+      // Names are encrypted, so only this browser can spot a clash.
+      const destination = await listFolderContents(
+        destinationId,
+        vault.resolveMetadata,
+      );
+      const taken = new Set(
+        destination.entries.map((entry) => entry.name.toLocaleLowerCase()),
+      );
+      const clash = movable.find((entry) =>
+        taken.has(entry.name.toLocaleLowerCase()),
+      );
+      if (clash) {
+        throw new Error(
+          `An item named “${clash.name}” is already in that folder.`,
+        );
+      }
+      const movedIds = new Set(movable.map((entry) => entry.id));
+      if (leavesListing) {
+        for (const entryId of movedIds) optimisticRemoved.current.add(entryId);
+        setLocalEntries((current) =>
+          current.filter((entry) => !movedIds.has(entry.id)),
+        );
+      }
+      setSelectedIds((current) => {
+        const next = new Set(current);
+        for (const entryId of movedIds) next.delete(entryId);
+        return next;
+      });
+      for (const entry of movable) {
+        try {
+          // The server serializes an owner's moves; one at a time keeps every
+          // failure attributable to its item.
+          // react-doctor-disable-next-line react-doctor/async-await-in-loop
+          await moveVaultNode(
+            { client, csrfToken, openNode: vault.openNode },
+            entry.id,
+            destinationId,
+          );
+        } catch (failure) {
+          failed.push(entry);
+          reason ??=
+            failure instanceof Error && failure.message
+              ? failure.message
+              : null;
+        }
+      }
+    } finally {
+      mutationBusyRef.current = false;
+      setMutationBusy(false);
+      endRealtimeMutation();
+    }
+    if (failed.length === 0) return;
+    if (leavesListing) {
+      for (const entry of failed) optimisticRemoved.current.delete(entry.id);
+      setLocalEntries((current) => [
+        ...current,
+        ...failed.filter(
+          (entry) => !current.some((candidate) => candidate.id === entry.id),
+        ),
+      ]);
+    }
+    throw new Error(
+      failed.length === 1
+        ? (reason ?? "The item could not be moved.")
+        : `${failed.length} items could not be moved.${reason ? ` ${reason}` : ""}`,
+    );
+  }
+
+  function moveByDrop(ids: readonly string[], destinationId: string | null) {
+    draggingIdsRef.current = null;
+    setDropTargetId(null);
+    const wanted = new Set(ids);
+    const targets = displayed.filter((entry) => wanted.has(entry.id));
+    moveEntries(targets, destinationId).catch((failure: unknown) => {
+      setMoveError(
+        failure instanceof Error && failure.message
+          ? failure.message
+          : "The items could not be moved.",
+      );
+    });
+  }
+
+  // The folder path above the list hands its drops over through an event.
+  const moveByDropRef = useRef(moveByDrop);
+  moveByDropRef.current = moveByDrop;
+  useEffect(() => {
+    const onDrop = (event: Event) => {
+      const { ids, destinationId } = (event as CustomEvent<MoveDropDetail>)
+        .detail;
+      moveByDropRef.current(ids, destinationId);
+    };
+    window.addEventListener(MOVE_DROP_EVENT, onDrop);
+    return () => window.removeEventListener(MOVE_DROP_EVENT, onDrop);
+  }, []);
+
+  function startDrag(entry: ResolvedEntry, dataTransfer: DataTransfer): void {
+    const ids =
+      selectedIds.has(entry.id) && selectedIds.size > 1
+        ? displayed
+            .filter(
+              (candidate) =>
+                selectedIds.has(candidate.id) &&
+                isMovable(candidate, sectionKey),
+            )
+            .map((candidate) => candidate.id)
+        : [entry.id];
+    draggingIdsRef.current = new Set(ids);
+    writeMoveDrag(dataTransfer, ids);
+  }
+
+  function endDrag(): void {
+    draggingIdsRef.current = null;
+    setDropTargetId(null);
+  }
+
+  /** Whether a drag over this folder row can drop into it. */
+  function acceptsDrop(folder: ResolvedEntry, dataTransfer: DataTransfer) {
+    return (
+      isMoveDrag(dataTransfer) &&
+      folder.entryType === "folder" &&
+      folder.resolved &&
+      folder.e2eeState === "encrypted" &&
+      !draggingIdsRef.current?.has(folder.id)
+    );
+  }
+
   async function download(entry: ResolvedEntry): Promise<void> {
     if (entry.entryType === "folder") {
       if (!entry.resolved || !beginDownload(entry.id)) return;
@@ -869,6 +1041,17 @@ function useVaultFileListController({
       onRename: rename,
       onRenameEntryChange: setRenameEntry,
       renameEntry,
+      moveTargets,
+      moveError,
+      onMoveTargetsChange: setMoveTargets,
+      onMove: moveEntries,
+      dropTargetId,
+      onDragStart: startDrag,
+      onDragEnd: endDrag,
+      onDropTargetChange: setDropTargetId,
+      acceptsDrop,
+      onDropMove: moveByDrop,
+      currentFolderId,
       sectionKey,
       selectedIds,
       shareEntry,
@@ -908,6 +1091,17 @@ function VaultFileListView({
   renameEntry,
   onRenameEntryChange,
   onRename,
+  moveTargets,
+  moveError,
+  onMoveTargetsChange,
+  onMove,
+  dropTargetId,
+  onDragStart,
+  onDragEnd,
+  onDropTargetChange,
+  acceptsDrop,
+  onDropMove,
+  currentFolderId,
 }: {
   onAllDisplayedSelectedChange(value: boolean): void;
   sort: FileSort;
@@ -938,6 +1132,17 @@ function VaultFileListView({
   renameEntry: ResolvedEntry | null;
   onRenameEntryChange(entry: ResolvedEntry | null): void;
   onRename(entry: ResolvedEntry, name: string): Promise<void>;
+  moveTargets: ResolvedEntry[] | null;
+  moveError: string | null;
+  onMoveTargetsChange(entries: ResolvedEntry[] | null): void;
+  onMove(entries: ResolvedEntry[], destinationId: string | null): Promise<void>;
+  dropTargetId: string | null;
+  onDragStart(entry: ResolvedEntry, dataTransfer: DataTransfer): void;
+  onDragEnd(): void;
+  onDropTargetChange(entryId: string | null): void;
+  acceptsDrop(folder: ResolvedEntry, dataTransfer: DataTransfer): boolean;
+  onDropMove(ids: readonly string[], destinationId: string | null): void;
+  currentFolderId: string | null;
 }) {
   const previewableImages = displayed.filter((entry) =>
     isPreviewableImage(entry, sectionKey),
@@ -1010,6 +1215,21 @@ function VaultFileListView({
                 >
                   <Pencil className="size-4" aria-hidden="true" />
                   <span className={selectionActionLabel}>Rename</span>
+                </Button>
+              ) : null}
+              {!isTrash &&
+              !isShared &&
+              selectedEntries.length > 0 &&
+              selectedEntries.every((entry) => isMovable(entry, sectionKey)) ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutationBusy}
+                  onClick={() => onMoveTargetsChange(selectedEntries)}
+                >
+                  <FolderInput className="size-4" aria-hidden="true" />
+                  <span className={selectionActionLabel}>Move</span>
                 </Button>
               ) : null}
               {!isTrash && !isShared && singleSelectedEntry ? (
@@ -1143,6 +1363,11 @@ function VaultFileListView({
           {deleteError}
         </p>
       ) : null}
+      {moveError ? (
+        <p role="alert" className="border-b px-4 py-2 text-sm text-destructive">
+          {moveError}
+        </p>
+      ) : null}
       {pendingCount > 0 ? (
         <p role="status" className="sr-only">
           Decrypting details for {pendingCount}{" "}
@@ -1184,6 +1409,32 @@ function VaultFileListView({
             onRename={
               isRenamable(entry) ? () => onRenameEntryChange(entry) : undefined
             }
+            onMove={
+              isMovable(entry, sectionKey)
+                ? () => onMoveTargetsChange([entry])
+                : undefined
+            }
+            drag={
+              sectionKey === "files" && isMovable(entry, sectionKey)
+                ? {
+                    onStart: (dataTransfer) => onDragStart(entry, dataTransfer),
+                    onEnd: onDragEnd,
+                  }
+                : undefined
+            }
+            drop={
+              sectionKey === "files" && entry.entryType === "folder"
+                ? {
+                    active: dropTargetId === entry.id,
+                    accepts: (dataTransfer) => acceptsDrop(entry, dataTransfer),
+                    onEnter: () => onDropTargetChange(entry.id),
+                    onLeave: () => {
+                      if (dropTargetId === entry.id) onDropTargetChange(null);
+                    },
+                    onDrop: (ids) => onDropMove(ids, entry.id),
+                  }
+                : undefined
+            }
             onPreview={
               isPreviewableImage(entry, sectionKey)
                 ? () => onPreviewIdChange(entry.id)
@@ -1202,6 +1453,26 @@ function VaultFileListView({
           )}
           onRename={(name) => onRename(renameEntry, name)}
           onClose={() => onRenameEntryChange(null)}
+        />
+      ) : null}
+      {moveTargets ? (
+        <MoveDialog
+          items={moveTargets.map((entry) => ({
+            id: entry.id,
+            name: entry.name,
+            entryType: entry.entryType,
+            parentId: entry.parentId,
+          }))}
+          startFolderId={
+            moveTargets.every(
+              (entry) => entry.parentId === moveTargets[0].parentId,
+            )
+              ? moveTargets[0].parentId
+              : currentFolderId
+          }
+          resolveMetadata={vault.resolveMetadata}
+          onMove={(destinationId) => onMove(moveTargets, destinationId)}
+          onClose={() => onMoveTargetsChange(null)}
         />
       ) : null}
       {previewId ? (
@@ -1297,7 +1568,10 @@ function VaultFileRow({
   onSelectedChange,
   onShare,
   onRename,
+  onMove,
   onPreview,
+  drag,
+  drop,
 }: {
   entry: ResolvedEntry;
   sectionKey: string;
@@ -1316,6 +1590,18 @@ function VaultFileRow({
   onRename?(): void;
   /** Present for image files that open in the preview on click. */
   onPreview?(): void;
+  /** Present for items the current user can move. */
+  onMove?(): void;
+  /** Present for rows that can be dragged into a folder. */
+  drag?: { onStart(dataTransfer: DataTransfer): void; onEnd(): void };
+  /** Present for folder rows that take dragged items. */
+  drop?: {
+    active: boolean;
+    accepts(dataTransfer: DataTransfer): boolean;
+    onEnter(): void;
+    onLeave(): void;
+    onDrop(ids: string[]): void;
+  };
 }) {
   const isTrash = sectionKey === "trash";
   const isShared = sectionKey === "shared";
@@ -1330,11 +1616,61 @@ function VaultFileRow({
         : entry.updatedAt;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: dragging is a pointer shortcut; "Move to…" in the actions menu is the accessible path.
     <div
       data-selected={selected || undefined}
+      data-drop-target={drop?.active || undefined}
       data-metadata-status={entry.metadataStatus}
       aria-busy={pending || undefined}
-      className="grid gap-3 px-4 py-3 text-sm transition-colors data-[selected=true]:bg-primary/5 md:min-h-16 md:grid-cols-[2rem_minmax(12rem,1fr)_7rem_7rem_9rem_6rem] md:items-center"
+      draggable={drag ? true : undefined}
+      onDragStart={
+        drag
+          ? (event) => {
+              // Links and buttons inside the row start their own drags.
+              drag.onStart(event.dataTransfer);
+            }
+          : undefined
+      }
+      onDragEnd={drag?.onEnd}
+      onDragEnter={
+        drop
+          ? (event) => {
+              if (!drop.accepts(event.dataTransfer)) return;
+              event.preventDefault();
+              drop.onEnter();
+            }
+          : undefined
+      }
+      onDragOver={
+        drop
+          ? (event) => {
+              if (!drop.accepts(event.dataTransfer)) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+            }
+          : undefined
+      }
+      onDragLeave={
+        drop
+          ? (event) => {
+              const next = event.relatedTarget;
+              if (next instanceof Node && event.currentTarget.contains(next))
+                return;
+              drop.onLeave();
+            }
+          : undefined
+      }
+      onDrop={
+        drop
+          ? (event) => {
+              const ids = readMoveDrag(event.dataTransfer);
+              if (!ids || !drop.accepts(event.dataTransfer)) return;
+              event.preventDefault();
+              drop.onDrop(ids);
+            }
+          : undefined
+      }
+      className="grid gap-3 px-4 py-3 text-sm transition-colors data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40 data-[drop-target=true]:ring-inset data-[selected=true]:bg-primary/5 md:min-h-16 md:grid-cols-[2rem_minmax(12rem,1fr)_7rem_7rem_9rem_6rem] md:items-center"
     >
       <span className="flex items-center justify-center">
         <Checkbox
@@ -1524,6 +1860,15 @@ function VaultFileRow({
                         Rename
                       </DropdownMenuItem>
                     ) : null}
+                    {onMove ? (
+                      <DropdownMenuItem
+                        disabled={mutationBusy}
+                        onSelect={onMove}
+                      >
+                        <FolderInput className="size-4" aria-hidden="true" />
+                        Move to…
+                      </DropdownMenuItem>
+                    ) : null}
                     <DropdownMenuItem onSelect={onFavorite}>
                       <Star
                         className={
@@ -1597,6 +1942,17 @@ function isRenamable(entry: ResolvedEntry): boolean {
   return (
     entry.resolved &&
     (entry.e2eeState === "encrypted" || entry.e2eeState === "legacy")
+  );
+}
+
+/** Encrypted items in the owner's own views can move between folders. */
+function isMovable(entry: ResolvedEntry, sectionKey: string): boolean {
+  return (
+    entry.resolved &&
+    entry.e2eeState === "encrypted" &&
+    (sectionKey === "files" ||
+      sectionKey === "recent" ||
+      sectionKey === "favorites")
   );
 }
 
