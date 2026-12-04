@@ -29,7 +29,9 @@ export function proxy(request: NextRequest) {
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    "frame-src 'none'",
+    // Decrypted PDFs open in the browser's viewer from a blob URL. Blob
+    // documents inherit this policy, so they still cannot run scripts.
+    "frame-src blob:",
     "frame-ancestors 'none'",
     "manifest-src 'self'",
     ...(!isDevelopment ? ["upgrade-insecure-requests"] : []),
