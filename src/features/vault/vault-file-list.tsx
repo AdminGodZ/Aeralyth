@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   ChevronsUpDown,
+  Copy,
   Download,
   Ellipsis,
   FileArchive,
@@ -41,8 +42,18 @@ import {
 } from "@/features/files/download-progress-panel";
 import { applyFileListOverlay } from "@/features/realtime/file-list-overlay";
 import { useRealtimeMutation } from "@/features/realtime/realtime-provider";
+import {
+  clipboardWriteSupported,
+  copyFileToClipboard,
+  copyKindOf,
+} from "@/features/vault/copy-to-clipboard";
 import { downloadEncryptedFile } from "@/features/vault/encrypted-download";
-import { ImagePreviewDialog } from "@/features/vault/image-preview-dialog";
+import {
+  type PreviewKind,
+  previewKindOf,
+  readFileForPreview,
+} from "@/features/vault/file-preview";
+import { FilePreviewDialog } from "@/features/vault/file-preview-dialog";
 import { MoveDialog } from "@/features/vault/move-dialog";
 import type {
   VaultMetadataPlan,
@@ -113,6 +124,10 @@ function preloadShareDialog(entry: FileEntry) {
 type ResolvedEntry = FileEntry & {
   resolved: boolean;
   metadataStatus: VaultNamePresentation["status"];
+  /** The decrypted media type, when the manifest names one. */
+  mimeType: string | null;
+  /** How the file opens in the browser, or null when it only downloads. */
+  previewKind: PreviewKind | null;
 };
 
 type ResolvedMetadata =
@@ -120,6 +135,7 @@ type ResolvedMetadata =
       status: "ready";
       name: string;
       kind: string;
+      mimeType: string | null;
       sizeBytes: number;
       sourceRecordHash: string;
     }
@@ -225,6 +241,11 @@ function useVaultFileListController({
   const [renameEntry, setRenameEntry] = useState<ResolvedEntry | null>(null);
   const [moveTargets, setMoveTargets] = useState<ResolvedEntry[] | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
+  const [copyNotice, setCopyNotice] = useState<{
+    tone: "status" | "alert";
+    text: string;
+  } | null>(null);
+  const copyNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   // Ids being dragged; drag data itself is unreadable until the drop.
   const draggingIdsRef = useRef<Set<string> | null>(null);
@@ -419,6 +440,9 @@ function useVaultFileListController({
           ...entry,
           resolved: true,
           metadataStatus: "ready" as const,
+          mimeType: null,
+          previewKind:
+            entry.entryType === "file" ? previewKindOf(entry.name, null) : null,
         };
       }
 
@@ -467,6 +491,12 @@ function useVaultFileListController({
             : entry.sizeBytes,
         resolved: presentation.status === "ready",
         metadataStatus: presentation.status,
+        mimeType:
+          currentMetadata?.status === "ready" ? currentMetadata.mimeType : null,
+        previewKind:
+          entry.entryType === "file" && currentMetadata?.status === "ready"
+            ? previewKindOf(currentMetadata.name, currentMetadata.mimeType)
+            : null,
       };
     });
     return values.sort((left, right) => {
@@ -871,6 +901,90 @@ function useVaultFileListController({
     );
   }
 
+  /**
+   * Copies an image or text file to the computer's clipboard. It runs inside
+   * the click or key press, so the clipboard write starts while the file is
+   * still being read and decrypted.
+   */
+  function copyEntry(entry: ResolvedEntry): void {
+    const kind = copyKindOf(entry.previewKind, entry.sizeBytes);
+    if (!kind || !isCopyable(entry, sectionKey)) return;
+    if (entry.e2eeState === "encrypted" && vault.state !== "unlocked") {
+      vault.requestUnlock();
+      return;
+    }
+    const showNotice = (notice: { tone: "status" | "alert"; text: string }) => {
+      if (copyNoticeTimerRef.current) clearTimeout(copyNoticeTimerRef.current);
+      setCopyNotice(notice);
+      copyNoticeTimerRef.current = setTimeout(() => setCopyNotice(null), 4000);
+    };
+    showNotice({ tone: "status", text: `Copying “${entry.name}”…` });
+    const blob = readFileForPreview(entry, vault).then((read) => read.blob);
+    copyFileToClipboard(kind, blob).then(
+      () =>
+        showNotice({
+          tone: "status",
+          text:
+            kind === "image"
+              ? `Copied “${entry.name}”. Paste it into any app.`
+              : `Copied the text of “${entry.name}”.`,
+        }),
+      (failure: unknown) =>
+        showNotice({
+          tone: "alert",
+          text:
+            failure instanceof Error && failure.message
+              ? failure.message
+              : "The file could not be copied.",
+        }),
+    );
+  }
+
+  useEffect(
+    () => () => {
+      if (copyNoticeTimerRef.current) clearTimeout(copyNoticeTimerRef.current);
+    },
+    [],
+  );
+
+  // Cmd/Ctrl+C copies the one selected image or text file, as pasting
+  // uploads one. Text selections, fields and open dialogs keep the shortcut.
+  const copyShortcutRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  copyShortcutRef.current = (event) => {
+    if (
+      event.key.toLowerCase() !== "c" ||
+      !(event.metaKey || event.ctrlKey) ||
+      event.shiftKey ||
+      event.altKey ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      (target.isContentEditable ||
+        target.closest("input, textarea, select, [role='dialog']"))
+    ) {
+      return;
+    }
+    if (document.querySelector("[role='dialog']")) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    const selected = displayed.filter((entry) => selectedIds.has(entry.id));
+    if (selected.length !== 1) return;
+    const [entry] = selected;
+    if (!copyKindOf(entry.previewKind, entry.sizeBytes)) return;
+    if (!isCopyable(entry, sectionKey)) return;
+    event.preventDefault();
+    copyEntry(entry);
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => copyShortcutRef.current(event);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   async function download(entry: ResolvedEntry): Promise<void> {
     if (entry.entryType === "folder") {
       if (!entry.resolved || !beginDownload(entry.id)) return;
@@ -1043,6 +1157,8 @@ function useVaultFileListController({
       renameEntry,
       moveTargets,
       moveError,
+      copyNotice,
+      onCopy: copyEntry,
       onMoveTargetsChange: setMoveTargets,
       onMove: moveEntries,
       dropTargetId,
@@ -1093,6 +1209,8 @@ function VaultFileListView({
   onRename,
   moveTargets,
   moveError,
+  copyNotice,
+  onCopy,
   onMoveTargetsChange,
   onMove,
   dropTargetId,
@@ -1134,6 +1252,8 @@ function VaultFileListView({
   onRename(entry: ResolvedEntry, name: string): Promise<void>;
   moveTargets: ResolvedEntry[] | null;
   moveError: string | null;
+  copyNotice: { tone: "status" | "alert"; text: string } | null;
+  onCopy(entry: ResolvedEntry): void;
   onMoveTargetsChange(entries: ResolvedEntry[] | null): void;
   onMove(entries: ResolvedEntry[], destinationId: string | null): Promise<void>;
   dropTargetId: string | null;
@@ -1144,8 +1264,8 @@ function VaultFileListView({
   onDropMove(ids: readonly string[], destinationId: string | null): void;
   currentFolderId: string | null;
 }) {
-  const previewableImages = displayed.filter((entry) =>
-    isPreviewableImage(entry, sectionKey),
+  const previewable = displayed.filter((entry) =>
+    isPreviewable(entry, sectionKey),
   );
   const selectedEntries: ResolvedEntry[] = [];
   let selectableCount = 0;
@@ -1368,6 +1488,19 @@ function VaultFileListView({
           {moveError}
         </p>
       ) : null}
+      {copyNotice ? (
+        <p
+          role={copyNotice.tone}
+          className={cn(
+            "border-b px-4 py-2 text-sm",
+            copyNotice.tone === "alert"
+              ? "text-destructive"
+              : "text-muted-foreground",
+          )}
+        >
+          {copyNotice.text}
+        </p>
+      ) : null}
       {pendingCount > 0 ? (
         <p role="status" className="sr-only">
           Decrypting details for {pendingCount}{" "}
@@ -1436,8 +1569,14 @@ function VaultFileListView({
                 : undefined
             }
             onPreview={
-              isPreviewableImage(entry, sectionKey)
+              isPreviewable(entry, sectionKey)
                 ? () => onPreviewIdChange(entry.id)
+                : undefined
+            }
+            onCopy={
+              isCopyable(entry, sectionKey) &&
+              copyKindOf(entry.previewKind, entry.sizeBytes)
+                ? () => onCopy(entry)
                 : undefined
             }
           />
@@ -1476,14 +1615,16 @@ function VaultFileListView({
         />
       ) : null}
       {previewId ? (
-        <ImagePreviewDialog
-          entries={previewableImages}
+        <FilePreviewDialog
+          entries={previewable.flatMap((entry) =>
+            entry.previewKind ? [{ ...entry, kind: entry.previewKind }] : [],
+          )}
           activeId={previewId}
           downloading={downloadId === previewId}
           onActiveIdChange={onPreviewIdChange}
           onClose={() => onPreviewIdChange(null)}
           onDownload={(target) => {
-            const entry = previewableImages.find(
+            const entry = previewable.find(
               (candidate) => candidate.id === target.id,
             );
             if (entry) void onDownload(entry);
@@ -1570,6 +1711,7 @@ function VaultFileRow({
   onRename,
   onMove,
   onPreview,
+  onCopy,
   drag,
   drop,
 }: {
@@ -1592,6 +1734,8 @@ function VaultFileRow({
   onPreview?(): void;
   /** Present for items the current user can move. */
   onMove?(): void;
+  /** Present for image and text files that can go on the clipboard. */
+  onCopy?(): void;
   /** Present for rows that can be dragged into a folder. */
   drag?: { onStart(dataTransfer: DataTransfer): void; onEnd(): void };
   /** Present for folder rows that take dragged items. */
@@ -1837,6 +1981,12 @@ function VaultFileRow({
                     </a>
                   </DropdownMenuItem>
                 )}
+                {onCopy ? (
+                  <DropdownMenuItem onSelect={onCopy}>
+                    <Copy className="size-4" aria-hidden="true" />
+                    {entry.previewKind === "image" ? "Copy image" : "Copy text"}
+                  </DropdownMenuItem>
+                ) : null}
                 {!isShared ? (
                   <>
                     <DropdownMenuItem
@@ -1956,14 +2106,19 @@ function isMovable(entry: ResolvedEntry, sectionKey: string): boolean {
   );
 }
 
-function isPreviewableImage(entry: ResolvedEntry, sectionKey: string): boolean {
+function isPreviewable(entry: ResolvedEntry, sectionKey: string): boolean {
   return (
     sectionKey !== "trash" &&
     entry.entryType === "file" &&
     entry.resolved &&
-    entry.kind === "Image" &&
+    entry.previewKind !== null &&
     (entry.e2eeState === "encrypted" || entry.e2eeState === "legacy")
   );
+}
+
+/** Files that can be read for the clipboard; the kind check is separate. */
+function isCopyable(entry: ResolvedEntry, sectionKey: string): boolean {
+  return isPreviewable(entry, sectionKey) && clipboardWriteSupported();
 }
 
 function getIcon(entry: FileEntry) {
@@ -2085,6 +2240,7 @@ function metadataFromResult(result: VaultMetadataOpenResult): ResolvedMetadata {
           result.manifest.entryType === "folder"
             ? "Folder"
             : fileKind(result.manifest.name, result.manifest.mimeType),
+        mimeType: result.manifest.mimeType,
         sizeBytes: result.manifest.plaintextBytes,
         sourceRecordHash: result.recordHash,
       }
