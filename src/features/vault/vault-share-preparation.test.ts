@@ -72,7 +72,7 @@ describe("vault share preparation", () => {
     expect(worker).toContain("wrapperHashes.push(...hashes)");
     expect(worker).toContain("onWrapperChunk({");
     expect(worker).toContain("wrappers: [],");
-    expect(dialog).toContain("Preparing encrypted wrappers");
+    expect(dialog).toContain("Encrypting keys for the link");
     expect(worker).toContain("MAX_SHARE_PREPARATION_CONCURRENCY = 4");
     expect(dialog).toContain("getVaultSharePreparationPlans(");
     expect(dialog).not.toContain("await vault.openNode(node.nodeId)");
