@@ -167,6 +167,44 @@ describe("Railway production deployment", () => {
     expect(lock).toContain(" 403");
   });
 
+  it("serves built scripts and styles compressed ahead of time", () => {
+    const dockerfile = read("Dockerfile");
+    // Compression has to follow the build that names the files.
+    expect(dockerfile).toContain(
+      "npm run build && node scripts/precompress-static.mjs",
+    );
+    expect(dockerfile).toContain(
+      "ln -s /app/frontend/.next/static /app/static-root/_next/static",
+    );
+
+    // Caddy 2.10.1 through 2.11.0 answer a precompressed file with 206
+    // Partial Content, which a CDN does not cache.
+    const [, major, minor, patch] =
+      /FROM caddy:(\d+)\.(\d+)\.(\d+)-alpine/u.exec(dockerfile)?.map(Number) ??
+      [];
+    expect(major * 1_000_000 + minor * 1_000 + patch).toBeGreaterThanOrEqual(
+      2_011_001,
+    );
+
+    const caddyfile = read("deployment/Caddyfile");
+    const built = caddyfile.slice(
+      caddyfile.indexOf("@builtAsset {"),
+      caddyfile.indexOf("@api path"),
+    );
+    expect(built).toContain("@builtAsset {");
+    // Only files on disk are taken from Next, which still answers the rest.
+    expect(built).toContain("path_regexp ^/_next/static/.+\\.(css|js)$");
+    expect(built).toContain("root /app/static-root");
+    expect(built).toContain("handle @builtAsset {");
+    expect(built).toContain("precompressed br gzip");
+    expect(built).toContain(
+      'header Cache-Control "public, max-age=31536000, immutable"',
+    );
+    expect(
+      caddyfile.split("handle /workers/*")[1]?.split("@builtAsset {")[0],
+    ).toContain("precompressed br gzip");
+  });
+
   it("serves content-named browser workers with immutable caching", () => {
     const caddyfile = read("deployment/Caddyfile");
     expect(caddyfile).toContain("handle /workers/*");

@@ -16,7 +16,7 @@ const retained = (await readdir(resolve(root, "deployment/worker-assets")))
 for (const archived of retained) {
   const name = archived.slice(0, -3);
   const expectedHash = name.split(".")[1];
-  for (const encoding of ["identity", "gzip"]) {
+  for (const encoding of ["identity", "gzip", "br"]) {
     const response = await fetch(new URL(`/workers/${name}`, origin), {
       headers: { "Accept-Encoding": encoding },
       cache: "no-store",
@@ -35,8 +35,8 @@ for (const archived of retained) {
       createHash("sha256").update(bytes).digest("hex"),
       expectedHash,
     );
-    if (encoding === "gzip" && bytes.length > 1024) {
-      assert.equal(response.headers.get("content-encoding"), "gzip");
+    if (encoding !== "identity" && bytes.length > 1024) {
+      assert.equal(response.headers.get("content-encoding"), encoding);
     }
   }
 }
@@ -47,5 +47,5 @@ assert.equal(missing.status, 404);
 assert.equal(missing.headers.get("cache-control"), "no-store");
 assert.equal(missing.headers.get("cdn-cache-control"), null);
 console.log(
-  `Verified ${retained.length} current/retained assets over HTTP with exact hashes, gzip, immutable success caching, and uncached missing-asset recovery.`,
+  `Verified ${retained.length} current/retained assets over HTTP with exact hashes, gzip and brotli, immutable success caching, and uncached missing-asset recovery.`,
 );

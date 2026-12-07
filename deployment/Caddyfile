@@ -61,13 +61,32 @@
 				Cache-Control "public, max-age=31536000, immutable"
 				CDN-Cache-Control "public, max-age=31536000, immutable"
 			}
-			file_server
+			file_server {
+				precompressed br gzip
+			}
 		}
 		handle {
 			# A missing release must remain recoverable after rollout. Never cache
 			# its 404 for the immutable asset's one-year lifetime.
 			header Cache-Control "no-store"
 			respond "Worker asset unavailable. Reload the application and retry." 404
+		}
+	}
+
+	# Built scripts and styles are named by content and compressed once at
+	# build time, so the smallest copy a browser accepts goes out straight from
+	# disk. Anything not on disk (and every other asset) is left to Next.
+	@builtAsset {
+		path_regexp ^/_next/static/.+\.(css|js)$
+		file {
+			root /app/static-root
+		}
+	}
+	handle @builtAsset {
+		root * /app/static-root
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			precompressed br gzip
 		}
 	}
 
