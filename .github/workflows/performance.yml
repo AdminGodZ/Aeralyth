@@ -499,6 +499,7 @@ jobs:
             verify_worker "${zip_worker_path}"
             verify_worker "${checksum_worker_path}"
             node scripts/test-worker-http.mjs http://127.0.0.1:18081
+            node scripts/test-static-http.mjs http://127.0.0.1:18081
             docker logs aeralyth-production-smoke 2>&1 | grep "127.0.0.1:${expected_api_port}"
             if test "${public_port}" = 8080; then
               image_id="$(docker image inspect aeralyth-ci:latest --format '{{.Id}}')"
