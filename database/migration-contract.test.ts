@@ -41,6 +41,7 @@ describe.each([
     "043-inline-tree-operation-visibility",
   ],
   ["044_remove_repositories.sql", "044-remove-repositories"],
+  ["045_vault_share_links.sql", "045-vault-share-links"],
 ])("%s", (fileName, version) => {
   const migration = readFileSync(resolve(migrationRoot, fileName), "utf8");
 

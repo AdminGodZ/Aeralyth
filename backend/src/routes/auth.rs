@@ -519,7 +519,9 @@ fn redirect(location: String) -> HttpResponse {
 
 fn safe_next_path(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|next| {
-        next.starts_with("/s/") && next.len() <= 512 && !next.contains(['\r', '\n', '#'])
+        (next.starts_with("/s/") || next.starts_with("/l/"))
+            && next.len() <= 512
+            && !next.contains(['\r', '\n', '#'])
     })
 }
 
@@ -697,6 +699,14 @@ mod tests {
         assert_eq!(safe_next_path(Some("/files")), None);
         assert_eq!(safe_next_path(Some("/s/token#fragment")), None);
         assert_eq!(safe_next_path(Some("/s/token\r\nLocation: /admin")), None);
+        assert_eq!(safe_next_path(Some("/l/shr_abc")), Some("/l/shr_abc"));
+        assert_eq!(safe_next_path(Some("/l/shr_abc#key")), None);
+        assert_eq!(safe_next_path(Some("/l/shr_abc\nLocation: /admin")), None);
+        assert_eq!(
+            safe_next_path(Some(&format!("/l/{}", "a".repeat(510)))),
+            None
+        );
+        assert_eq!(safe_next_path(Some("/lx/shr_abc")), None);
     }
 
     #[test]
