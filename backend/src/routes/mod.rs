@@ -114,6 +114,15 @@ pub fn configure(config: &mut web::ServiceConfig) {
                     "/share-links/access/{token}/files/{file_id}",
                     web::delete().to(share_links::remove_entry),
                 )
+                .route("/vault-links/{share_id}", web::get().to(vault::link_root))
+                .route(
+                    "/vault-links/{share_id}/folders/{folder_id}/children",
+                    web::get().to(vault::link_children),
+                )
+                .route(
+                    "/vault-links/{share_id}/nodes/{node_id}/download-plan",
+                    web::get().to(vault::link_download_plan),
+                )
                 .route("/files/summary", web::get().to(files::summary))
                 .route("/files/operations", web::post().to(files::mutate_batch))
                 .route("/files/operations/{id}", web::get().to(tree_jobs::status))
@@ -229,6 +238,16 @@ pub fn configure(config: &mut web::ServiceConfig) {
                             "/share-sync-jobs/{id}",
                             web::post().to(vault::publish_share_directory),
                         )
+                        .route("/share-links", web::get().to(vault::list_share_links))
+                        .route("/share-links", web::post().to(vault::create_share_link))
+                        .route(
+                            "/share-links/{id}",
+                            web::post().to(vault::update_share_link),
+                        )
+                        .route(
+                            "/share-links/{id}",
+                            web::delete().to(vault::revoke_share_link),
+                        )
                         .route("/shares", web::get().to(vault::list_shares))
                         .route("/shares", web::post().to(vault::create_share))
                         .route(
@@ -289,6 +308,7 @@ mod hierarchy_query_tests {
             ("share_links", include_str!("share_links.rs")),
             ("vault", include_str!("vault.rs")),
             ("vault_move", include_str!("vault_move.rs")),
+            ("vault_links", include_str!("vault_links.rs")),
         ] {
             let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
             let mut remainder = production_source;

@@ -12,6 +12,7 @@ const CREATE_SHARE: u8 = 3;
 const PUBLISH_EPOCH: u8 = 4;
 const FOLDER_BATCH: u8 = 5;
 const INLINE_UPLOAD_BATCH: u8 = 6;
+const CREATE_SHARE_LINK: u8 = 7;
 pub const MAX_INLINE_UPLOADS: usize = 64;
 pub const MAX_INLINE_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 const NULL_LENGTH: u32 = u32::MAX;
@@ -79,6 +80,19 @@ pub struct CreateSharePublication {
     pub recipient_key_version: u64,
     pub wrappers: Vec<Bytes>,
     pub envelopes: Vec<SignedEnvelope>,
+    pub owner_epoch_key: OwnerEpochKey,
+}
+
+/// A link share: wrappers for one epoch whose key only the link holds. The
+/// server keeps the SHA-256 of the access token a browser derives from it.
+pub struct CreateShareLinkPublication {
+    pub share_id: String,
+    pub root_node_id: String,
+    pub access_hash: Bytes,
+    pub access_scope: String,
+    /// Milliseconds since the Unix epoch; zero means the link never expires.
+    pub expires_at_ms: u64,
+    pub wrappers: Vec<Bytes>,
     pub owner_epoch_key: OwnerEpochKey,
 }
 
@@ -168,6 +182,21 @@ pub fn decode_create_share(input: Bytes) -> Result<CreateSharePublication, WireE
         recipient_key_version: reader.u64()?,
         wrappers: reader.bytes_array(MAX_SHARE_WRAPPERS, 65_536)?,
         envelopes: reader.envelopes()?,
+        owner_epoch_key: reader.owner_epoch_key()?,
+    };
+    reader.finish()?;
+    Ok(publication)
+}
+
+pub fn decode_create_share_link(input: Bytes) -> Result<CreateShareLinkPublication, WireError> {
+    let mut reader = Reader::new(input, CREATE_SHARE_LINK)?;
+    let publication = CreateShareLinkPublication {
+        share_id: reader.text(128)?,
+        root_node_id: reader.text(128)?,
+        access_hash: reader.fixed_bytes(32)?,
+        access_scope: reader.text(16)?,
+        expires_at_ms: reader.u64()?,
+        wrappers: reader.bytes_array(MAX_SHARE_WRAPPERS, 65_536)?,
         owner_epoch_key: reader.owner_epoch_key()?,
     };
     reader.finish()?;
@@ -505,6 +534,48 @@ mod tests {
         assert_eq!(epoch.wrappers[0].as_ref(), &[5, 6]);
         assert_eq!(epoch.envelopes[0].canonical_cbor.as_ref(), &[1]);
         assert_eq!(epoch.owner_epoch_key.wrapper_id.as_ref(), &[3; 16]);
+    }
+
+    #[test]
+    fn decodes_browser_share_link_publication() {
+        let mut input = header(CREATE_SHARE_LINK);
+        push_bytes(&mut input, b"shr_link");
+        push_bytes(&mut input, b"fil_root");
+        push_bytes(&mut input, &[9; 32]);
+        push_bytes(&mut input, b"account");
+        push_u64(&mut input, 1_800_000_000_000);
+        push_u32(&mut input, 2);
+        push_bytes(&mut input, &[5, 6]);
+        push_bytes(&mut input, &[7]);
+        push_bytes(&mut input, &[3; 16]);
+        push_bytes(&mut input, &[4; 48]);
+
+        let link = decode_create_share_link(Bytes::from(input.clone())).unwrap();
+        assert_eq!(link.share_id, "shr_link");
+        assert_eq!(link.root_node_id, "fil_root");
+        assert_eq!(link.access_hash.as_ref(), &[9; 32]);
+        assert_eq!(link.access_scope, "account");
+        assert_eq!(link.expires_at_ms, 1_800_000_000_000);
+        assert_eq!(link.wrappers.len(), 2);
+        assert_eq!(link.wrappers[0].as_ref(), &[5, 6]);
+        assert_eq!(link.wrappers[1].as_ref(), &[7]);
+        assert_eq!(link.owner_epoch_key.wrapper_id.as_ref(), &[3; 16]);
+        assert_eq!(link.owner_epoch_key.ciphertext.as_ref(), &[4; 48]);
+
+        // A recipient share publication is a different kind.
+        let mut wrong_kind = input.clone();
+        wrong_kind[5] = CREATE_SHARE;
+        assert!(decode_create_share_link(Bytes::from(wrong_kind)).is_err());
+        let mut trailing = input.clone();
+        trailing.push(0);
+        assert!(decode_create_share_link(Bytes::from(trailing)).is_err());
+        assert!(decode_create_share_link(Bytes::from(input[..input.len() - 1].to_vec())).is_err());
+
+        let mut short_hash = header(CREATE_SHARE_LINK);
+        push_bytes(&mut short_hash, b"shr_link");
+        push_bytes(&mut short_hash, b"fil_root");
+        push_bytes(&mut short_hash, &[9; 31]);
+        assert!(decode_create_share_link(Bytes::from(short_hash)).is_err());
     }
 
     #[test]
