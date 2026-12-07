@@ -14,12 +14,14 @@ import {
 } from "react";
 
 import { AeralythLogo } from "@/components/aeralyth-logo";
+import { IntentLink } from "@/components/intent-link";
 import {
   type DashboardSection,
   getDashboardSection,
   primaryDashboardSections,
   systemDashboardSections,
 } from "@/features/dashboard/config";
+import { preloadDashboardSection } from "@/features/dashboard/lazy-sections";
 import { useVault } from "@/features/vault/vault-provider";
 import { cn } from "@/lib/utils";
 
@@ -215,8 +217,11 @@ export function DashboardSidebar({
             isCollapsed ? "flex-col items-center" : "items-center",
           )}
         >
-          <Link
+          <IntentLink
+            idlePrefetch={null}
             href="/settings"
+            onPointerEnter={() => preloadDashboardSection("settings")}
+            onFocus={() => preloadDashboardSection("settings")}
             title={isCollapsed ? profileName : undefined}
             aria-label={`Open settings for ${profileName}`}
             className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-1.5 transition-colors hover:bg-white/[5%]"
@@ -234,7 +239,7 @@ export function DashboardSidebar({
                 </span>
               </span>
             ) : null}
-          </Link>
+          </IntentLink>
           <form
             action="/api/auth/logout"
             method="post"
@@ -295,8 +300,13 @@ function SidebarLink({
   collapsed: boolean;
 }) {
   return (
-    <Link
+    // The loading shell is prefetched while the link is visible; the section's
+    // data follows as soon as the pointer rests on it.
+    <IntentLink
+      idlePrefetch={null}
       href={section.href}
+      onPointerEnter={() => preloadDashboardSection(section.key)}
+      onFocus={() => preloadDashboardSection(section.key)}
       aria-current={active ? "page" : undefined}
       aria-label={collapsed ? section.label : undefined}
       title={collapsed ? section.label : undefined}
@@ -311,6 +321,6 @@ function SidebarLink({
     >
       <section.icon className="size-[1.125rem] shrink-0" aria-hidden="true" />
       {!collapsed ? <span className="truncate">{section.label}</span> : null}
-    </Link>
+    </IntentLink>
   );
 }

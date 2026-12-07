@@ -7,7 +7,7 @@ RUN --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/root/.npm,targ
     npm ci --no-audit --no-fund
 COPY . .
 RUN --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/workspace/.next/cache,target=/workspace/.next/cache \
-    npm run build
+    npm run build && node scripts/precompress-static.mjs
 
 FROM rust:1.98-bookworm AS backend-build
 WORKDIR /workspace/backend
@@ -45,7 +45,11 @@ COPY --chown=aeralyth:aeralyth deployment/Caddyfile /etc/caddy/Caddyfile
 COPY --chown=aeralyth:aeralyth database/init /app/database/init
 COPY --chown=aeralyth:aeralyth database/production /app/database/production
 COPY --chown=aeralyth:aeralyth scripts /app/scripts
-RUN chmod 0755 /app/bin/aeralyth-api /app/scripts/*.sh
+# Caddy serves built scripts and styles itself. It needs them under their
+# public path, which the standalone server keeps one directory deeper.
+RUN chmod 0755 /app/bin/aeralyth-api /app/scripts/*.sh && \
+    mkdir -p /app/static-root/_next && \
+    ln -s /app/frontend/.next/static /app/static-root/_next/static
 
 USER aeralyth
 EXPOSE 8080

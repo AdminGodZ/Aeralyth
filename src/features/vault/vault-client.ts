@@ -5,6 +5,7 @@ import type {
   VaultPasswordRewrapPayload,
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
+import { takeEarlyVaultWorker } from "@/features/vault/vault-early-start";
 import type {
   VaultCachedMetadataResult,
   VaultDecryptedChunk,
@@ -77,10 +78,14 @@ export type VaultWorkerPort = {
 };
 
 function startBrowserVaultWorker(): VaultWorkerPort {
-  return new Worker(VAULT_WORKER_URL, {
-    type: "module",
-    name: "aeralyth-vault",
-  });
+  // A worker the page started before hydration has already been compiling.
+  return (
+    takeEarlyVaultWorker() ??
+    new Worker(VAULT_WORKER_URL, {
+      type: "module",
+      name: "aeralyth-vault",
+    })
+  );
 }
 
 export class VaultCryptoClient {

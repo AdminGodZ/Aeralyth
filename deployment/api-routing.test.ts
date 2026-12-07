@@ -34,7 +34,13 @@ describe("API ingress routing", () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("AERALYTH_ENABLE_NEXT_API_PROXY", "false");
 
-    expect(await nextConfig.rewrites?.()).toEqual([]);
+    expect(await nextConfig.rewrites?.()).toMatchObject({ afterFiles: [] });
+  });
+
+  it("serves the bare domain as the files view without a redirect", async () => {
+    expect(await nextConfig.rewrites?.()).toMatchObject({
+      beforeFiles: [{ source: "/", destination: "/files" }],
+    });
   });
 
   it("requires an explicit escape hatch for a standalone next start", () => {

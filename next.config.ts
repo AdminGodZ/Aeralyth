@@ -10,6 +10,16 @@ const nextConfig: NextConfig = {
   experimental: {
     // Run PostCSS without the socket-based child-process pool.
     turbopackPluginRuntimeStrategy: "workerThreads",
+    // Every dashboard page is rendered per request, which by default means a
+    // server round trip for every click, including back into a folder left a
+    // moment ago. Keep visited pages for a minute and pages prefetched on
+    // intent for two. A kept page cannot stay stale: each one carries the
+    // realtime cursor it was read at, and the snapshot fence replays every
+    // change after that cursor when the page is shown again.
+    staleTimes: {
+      dynamic: 60,
+      static: 120,
+    },
   },
   async headers() {
     return [
@@ -31,7 +41,13 @@ const nextConfig: NextConfig = {
     ];
   },
   async rewrites() {
-    return nextApiRewrites(process.env);
+    return {
+      // The bare domain shows the files view directly. A redirect to /files
+      // would cost every visit that starts there a second document request.
+      beforeFiles: [{ source: "/", destination: "/files" }],
+      afterFiles: nextApiRewrites(process.env),
+      fallback: [],
+    };
   },
 };
 

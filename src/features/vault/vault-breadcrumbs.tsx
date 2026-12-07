@@ -1,9 +1,9 @@
 "use client";
 
 import { ChevronRight, Folder } from "lucide-react";
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
+import { IntentLink } from "@/components/intent-link";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type {
@@ -194,16 +194,17 @@ export function VaultBreadcrumbs({
         size="sm"
         className="shrink-0 data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40"
       >
-        <Link href={{ pathname: basePath, query }} {...dropProps(null)}>
+        <IntentLink href={{ pathname: basePath, query }} {...dropProps(null)}>
           <Folder className="size-4" aria-hidden="true" />
           Files
-        </Link>
+        </IntentLink>
       </Button>
       {breadcrumbs.map((breadcrumb, index) => {
         const resolution = names[breadcrumb.id];
         const presentation = getVaultNamePresentation({
           node: { ...breadcrumb, entryType: "folder" },
           unlocked: vault.state === "unlocked",
+          unlocking: vault.state === "unlocking",
           resolution,
         });
         const label =
@@ -229,7 +230,7 @@ export function VaultBreadcrumbs({
             {current || presentation.status === "pending" ? (
               <div className="max-w-52 truncate font-medium">{label}</div>
             ) : (
-              <Link
+              <IntentLink
                 href={{
                   pathname: basePath,
                   query: { folder: breadcrumb.id, ...query },
@@ -238,7 +239,7 @@ export function VaultBreadcrumbs({
                 {...dropProps(breadcrumb.id)}
               >
                 {label}
-              </Link>
+              </IntentLink>
             )}
           </div>
         );

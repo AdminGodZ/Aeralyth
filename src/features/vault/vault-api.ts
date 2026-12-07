@@ -174,6 +174,12 @@ const VAULT_RECURSIVE_OPERATION_ATTEMPTS = 4;
 const VAULT_RECURSIVE_OPERATION_RETRY_BASE_MS = 250;
 const vaultRecursiveOperationSlots = new WeightedSemaphore(1);
 const vaultInteractiveOperationSlots = new WeightedSemaphore(1);
+// Folder prefetches are opportunistic reads. In the recursive lane they would
+// queue one at a time ahead of the trash, restore, delete and share requests
+// that share it, so a sweep of the pointer across a few folders delayed the
+// action that followed. Two leaves the server's per-user browsing queue room
+// for the navigation itself.
+const vaultFolderPrefetchSlots = new WeightedSemaphore(2);
 // Publishes are admitted by the server's per-user upload-control limit (3 by
 // default) and only take the recursive permit for their final transaction, so
 // they get their own lane instead of queueing behind tree and share work.
@@ -987,6 +993,7 @@ export async function getVaultFolderMetadataReferences(
         { signal },
       ),
     signal,
+    vaultFolderPrefetchSlots,
   );
   if (!Array.isArray(response.entries)) {
     throw new Error("The folder metadata prefetch response is invalid.");

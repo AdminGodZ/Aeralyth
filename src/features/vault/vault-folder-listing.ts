@@ -33,6 +33,12 @@ export type FolderContents = {
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 200;
+// One collator for every comparison: `localeCompare` with options builds a
+// new one per call, which dominates the sort of a large folder.
+const nameCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
 
 /**
  * Lists one of the owner's folders (null for the top level) with every name
@@ -118,12 +124,7 @@ export async function listFolderContents(
           ? []
           : [{ id: entry.id, name, entryType: entry.entryType }];
       })
-      .sort((left, right) =>
-        left.name.localeCompare(right.name, undefined, {
-          numeric: true,
-          sensitivity: "base",
-        }),
-      ),
+      .sort((left, right) => nameCollator.compare(left.name, right.name)),
   };
 }
 
