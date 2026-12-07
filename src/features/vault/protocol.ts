@@ -174,6 +174,8 @@ export type VaultMetadataPlan = {
   recordVersion: number;
   recordHash: string;
   share: VaultShareDownloadMaterial | null;
+  /** Present only on plans served to an anonymous share-link viewer. */
+  link?: VaultLinkShareMaterial | null;
 };
 
 export type VaultDownloadPlan = VaultMetadataPlan & {
@@ -205,6 +207,30 @@ export type VaultShareDownloadMaterial = {
   senderFingerprintSha256: string;
   recipientKeyVersion: number;
   authorizationVersion: string;
+  wrapperProofs: Array<{
+    leafIndex: number;
+    proof: string;
+  } | null>;
+  directory: {
+    canonicalCbor: string;
+    signature: string;
+    wrapperProofs: Array<{
+      leafIndex: number;
+      proof: string;
+    }>;
+  } | null;
+};
+
+/**
+ * A link share has no recipient envelope: the viewer holds the share-epoch key
+ * from the URL fragment, so the share wrappers open directly with it.
+ */
+export type VaultLinkShareMaterial = {
+  shareId: string;
+  epoch: number;
+  rootNodeId: string;
+  wrapperSetRoot: string | null;
+  wrapperCount: number | null;
   wrapperProofs: Array<{
     leafIndex: number;
     proof: string;

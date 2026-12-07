@@ -2,11 +2,14 @@
 
 import {
   Check,
-  Fingerprint,
+  Copy,
+  Globe2,
+  Link2,
   LoaderCircle,
+  LockKeyhole,
   RotateCcw,
-  Share2,
-  ShieldAlert,
+  ShieldCheck,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -22,25 +25,32 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useRealtimeActivity } from "@/features/realtime/realtime-provider";
 import {
-  fromBase64Url,
-  randomPrefixedId,
-  type VaultPublicIdentity,
-} from "@/features/vault/protocol";
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useRealtimeActivity } from "@/features/realtime/realtime-provider";
+import { formatShareDateTime } from "@/features/sharing/share-dates";
+import { randomPrefixedId } from "@/features/vault/protocol";
+import { shareLinkUrl } from "@/features/vault/share-link-key";
 import {
   abortVaultEpochRotation,
   beginVaultEpochRotation,
-  createVaultShare,
+  createVaultShareLink,
+  getOwnedVaultShareLinks,
   getOwnedVaultShares,
   getPendingVaultEpochRotation,
-  getVaultIdentity,
   getVaultSharePlan,
   getVaultSharePreparationPlans,
   publishVaultEpochRotation,
-  trustVaultIdentity,
+  revokeVaultShareLink,
   type VaultEpochRotationPlan,
   type VaultOwnedShare,
+  type VaultOwnedShareLink,
+  type VaultShareLinkScope,
 } from "@/features/vault/vault-api";
 import { useVault } from "@/features/vault/vault-provider";
 
@@ -52,6 +62,21 @@ type VaultShareDialogProps = {
   currentUserId: string;
   csrfToken: string;
 };
+
+type ExpirationChoice = "3600" | "86400" | "604800" | "2592000" | "never";
+
+const EXPIRATION_OPTIONS: Array<{ value: ExpirationChoice; label: string }> = [
+  { value: "3600", label: "1 hour" },
+  { value: "86400", label: "1 day" },
+  { value: "604800", label: "7 days" },
+  { value: "2592000", label: "30 days" },
+  { value: "never", label: "Never" },
+];
+
+const SCOPE_OPTIONS: Array<{ value: VaultShareLinkScope; label: string }> = [
+  { value: "public", label: "Anyone with the link" },
+  { value: "account", label: "Signed-in Aeralyth users" },
+];
 
 export function VaultShareDialog(props: VaultShareDialogProps) {
   const controller = useVaultShareDialogController(props);
@@ -67,22 +92,24 @@ function useVaultShareDialogController({
   csrfToken,
 }: VaultShareDialogProps) {
   const vault = useVault();
-  const [username, setUsername] = useState("");
-  const [identity, setIdentity] = useState<VaultPublicIdentity | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const [accessScope, setAccessScope] = useState<VaultShareLinkScope>("public");
+  const [expiration, setExpiration] = useState<ExpirationChoice>("604800");
   const [busy, setBusy] = useState(false);
-  const [sharePreparationProgress, setSharePreparationProgress] = useState<{
+  const [progress, setProgress] = useState<{
     completedNodes: number;
     totalNodes: number;
   } | null>(null);
   useRealtimeActivity(busy);
-  const [complete, setComplete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [createdUrl, setCreatedUrl] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [links, setLinks] = useState<VaultOwnedShareLink[]>([]);
   const [ownedShares, setOwnedShares] = useState<VaultOwnedShare[]>([]);
   const sharesCursorRef = useRef<string | null>(null);
   const loadMoreControllerRef = useRef<AbortController | null>(null);
   const activeBusyRequestRef = useRef<number | null>(null);
   const shareRequestRef = useRef(0);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [hasMoreShares, setHasMoreShares] = useState(false);
   const [loadingMoreShares, setLoadingMoreShares] = useState(false);
 
@@ -99,7 +126,7 @@ function useVaultShareDialogController({
     return requestId;
   }
 
-  function finishBusyRequest(requestId: number, clearProgress = false): void {
+  function finishBusyRequest(requestId: number): void {
     if (
       shareRequestRef.current !== requestId ||
       activeBusyRequestRef.current !== requestId
@@ -107,7 +134,7 @@ function useVaultShareDialogController({
       return;
     }
     activeBusyRequestRef.current = null;
-    if (clearProgress) setSharePreparationProgress(null);
+    setProgress(null);
     setBusy(false);
   }
 
@@ -117,6 +144,11 @@ function useVaultShareDialogController({
     loadMoreControllerRef.current = null;
     setLoadingMoreShares(false);
     const controller = new AbortController();
+    void getOwnedVaultShareLinks(nodeId, controller.signal)
+      .then((next) => {
+        if (!controller.signal.aborted) setLinks(next);
+      })
+      .catch(() => undefined);
     void getOwnedVaultShares(nodeId, undefined, controller.signal)
       .then((page) => {
         if (!controller.signal.aborted) {
@@ -133,27 +165,85 @@ function useVaultShareDialogController({
       shareRequestRef.current += 1;
       activeBusyRequestRef.current = null;
       setBusy(false);
-      setSharePreparationProgress(null);
+      setProgress(null);
     };
   }, [nodeId, open]);
 
-  async function lookup(): Promise<void> {
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
+
+  function markCopied(id: string): void {
+    setCopiedId(id);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopiedId(null), 2000);
+  }
+
+  async function createLink(): Promise<void> {
+    if (!vault.client) return;
     const requestId = beginBusyRequest();
     if (requestId === null) return;
-    setSharePreparationProgress(null);
     setError(null);
-    setIdentity(null);
-    setConfirmed(false);
+    setCreatedUrl(null);
     try {
-      const nextIdentity = await getVaultIdentity(username.trim());
+      const plan = await getVaultSharePlan(nodeId);
       if (shareRequestRef.current !== requestId) return;
-      setIdentity(nextIdentity);
+      const plans = await getVaultSharePreparationPlans(csrfToken, plan.nodes);
+      if (shareRequestRef.current !== requestId) return;
+      setProgress({ completedNodes: 0, totalNodes: plan.nodes.length });
+      const shareId = randomPrefixedId("shr_");
+      const material = await vault.client.createShareLinkMaterial(
+        {
+          shareId,
+          rootNodeId: nodeId,
+          senderId: currentUserId,
+          nodes: plan.nodes,
+          plans,
+        },
+        {
+          onProgress(next) {
+            if (shareRequestRef.current === requestId) setProgress(next);
+          },
+        },
+      );
+      try {
+        if (shareRequestRef.current !== requestId) return;
+        await createVaultShareLink(csrfToken, {
+          shareId,
+          rootNodeId: nodeId,
+          accessHash: material.accessHash,
+          accessScope,
+          expiresAt:
+            expiration === "never"
+              ? null
+              : Date.now() + Number(expiration) * 1000,
+          wrappers: material.wrappers,
+          ownerEpochKey: material.ownerEpochKey,
+        });
+        const url = shareLinkUrl(
+          window.location.origin,
+          shareId,
+          material.linkKey,
+        );
+        if (shareRequestRef.current !== requestId) return;
+        setCreatedUrl(url);
+        await copyText(url)
+          .then(() => markCopied("created"))
+          .catch(() => undefined);
+      } finally {
+        material.linkKey.fill(0);
+      }
+      const next = await getOwnedVaultShareLinks(nodeId);
+      if (shareRequestRef.current === requestId) setLinks(next);
     } catch (failure) {
       if (shareRequestRef.current === requestId) {
         setError(
           failure instanceof Error
             ? failure.message
-            : "The recipient was not found.",
+            : "The share link could not be created.",
         );
       }
     } finally {
@@ -163,66 +253,56 @@ function useVaultShareDialogController({
     }
   }
 
-  async function share(): Promise<void> {
-    if (!identity || !confirmed || !vault.client) return;
+  async function copyLink(link: VaultOwnedShareLink): Promise<void> {
+    if (!vault.client) return;
+    setError(null);
+    try {
+      const linkKey = await vault.client.revealShareLinkKey({
+        shareId: link.shareId,
+        epoch: link.epoch,
+        wrapperId: link.ownerEpochKey.wrapperId,
+        ciphertext: link.ownerEpochKey.ciphertext,
+      });
+      try {
+        await copyText(
+          shareLinkUrl(window.location.origin, link.shareId, linkKey),
+        );
+      } finally {
+        linkKey.fill(0);
+      }
+      markCopied(link.shareId);
+    } catch (failure) {
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "The link could not be copied.",
+      );
+    }
+  }
+
+  async function turnOffLink(link: VaultOwnedShareLink): Promise<void> {
     const requestId = beginBusyRequest();
     if (requestId === null) return;
     setError(null);
     try {
-      if (identity.trustStatus !== "accepted") {
-        await trustVaultIdentity(csrfToken, identity);
-        if (shareRequestRef.current !== requestId) return;
-      }
-      const plan = await getVaultSharePlan(nodeId);
+      await revokeVaultShareLink(csrfToken, link.shareId);
       if (shareRequestRef.current !== requestId) return;
-      const plans = await getVaultSharePreparationPlans(csrfToken, plan.nodes);
-      if (shareRequestRef.current !== requestId) return;
-      setSharePreparationProgress({
-        completedNodes: 0,
-        totalNodes: plan.nodes.length,
-      });
-      const shareId = randomPrefixedId("shr_");
-      const material = await vault.client.createShareMaterial(
-        {
-          shareId,
-          rootNodeId: nodeId,
-          senderId: currentUserId,
-          recipient: identity,
-          nodes: plan.nodes,
-          plans,
-        },
-        {
-          onProgress(progress) {
-            if (shareRequestRef.current === requestId) {
-              setSharePreparationProgress(progress);
-            }
-          },
-        },
+      setLinks((current) =>
+        current.filter((entry) => entry.shareId !== link.shareId),
       );
-      if (shareRequestRef.current !== requestId) return;
-      await createVaultShare(csrfToken, {
-        shareId,
-        rootNodeId: nodeId,
-        recipientId: identity.userId,
-        recipientKeyVersion: identity.keyVersion,
-        ...material,
-      });
-      if (shareRequestRef.current !== requestId) return;
-      await refreshOwnedShares(requestId);
-      if (shareRequestRef.current !== requestId) return;
-      setComplete(true);
+      setCreatedUrl(null);
     } catch (failure) {
       if (shareRequestRef.current === requestId) {
         setError(
           failure instanceof Error
             ? failure.message
-            : "The encrypted share could not be created.",
+            : "The link could not be turned off.",
         );
       }
     } finally {
       // This helper resets the loading state only for the request owned by this finally.
       // react-doctor-disable-next-line react-doctor/no-loading-flag-reset-outside-finally
-      finishBusyRequest(requestId, true);
+      finishBusyRequest(requestId);
     }
   }
 
@@ -233,7 +313,6 @@ function useVaultShareDialogController({
     if (!vault.client) return;
     const requestId = beginBusyRequest();
     if (requestId === null) return;
-    setSharePreparationProgress(null);
     setError(null);
     let pendingEpoch: number | null = null;
     try {
@@ -262,7 +341,7 @@ function useVaultShareDialogController({
     } finally {
       // This helper resets the loading state only for the request owned by this finally.
       // react-doctor-disable-next-line react-doctor/no-loading-flag-reset-outside-finally
-      finishBusyRequest(requestId, true);
+      finishBusyRequest(requestId);
     }
   }
 
@@ -270,7 +349,6 @@ function useVaultShareDialogController({
     if (!vault.client) return;
     const requestId = beginBusyRequest();
     if (requestId === null) return;
-    setSharePreparationProgress(null);
     setError(null);
     try {
       const plan = await getPendingVaultEpochRotation(share.shareId);
@@ -286,7 +364,7 @@ function useVaultShareDialogController({
     } finally {
       // This helper resets the loading state only for the request owned by this finally.
       // react-doctor-disable-next-line react-doctor/no-loading-flag-reset-outside-finally
-      finishBusyRequest(requestId, true);
+      finishBusyRequest(requestId);
     }
   }
 
@@ -325,10 +403,7 @@ function useVaultShareDialogController({
     if (!vault.client) throw new Error("Unlock the vault first.");
     const plans = await getVaultSharePreparationPlans(csrfToken, plan.nodes);
     if (shareRequestRef.current === requestId) {
-      setSharePreparationProgress({
-        completedNodes: 0,
-        totalNodes: plan.nodes.length,
-      });
+      setProgress({ completedNodes: 0, totalNodes: plan.nodes.length });
     }
     const material = await vault.client.rotateShareMaterial(
       {
@@ -343,10 +418,8 @@ function useVaultShareDialogController({
         plans,
       },
       {
-        onProgress(progress) {
-          if (shareRequestRef.current === requestId) {
-            setSharePreparationProgress(progress);
-          }
+        onProgress(next) {
+          if (shareRequestRef.current === requestId) setProgress(next);
         },
       },
     );
@@ -401,7 +474,7 @@ function useVaultShareDialogController({
         setError(
           failure instanceof Error
             ? failure.message
-            : "More encrypted shares could not be loaded.",
+            : "More people with access could not be loaded.",
         );
       }
     } finally {
@@ -423,12 +496,9 @@ function useVaultShareDialogController({
       loadMoreControllerRef.current?.abort();
       loadMoreControllerRef.current = null;
       shareRequestRef.current += 1;
-      setUsername("");
-      setIdentity(null);
-      setConfirmed(false);
-      setComplete(false);
+      setCreatedUrl(null);
       setError(null);
-      setSharePreparationProgress(null);
+      setProgress(null);
       setLoadingMoreShares(false);
     }
   }
@@ -436,21 +506,29 @@ function useVaultShareDialogController({
   return {
     open,
     nodeName,
-    username,
-    setUsername,
-    identity,
-    confirmed,
-    setConfirmed,
+    accessScope,
+    setAccessScope,
+    expiration,
+    setExpiration,
     busy,
-    sharePreparationProgress,
-    complete,
+    progress,
     error,
+    createdUrl,
+    copiedId,
+    links,
     ownedShares,
     hasMoreShares,
     loadingMoreShares,
     loadMoreShares,
-    lookup,
-    share,
+    createLink,
+    copyLink,
+    copyCreated: () => {
+      if (!createdUrl) return;
+      void copyText(createdUrl)
+        .then(() => markCopied("created"))
+        .catch(() => setError("The link could not be copied."));
+    },
+    turnOffLink,
     revoke,
     resumeRotation,
     cancelRotation,
@@ -458,128 +536,201 @@ function useVaultShareDialogController({
   };
 }
 
+async function copyText(value: string): Promise<void> {
+  await navigator.clipboard.writeText(value);
+}
+
 function VaultShareDialogView({
   open,
   nodeName,
-  username,
-  setUsername,
-  identity,
-  confirmed,
-  setConfirmed,
+  accessScope,
+  setAccessScope,
+  expiration,
+  setExpiration,
   busy,
-  sharePreparationProgress,
-  complete,
+  progress,
   error,
+  createdUrl,
+  copiedId,
+  links,
   ownedShares,
   hasMoreShares,
   loadingMoreShares,
   loadMoreShares,
-  lookup,
-  share,
+  createLink,
+  copyLink,
+  copyCreated,
+  turnOffLink,
   revoke,
   resumeRotation,
   cancelRotation,
   close,
 }: ReturnType<typeof useVaultShareDialogController>) {
+  const hasRecipients = ownedShares.some(
+    (share) => share.recipients.length > 0,
+  );
   return (
     <Dialog open={open} onOpenChange={close}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Share2 className="size-5 text-primary" aria-hidden="true" />
-            Share encrypted item
+            <Link2 className="size-5 text-primary" aria-hidden="true" />
+            Share {nodeName}
           </DialogTitle>
           <DialogDescription>
-            Give read access to {nodeName}. Existing downloaded copies cannot be
-            revoked.
+            Anyone with the link can view and download it. The decryption key is
+            part of the link, so Aeralyth can&apos;t read what you share.
           </DialogDescription>
         </DialogHeader>
 
-        {complete ? (
-          <>
-            <Alert>
-              <Check className="size-4" aria-hidden="true" />
-              <AlertTitle>Encrypted share created</AlertTitle>
-              <AlertDescription>
-                The recipient received only the current share-epoch key, not
-                your node keys.
-              </AlertDescription>
-            </Alert>
-            <DialogFooter>
-              <Button type="button" onClick={() => close(false)}>
-                Done
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label htmlFor="vault-share-scope">Who can open it</Label>
+            <Select
+              value={accessScope}
+              onValueChange={(value) =>
+                setAccessScope(value as VaultShareLinkScope)
+              }
+              disabled={busy}
+            >
+              <SelectTrigger id="vault-share-scope" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SCOPE_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="vault-share-expiration">Expires after</Label>
+            <Select
+              value={expiration}
+              onValueChange={(value) =>
+                setExpiration(value as ExpirationChoice)
+              }
+              disabled={busy}
+            >
+              <SelectTrigger id="vault-share-expiration" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {EXPIRATION_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+
+        {createdUrl ? (
+          <div className="space-y-2">
+            <Label htmlFor="vault-share-created">New link</Label>
+            <div className="flex gap-2">
+              <Input
+                id="vault-share-created"
+                value={createdUrl}
+                readOnly
+                onFocus={(event) => event.currentTarget.select()}
+                className="font-mono text-xs"
+              />
+              <Button type="button" variant="secondary" onClick={copyCreated}>
+                {copiedId === "created" ? (
+                  <Check className="size-4" aria-hidden="true" />
+                ) : (
+                  <Copy className="size-4" aria-hidden="true" />
+                )}
+                {copiedId === "created" ? "Copied" : "Copy"}
               </Button>
-            </DialogFooter>
-          </>
-        ) : (
-          <>
-            {ownedShares.some((share) => share.recipients.length > 0) ? (
-              <div className="space-y-2">
-                <Label>People with access</Label>
-                {ownedShares.some((share) => share.status === "rotating") ? (
-                  <Alert>
-                    <RotateCcw className="size-4" aria-hidden="true" />
-                    <AlertTitle>Revocation pending</AlertTitle>
-                    <AlertDescription>
-                      Finish the key rotation to revoke future access, or cancel
-                      it to restore uploads.
-                    </AlertDescription>
-                  </Alert>
-                ) : null}
-                <div className="divide-y rounded-md border">
-                  {ownedShares.flatMap((share) =>
-                    share.recipients.map((recipient) => (
-                      <div
-                        key={`${share.shareId}-${recipient.userId}`}
-                        className="flex items-center justify-between gap-3 px-3 py-2"
-                      >
-                        <span className="truncate text-sm font-medium">
-                          {recipient.username}
-                        </span>
-                        {share.status === "rotating" &&
-                        share.pendingRevokedRecipientId === recipient.userId ? (
-                          <div className="flex items-center gap-1">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              disabled={busy}
-                              onClick={() => void resumeRotation(share)}
-                            >
-                              <RotateCcw
-                                className="size-4"
-                                aria-hidden="true"
-                              />
-                              Resume
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              className="text-destructive hover:text-destructive"
-                              disabled={busy}
-                              onClick={() => void cancelRotation(share)}
-                              aria-label="Cancel pending revocation"
-                              title="Cancel pending revocation"
-                            >
-                              <X className="size-4" aria-hidden="true" />
-                            </Button>
-                          </div>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            className="text-destructive hover:text-destructive"
-                            disabled={busy || share.status === "rotating"}
-                            onClick={() => void revoke(share, recipient.userId)}
-                          >
-                            Revoke
-                          </Button>
-                        )}
-                      </div>
-                    )),
-                  )}
-                </div>
-              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {links.length > 0 ? (
+          <div className="space-y-2">
+            <Label>Links</Label>
+            <div className="divide-y rounded-md border">
+              {links.map((link) => (
+                <ShareLinkRow
+                  key={link.shareId}
+                  link={link}
+                  busy={busy}
+                  copied={copiedId === link.shareId}
+                  onCopy={() => void copyLink(link)}
+                  onTurnOff={() => void turnOffLink(link)}
+                />
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {hasRecipients ? (
+          <div className="space-y-2">
+            <Label>People with access</Label>
+            {ownedShares.some((share) => share.status === "rotating") ? (
+              <Alert>
+                <RotateCcw className="size-4" aria-hidden="true" />
+                <AlertTitle>Revocation pending</AlertTitle>
+                <AlertDescription>
+                  Finish the key rotation to revoke future access, or cancel it
+                  to restore uploads.
+                </AlertDescription>
+              </Alert>
             ) : null}
+            <div className="divide-y rounded-md border">
+              {ownedShares.flatMap((share) =>
+                share.recipients.map((recipient) => (
+                  <div
+                    key={`${share.shareId}-${recipient.userId}`}
+                    className="flex items-center justify-between gap-3 px-3 py-2"
+                  >
+                    <span className="truncate text-sm font-medium">
+                      {recipient.username}
+                    </span>
+                    {share.status === "rotating" &&
+                    share.pendingRevokedRecipientId === recipient.userId ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => void resumeRotation(share)}
+                        >
+                          <RotateCcw className="size-4" aria-hidden="true" />
+                          Resume
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          disabled={busy}
+                          onClick={() => void cancelRotation(share)}
+                          aria-label="Cancel pending revocation"
+                          title="Cancel pending revocation"
+                        >
+                          <X className="size-4" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="text-destructive hover:text-destructive"
+                        disabled={busy || share.status === "rotating"}
+                        onClick={() => void revoke(share, recipient.userId)}
+                      >
+                        Revoke
+                      </Button>
+                    )}
+                  </div>
+                )),
+              )}
+            </div>
             {hasMoreShares ? (
               <Button
                 type="button"
@@ -597,137 +748,127 @@ function VaultShareDialogView({
                 Load more people
               </Button>
             ) : null}
-            <form
-              className="flex items-end gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void lookup();
-              }}
-            >
-              <div className="min-w-0 flex-1 space-y-2">
-                <Label htmlFor="vault-share-username">Recipient username</Label>
-                <Input
-                  id="vault-share-username"
-                  value={username}
-                  onChange={(event) => setUsername(event.target.value)}
-                  autoComplete="off"
-                  disabled={busy}
-                  required
-                />
-              </div>
-              <Button
-                type="submit"
-                variant="secondary"
-                disabled={busy || !username.trim()}
-              >
-                {busy ? (
-                  <LoaderCircle
-                    className="size-4 animate-spin"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  "Find"
-                )}
-              </Button>
-            </form>
+          </div>
+        ) : null}
 
-            {identity ? (
-              <div className="space-y-3 rounded-md border p-4">
-                <div className="flex items-start gap-3">
-                  <Fingerprint
-                    className="mt-0.5 size-5 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <p className="font-medium">{identity.username}</p>
-                    <p className="mt-1 break-all font-mono text-xs text-muted-foreground">
-                      {formatFingerprint(identity.fingerprintSha256)}
-                    </p>
-                  </div>
-                </div>
-                {identity.trustStatus === "changed" ? (
-                  <Alert variant="destructive">
-                    <ShieldAlert className="size-4" aria-hidden="true" />
-                    <AlertTitle>Identity key changed</AlertTitle>
-                    <AlertDescription>
-                      Verify this fingerprint with the recipient through another
-                      channel before continuing.
-                    </AlertDescription>
-                  </Alert>
-                ) : null}
-                <label className="flex cursor-pointer items-start gap-3 text-sm">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 size-4 accent-primary"
-                    checked={confirmed}
-                    onChange={(event) => setConfirmed(event.target.checked)}
-                  />
-                  <span>
-                    I verified this fingerprint belongs to the intended
-                    recipient.
-                  </span>
-                </label>
-              </div>
-            ) : null}
+        {error ? (
+          <Alert variant="destructive">
+            <AlertTitle>Sharing failed</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
 
-            {error ? (
-              <Alert variant="destructive">
-                <AlertTitle>Sharing failed</AlertTitle>
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            ) : null}
+        {busy && progress ? (
+          <p
+            className="text-sm text-muted-foreground"
+            role="status"
+            aria-live="polite"
+          >
+            Encrypting keys for the link {progress.completedNodes}/
+            {progress.totalNodes}
+          </p>
+        ) : null}
 
-            {busy && sharePreparationProgress ? (
-              <p
-                className="text-sm text-muted-foreground"
-                role="status"
-                aria-live="polite"
-              >
-                Preparing encrypted wrappers{" "}
-                {sharePreparationProgress.completedNodes}/
-                {sharePreparationProgress.totalNodes}
-              </p>
-            ) : null}
+        <p className="flex items-start gap-2 text-xs text-muted-foreground">
+          <ShieldCheck
+            className="mt-0.5 size-3.5 shrink-0"
+            aria-hidden="true"
+          />
+          Turning a link off stops new access. Copies people already downloaded
+          stay with them.
+        </p>
 
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => close(false)}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                onClick={() => void share()}
-                disabled={busy || !identity || !confirmed}
-              >
-                {busy ? (
-                  <LoaderCircle
-                    className="size-4 animate-spin"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <Share2 className="size-4" aria-hidden="true" />
-                )}
-                Share
-              </Button>
-            </DialogFooter>
-          </>
-        )}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => close(false)}
+            disabled={busy}
+          >
+            Done
+          </Button>
+          <Button
+            type="button"
+            onClick={() => void createLink()}
+            disabled={busy}
+          >
+            {busy ? (
+              <LoaderCircle
+                className="size-4 animate-spin"
+                aria-hidden="true"
+              />
+            ) : (
+              <Link2 className="size-4" aria-hidden="true" />
+            )}
+            Create link
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
 
-function formatFingerprint(value: string): string {
-  try {
-    const hex = Array.from(fromBase64Url(value), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
-    return hex.match(/.{1,4}/gu)?.join(" ") ?? hex;
-  } catch {
-    return value;
-  }
+function ShareLinkRow({
+  link,
+  busy,
+  copied,
+  onCopy,
+  onTurnOff,
+}: {
+  link: VaultOwnedShareLink;
+  busy: boolean;
+  copied: boolean;
+  onCopy(): void;
+  onTurnOff(): void;
+}) {
+  const ScopeIcon = link.accessScope === "public" ? Globe2 : LockKeyhole;
+  const expired = link.status === "expired";
+  return (
+    <div className="flex items-center justify-between gap-3 px-3 py-2">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <ScopeIcon
+          className="size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium">
+            {link.accessScope === "public"
+              ? "Anyone with the link"
+              : "Signed-in Aeralyth users"}
+          </p>
+          <p className="truncate text-xs text-muted-foreground">
+            {expired
+              ? "Expired"
+              : link.expiresAt
+                ? `Expires ${formatShareDateTime(link.expiresAt)}`
+                : "Never expires"}
+          </p>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        {!expired ? (
+          <Button type="button" variant="ghost" size="sm" onClick={onCopy}>
+            {copied ? (
+              <Check className="size-4" aria-hidden="true" />
+            ) : (
+              <Copy className="size-4" aria-hidden="true" />
+            )}
+            {copied ? "Copied" : "Copy"}
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="text-destructive hover:text-destructive"
+          disabled={busy}
+          onClick={onTurnOff}
+          aria-label="Turn off link"
+          title="Turn off link"
+        >
+          <Trash2 className="size-4" aria-hidden="true" />
+        </Button>
+      </div>
+    </div>
+  );
 }

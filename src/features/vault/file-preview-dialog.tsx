@@ -11,7 +11,7 @@ import {
   Music,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -31,12 +31,25 @@ import {
   previewBlobType,
   readFileForPreview,
 } from "@/features/vault/file-preview";
-import { useVault } from "@/features/vault/vault-provider";
+import { useOptionalVault } from "@/features/vault/vault-provider";
 import { isAbortError } from "@/lib/abort";
 import { formatBytes } from "@/lib/format";
 
 /** Long text files show their beginning; the rest is a download away. */
 const MAX_TEXT_PREVIEW_CHARACTERS = 1_000_000;
+
+/**
+ * Reads a file for preview outside the owner's vault, such as on a share-link
+ * page. Without one, previews read through the signed-in owner's vault.
+ */
+export type FilePreviewReader = (
+  entryId: string,
+  options: { signal: AbortSignal; onProgress(value: number): void },
+) => Promise<{ blob: Blob; mimeType: string | null }>;
+
+export const FilePreviewReaderContext = createContext<FilePreviewReader | null>(
+  null,
+);
 
 export type FilePreviewEntry = {
   id: string;
@@ -398,7 +411,8 @@ function useCopyFeedback(entryId: string | null) {
 }
 
 function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
-  const vault = useVault();
+  const reader = useContext(FilePreviewReaderContext);
+  const vault = useOptionalVault();
   // Each state names the file it belongs to, so switching files never shows
   // the previous file's revoked URL.
   const [tagged, setTagged] = useState<{
@@ -413,7 +427,8 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
   const tooLarge = kind
     ? (entry?.sizeBytes ?? 0) > MAX_PREVIEW_BYTES[kind]
     : false;
-  const { client, openNode } = vault;
+  const client = vault?.client ?? null;
+  const openNode = vault?.openNode ?? null;
   // The record hash restarts the preview when the file is replaced while open.
   const previewKey = entryId ? `${entryId}:${recordHash ?? ""}` : null;
 
@@ -430,18 +445,26 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     setState({ status: "loading", progress: null });
     void (async () => {
       try {
-        const read = await readFileForPreview(
-          { id: entryId, e2eeState },
-          { client, openNode },
-          {
-            signal: controller.signal,
-            onProgress(progress) {
-              if (!controller.signal.aborted) {
-                setState({ status: "loading", progress });
-              }
-            },
+        const options = {
+          signal: controller.signal,
+          onProgress(progress: number) {
+            if (!controller.signal.aborted) {
+              setState({ status: "loading", progress });
+            }
           },
-        );
+        };
+        let read: { blob: Blob; mimeType: string | null };
+        if (reader) {
+          read = await reader(entryId, options);
+        } else if (openNode) {
+          read = await readFileForPreview(
+            { id: entryId, e2eeState },
+            { client, openNode },
+            options,
+          );
+        } else {
+          throw new Error("Unlock the vault to open this file.");
+        }
         // The blob gets the type it is shown as: a PDF opens in the viewer and
         // text never renders as markup.
         const blob = new Blob([read.blob], {
@@ -480,6 +503,7 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     mimeType,
     openNode,
     previewKey,
+    reader,
     tooLarge,
   ]);
 

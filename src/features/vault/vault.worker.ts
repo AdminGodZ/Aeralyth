@@ -80,6 +80,11 @@ import {
   zeroNonce,
 } from "@/features/vault/protocol";
 import { SessionOperationQueue } from "@/features/vault/session-operation-queue";
+import {
+  isShareLinkId,
+  SHARE_LINK_KEY_BYTES,
+  shareLinkAccessHash,
+} from "@/features/vault/share-link-key";
 import type {
   VaultCachedMetadataResult,
   VaultDecryptedChunk,
@@ -88,6 +93,7 @@ import type {
   VaultEncryptionComplete,
   VaultEncryptionInput,
   VaultEncryptionStart,
+  VaultLinkSessionInput,
   VaultMetadataOpenResult,
   VaultMoveInput,
   VaultOpenPlanResult,
@@ -99,6 +105,9 @@ import type {
   VaultSetupResult,
   VaultShareDirectoryInput,
   VaultShareDirectoryResult,
+  VaultShareLinkMaterialInput,
+  VaultShareLinkMaterialResult,
+  VaultShareLinkRevealInput,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
@@ -202,6 +211,12 @@ type SerializedManifest = Omit<VaultManifest, "generationId"> & {
 const scope = globalThis as unknown as WorkerScope;
 let rootKey: CryptoKey | null = null;
 let identity: IdentitySecrets | null = null;
+/** An anonymous share-link viewer's only key: the link's share-epoch key. */
+let linkSession: {
+  shareId: string;
+  epoch: number;
+  epochKey: CryptoKey;
+} | null = null;
 let vaultSessionGeneration = 0;
 const MAX_NODE_KEY_ENTRIES = 8_192;
 const nodeKeys = new BoundedLruCache<string, CryptoKey>(MAX_NODE_KEY_ENTRIES);
@@ -495,6 +510,35 @@ async function dispatch(
         transfer: shareMaterialTransferables(material),
       };
     }
+    case "createShareLinkMaterial": {
+      const material = await createShareLinkMaterial(request.input, (chunk) => {
+        scope.postMessage(
+          {
+            id: request.id,
+            ok: true,
+            progress: { type: "shareMaterial", ...chunk },
+          },
+          transferableBuffers(chunk.wrappers),
+        );
+      });
+      return {
+        result: { type: "createShareLinkMaterial", result: material },
+        transfer: [
+          ...shareMaterialTransferables(material),
+          ...transferableBuffers([material.linkKey, material.accessHash]),
+        ],
+      };
+    }
+    case "revealShareLinkKey": {
+      const linkKey = await revealShareLinkKey(request.input);
+      return {
+        result: { type: "revealShareLinkKey", result: { linkKey } },
+        transfer: transferableBuffers([linkKey]),
+      };
+    }
+    case "openLinkSession":
+      await openLinkSession(request.input);
+      return { result: { type: "openLinkSession" } };
     case "rotateShareMaterial": {
       const material = await rotateShareMaterial(request.input, (chunk) => {
         scope.postMessage(
@@ -1159,6 +1203,7 @@ async function installUnlockedRoot(
 
 function lockVault(): void {
   vaultSessionGeneration += 1;
+  linkSession = null;
   if (identity) {
     wipe(
       identity.x25519PublicKey,
@@ -1779,7 +1824,7 @@ async function openMetadataPlans(
   priorityCount: number,
   onPriority: (results: VaultMetadataOpenResult[]) => void,
 ): Promise<VaultMetadataOpenResult[]> {
-  requireRootKey();
+  requireAnySession();
   const sessionGeneration = vaultSessionGeneration;
   if (
     !Number.isSafeInteger(concurrency) ||
@@ -2473,7 +2518,7 @@ function transactionComplete(transaction: IDBTransaction): Promise<void> {
 async function startDecryption(
   plan: VaultDownloadPlan,
 ): Promise<VaultDecryptionStart> {
-  requireRootKey();
+  requirePlanSession(plan);
   const sessionGeneration = vaultSessionGeneration;
   const opened = await openAndVerifyPlanSingleFlight(plan);
   assertVaultSession(sessionGeneration);
@@ -2638,7 +2683,9 @@ function openAndVerifyPlanSingleFlight(
 }
 
 function planFlightKey(plan: VaultMetadataPlan): string {
-  const authorization = plan.share?.authorizationVersion ?? "owner";
+  const authorization =
+    plan.share?.authorizationVersion ??
+    (plan.link ? `link:${plan.link.shareId}:${plan.link.epoch}` : "owner");
   return `${metadataCacheEntryKey(plan.nodeId, plan.recordHash)}:${authorization}`;
 }
 
@@ -2650,9 +2697,10 @@ async function openAndVerifyPlan(
   plan: VaultMetadataPlan,
   assertActive: () => void = () => undefined,
 ): Promise<OpenedPlan> {
-  requireRootKey();
+  requirePlanSession(plan);
   assertActive();
   const sessionGeneration = vaultSessionGeneration;
+  const ownerPlan = !plan.share && !plan.link;
   const downloadPlan = isDownloadPlan(plan) ? plan : null;
   const bootstrapBytes = fromBase64Url(plan.bootstrapCbor);
   const signature = fromBase64Url(plan.bootstrapSignature);
@@ -2687,7 +2735,9 @@ async function openAndVerifyPlan(
     plan.cryptoChunkBytes !== VAULT_CRYPTO_CHUNK_BYTES ||
     plan.chunkCount !== expectedChunkCount ||
     (plan.entryType === "folder") !== (plan.ciphertextLength === 0) ||
-    bootstrap.wrapperIds.length !== plan.wrappers.length ||
+    // Only the owner's plan carries the wrappers the bootstrap commits to; a
+    // share or link plan carries that share's wrappers instead.
+    (ownerPlan && bootstrap.wrapperIds.length !== plan.wrappers.length) ||
     !equalBytes(
       bootstrap.ciphertextMerkleRoot,
       fromBase64Url(plan.ciphertextMerkleRoot),
@@ -2727,7 +2777,11 @@ async function openAndVerifyPlan(
   let nodeKey: CryptoKey | null = null;
   let manifestKey: CryptoKey | null = null;
   let contentKey: CryptoKey | null = null;
-  if (plan.share) {
+  if (plan.link) {
+    const linked = await openLinkKeys(plan, verifiedMaterial);
+    manifestKey = linked.manifestKey;
+    contentKey = linked.contentKey;
+  } else if (plan.share) {
     const shared = await openSharedKeys(plan, verifiedMaterial);
     manifestKey = shared.manifestKey;
     contentKey = shared.contentKey;
@@ -2757,7 +2811,7 @@ async function openAndVerifyPlan(
     }
     nodeKey = nodeKeys.get(plan.nodeId) ?? null;
   }
-  if (!plan.share && !nodeKey) {
+  if (ownerPlan && !nodeKey) {
     const ownerWrapper = wrappers.find(
       (wrapper) => wrapper.kind === 1 || wrapper.kind === 2,
     );
@@ -2804,7 +2858,7 @@ async function openAndVerifyPlan(
       parentLease?.release();
     }
   }
-  if (!plan.share) {
+  if (ownerPlan) {
     if (!nodeKey) throw new Error("The owner node key is unavailable.");
     manifestKey = await deriveAesKey(
       nodeKey,
@@ -2902,6 +2956,259 @@ async function createShareMaterial(
   );
 }
 
+/**
+ * A link share is a share with no recipient envelopes. Its share-epoch key is
+ * returned to become the link's fragment; the owner keeps it under the root
+ * key like every share epoch, so the link can be shown again later.
+ */
+async function createShareLinkMaterial(
+  input: VaultShareLinkMaterialInput,
+  onWrapperChunk: ShareWrapperChunkHandler,
+): Promise<VaultShareLinkMaterialResult> {
+  let linkKey: Uint8Array | null = null;
+  const material = await buildShareMaterial(
+    {
+      shareId: input.shareId,
+      rootNodeId: input.rootNodeId,
+      senderId: input.senderId,
+      epoch: 1,
+      recordVersion: 1,
+      previousRecordHash: null,
+      recipients: [],
+      nodes: input.nodes,
+      plans: input.plans,
+    },
+    onWrapperChunk,
+    (epochMaterial) => {
+      linkKey = epochMaterial;
+    },
+  );
+  const key = linkKey as Uint8Array | null;
+  if (!key || key.length !== SHARE_LINK_KEY_BYTES) {
+    throw new Error("The share link key could not be created.");
+  }
+  const accessHash = await shareLinkAccessHash(key, input.shareId);
+  return { ...material, linkKey: key, accessHash };
+}
+
+/** Recovers a link's key from the owner's copy of its share-epoch key. */
+async function revealShareLinkKey(
+  input: VaultShareLinkRevealInput,
+): Promise<Uint8Array> {
+  const root = requireRootKey();
+  if (
+    !isShareLinkId(input.shareId) ||
+    !Number.isSafeInteger(input.epoch) ||
+    input.epoch < 1
+  ) {
+    throw new Error("The share link is invalid.");
+  }
+  const wrapperId = fromBase64Url(input.wrapperId);
+  const ciphertext = fromBase64Url(input.ciphertext);
+  if (wrapperId.length !== 16) {
+    throw new Error("The share link key record is invalid.");
+  }
+  let material: Uint8Array;
+  try {
+    material = await decryptDerivedRecord(
+      root,
+      wrapperId,
+      shareOwnerPurpose(input.shareId, input.epoch),
+      toBase64Url(wrapperId),
+      input.epoch,
+      ciphertext,
+    );
+  } catch (error) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The share link key could not be opened.",
+      error,
+    );
+  } finally {
+    wipe(wrapperId, ciphertext);
+  }
+  if (material.length !== SHARE_LINK_KEY_BYTES) {
+    wipe(material);
+    throw new Error("The share link key is invalid.");
+  }
+  return material;
+}
+
+/** Starts an anonymous viewer session holding only a link's key. */
+async function openLinkSession(input: VaultLinkSessionInput): Promise<void> {
+  if (
+    !isShareLinkId(input.shareId) ||
+    !Number.isSafeInteger(input.epoch) ||
+    input.epoch < 1 ||
+    !(input.linkKey instanceof Uint8Array) ||
+    input.linkKey.length !== SHARE_LINK_KEY_BYTES
+  ) {
+    throw new Error("The share link is invalid.");
+  }
+  const epochKey = await importHkdf(input.linkKey);
+  wipe(input.linkKey);
+  vaultSessionGeneration += 1;
+  linkSession = { shareId: input.shareId, epoch: input.epoch, epochKey };
+}
+
+/**
+ * Opens a link plan's share wrappers with the link's epoch key. The wrappers'
+ * AEAD binds the share, epoch, node and record version, so a server cannot
+ * substitute another node's keys; commitments are still checked as for
+ * recipient shares.
+ */
+async function openLinkKeys(
+  plan: VaultMetadataPlan,
+  material: VerifiedPlanMaterial,
+): Promise<{ manifestKey: CryptoKey; contentKey: CryptoKey | null }> {
+  const { wrappers, wrapperBytes, wrapperHashes } = material;
+  const link = plan.link;
+  if (!link) throw new Error("Share link material is missing.");
+  const epochKey = requireLinkSession(link.shareId, link.epoch);
+  if (
+    linkSession?.shareId !== link.shareId ||
+    !isVaultNodeId(link.rootNodeId) ||
+    link.wrapperProofs.length !== wrapperBytes.length
+  ) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The share link material is invalid.",
+    );
+  }
+  const epochRoot =
+    link.wrapperSetRoot !== null ? fromBase64Url(link.wrapperSetRoot) : null;
+  const directoryMaterial = link.directory;
+  const directoryCbor = directoryMaterial
+    ? fromBase64Url(directoryMaterial.canonicalCbor)
+    : null;
+  const directory = directoryCbor ? decodeShareDirectory(directoryCbor) : null;
+  if (directory && directoryMaterial) {
+    const directorySignature = fromBase64Url(directoryMaterial.signature);
+    if (
+      !sodium.crypto_sign_verify_detached(
+        directorySignature,
+        directoryCbor as Uint8Array,
+        fromBase64Url(plan.signerEd25519PublicKey),
+      ) ||
+      directory.formatVersion !== VAULT_SHARE_DIRECTORY_VERSION ||
+      directory.suiteId !== VAULT_SUITE_ID ||
+      directory.aadSchemaId !== VAULT_AAD_SCHEMA_ID ||
+      directory.nodeId !== plan.nodeId ||
+      directory.recordVersion !== plan.recordVersion ||
+      directory.generationNumber !== plan.generationNumber ||
+      directory.signerKeyVersion !== plan.signerKeyVersion ||
+      directory.wrapperCount < wrapperBytes.length ||
+      directoryMaterial.wrapperProofs.length !== wrapperBytes.length ||
+      !equalBytes(directory.recordHash, fromBase64Url(plan.recordHash)) ||
+      !equalBytes(directory.generationId, fromBase64Url(plan.generationId))
+    ) {
+      throw vaultError(
+        "AUTHENTICATION_FAILED",
+        "The share-wrapper directory is invalid.",
+      );
+    }
+  }
+  const commitments = await mapWithConcurrency(
+    wrapperHashes,
+    SHARE_HASH_CRYPTO_CONCURRENCY,
+    async (hashBytes, index) => {
+      let committed = false;
+      const proof = link.wrapperProofs[index];
+      if (proof && epochRoot && link.wrapperCount !== null) {
+        const proofBytes = fromBase64Url(proof.proof);
+        try {
+          committed = await verifyWrapperSetProof({
+            wrapperHash: hashBytes,
+            leafIndex: proof.leafIndex,
+            proof: proofBytes,
+            wrapperCount: link.wrapperCount,
+            expectedRoot: epochRoot,
+          });
+        } finally {
+          wipe(proofBytes);
+        }
+      }
+      if (!committed && directory && directoryMaterial) {
+        const directoryProof = directoryMaterial.wrapperProofs[index];
+        const proofBytes = fromBase64Url(directoryProof.proof);
+        try {
+          committed = await verifyWrapperSetProof({
+            wrapperHash: hashBytes,
+            leafIndex: directoryProof.leafIndex,
+            proof: proofBytes,
+            wrapperCount: directory.wrapperCount,
+            expectedRoot: directory.wrapperSetRoot,
+          });
+        } finally {
+          wipe(proofBytes);
+        }
+      }
+      return committed;
+    },
+  );
+  if (!commitments.every(Boolean)) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "A share wrapper is not committed.",
+    );
+  }
+  if (wrappers.length !== (plan.entryType === "file" ? 2 : 1)) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The share wrapper count is invalid.",
+    );
+  }
+  for (const wrapper of wrappers) {
+    if (
+      (wrapper.kind !== 3 && wrapper.kind !== 4) ||
+      wrapper.formatVersion !== VAULT_FORMAT_VERSION ||
+      wrapper.aadSchemaId !== VAULT_AAD_SCHEMA_ID ||
+      wrapper.nodeId !== plan.nodeId ||
+      wrapper.shareId !== link.shareId ||
+      wrapper.epoch !== link.epoch ||
+      wrapper.recordVersion !== plan.recordVersion
+    ) {
+      throw vaultError(
+        "AUTHENTICATION_FAILED",
+        "A share wrapper has an invalid scope.",
+      );
+    }
+  }
+  const metadataWrapper = wrappers.find((wrapper) => wrapper.kind === 4);
+  const generationWrapper = wrappers.find(
+    (wrapper) =>
+      wrapper.kind === 3 &&
+      wrapper.generationId !== null &&
+      equalBytes(wrapper.generationId, fromBase64Url(plan.generationId)),
+  );
+  if (!metadataWrapper || (plan.entryType === "file" && !generationWrapper)) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The share wrappers are incomplete.",
+    );
+  }
+  let metadataRaw: Uint8Array | null = null;
+  let generationRaw: Uint8Array | null = null;
+  try {
+    metadataRaw = await decryptShareWrapper(epochKey, metadataWrapper);
+    generationRaw = generationWrapper
+      ? await decryptShareWrapper(epochKey, generationWrapper)
+      : null;
+    return {
+      manifestKey: await importAesKey(metadataRaw),
+      contentKey: generationRaw ? await importAesKey(generationRaw) : null,
+    };
+  } catch (error) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The share link key does not open this item.",
+      error,
+    );
+  } finally {
+    wipe(epochRoot, directoryCbor, metadataRaw, generationRaw);
+  }
+}
+
 async function rotateShareMaterial(
   input: VaultShareRotationInput,
   onWrapperChunk: ShareWrapperChunkHandler,
@@ -2939,6 +3246,7 @@ async function buildShareMaterial(
     plans: VaultSharePreparationPlan[];
   },
   onWrapperChunk: ShareWrapperChunkHandler,
+  onEpochMaterial?: (epochMaterial: Uint8Array) => void,
 ): Promise<VaultShareMaterialResult> {
   const root = requireRootKey();
   if (!/^shr_[A-Za-z0-9_-]{4,92}$/u.test(input.shareId) || input.epoch < 1) {
@@ -2946,6 +3254,7 @@ async function buildShareMaterial(
   }
   const epochMaterial = randomBytes(32);
   const epochKey = await importHkdf(epochMaterial);
+  onEpochMaterial?.(epochMaterial.slice());
   const wrapperId = randomBytes(16);
   try {
     const wrapperHashes = await createSubtreeShareWrappers(
@@ -4091,8 +4400,37 @@ function requireRootKey(): CryptoKey {
   return rootKey;
 }
 
+/** The owner's root key, or the link key a plan for that link needs. */
+function requirePlanSession(plan: VaultMetadataPlan): void {
+  if (plan.link) {
+    requireLinkSession(plan.link.shareId, plan.link.epoch);
+  } else {
+    requireRootKey();
+  }
+}
+
+function requireAnySession(): void {
+  if (!rootKey && !linkSession) {
+    throw vaultError("VAULT_LOCKED", "Unlock the vault first.");
+  }
+}
+
+function requireLinkSession(shareId: string, epoch: number): CryptoKey {
+  if (
+    !linkSession ||
+    linkSession.shareId !== shareId ||
+    linkSession.epoch !== epoch
+  ) {
+    throw vaultError(
+      "LINK_KEY_REQUIRED",
+      "This share link's key does not match the shared item.",
+    );
+  }
+  return linkSession.epochKey;
+}
+
 function assertVaultSession(generation: number): void {
-  if (generation !== vaultSessionGeneration || !rootKey) {
+  if (generation !== vaultSessionGeneration || (!rootKey && !linkSession)) {
     throw vaultError(
       "VAULT_LOCKED",
       "The vault was locked during this operation.",

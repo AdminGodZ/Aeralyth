@@ -163,6 +163,21 @@ export type VaultWorkerRequest =
       id: number;
       type: "rotateShareMaterial";
       input: VaultShareRotationInput;
+    }
+  | {
+      id: number;
+      type: "createShareLinkMaterial";
+      input: VaultShareLinkMaterialInput;
+    }
+  | {
+      id: number;
+      type: "revealShareLinkKey";
+      input: VaultShareLinkRevealInput;
+    }
+  | {
+      id: number;
+      type: "openLinkSession";
+      input: VaultLinkSessionInput;
     };
 
 export type VaultEncryptionInput = {
@@ -347,6 +362,34 @@ export type VaultShareMaterialResult = {
   ownerEpochKey: { wrapperId: Uint8Array; ciphertext: Uint8Array };
 };
 
+export type VaultShareLinkMaterialInput = {
+  shareId: string;
+  rootNodeId: string;
+  senderId: string;
+  nodes: VaultShareNodeSnapshot[];
+  plans: VaultSharePreparationPlan[];
+};
+
+/** The link key is the fragment; only `accessHash` is sent to the server. */
+export type VaultShareLinkMaterialResult = VaultShareMaterialResult & {
+  linkKey: Uint8Array;
+  accessHash: Uint8Array;
+};
+
+/** The owner's root-key copy of a link's share-epoch key. */
+export type VaultShareLinkRevealInput = {
+  shareId: string;
+  epoch: number;
+  wrapperId: string;
+  ciphertext: string;
+};
+
+export type VaultLinkSessionInput = {
+  shareId: string;
+  epoch: number;
+  linkKey: Uint8Array;
+};
+
 export type VaultWorkerResult =
   | { type: "preflight"; supported: true }
   | { type: "deriveAuthCredential"; credential: string }
@@ -375,7 +418,10 @@ export type VaultWorkerResult =
   | { type: "finalizeDecryption" }
   | { type: "abortDecryption" }
   | { type: "createShareMaterial"; result: VaultShareMaterialResult }
-  | { type: "rotateShareMaterial"; result: VaultShareMaterialResult };
+  | { type: "rotateShareMaterial"; result: VaultShareMaterialResult }
+  | { type: "createShareLinkMaterial"; result: VaultShareLinkMaterialResult }
+  | { type: "revealShareLinkKey"; result: { linkKey: Uint8Array } }
+  | { type: "openLinkSession" };
 
 export type VaultWorkerResponse =
   | { id: number; ok: true; result: VaultWorkerResult }

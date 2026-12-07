@@ -9,6 +9,7 @@ const CREATE_SHARE = 3;
 const PUBLISH_EPOCH = 4;
 const FOLDER_BATCH = 5;
 const INLINE_UPLOAD_BATCH = 6;
+const CREATE_SHARE_LINK = 7;
 export const VAULT_INLINE_UPLOAD_MAX_FILES = 64;
 export const VAULT_INLINE_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
 const NULL_LENGTH = 0xffff_ffff;
@@ -192,6 +193,46 @@ export function encodeCreateSharePublication(publication: {
   writer.u64(publication.recipientKeyVersion);
   writer.byteArray(publication.wrappers);
   writer.envelopes(publication.envelopes);
+  writer.bytes(publication.ownerEpochKey.wrapperId);
+  writer.bytes(publication.ownerEpochKey.ciphertext);
+  return writer.finish();
+}
+
+/** A link share: share wrappers and the owner's epoch key, no envelopes. */
+export function encodeCreateShareLinkPublication(publication: {
+  shareId: string;
+  rootNodeId: string;
+  accessHash: Uint8Array;
+  accessScope: "public" | "account";
+  /** Milliseconds since the epoch, or null for a link that never expires. */
+  expiresAt: number | null;
+  wrappers: Uint8Array[];
+  ownerEpochKey: OwnerEpochKey;
+}): Uint8Array {
+  if (publication.accessHash.length !== 32) {
+    throw new Error("The share link access hash is invalid.");
+  }
+  const shareId = encodeText(publication.shareId);
+  const rootNodeId = encodeText(publication.rootNodeId);
+  const accessScope = encodeText(publication.accessScope);
+  const writer = new Writer(
+    HEADER_BYTES +
+      sizedBytes(shareId) +
+      sizedBytes(rootNodeId) +
+      sizedBytes(publication.accessHash) +
+      sizedBytes(accessScope) +
+      8 +
+      sizedByteArray(publication.wrappers) +
+      sizedBytes(publication.ownerEpochKey.wrapperId) +
+      sizedBytes(publication.ownerEpochKey.ciphertext),
+    CREATE_SHARE_LINK,
+  );
+  writer.bytes(shareId);
+  writer.bytes(rootNodeId);
+  writer.bytes(publication.accessHash);
+  writer.bytes(accessScope);
+  writer.u64(publication.expiresAt ?? 0);
+  writer.byteArray(publication.wrappers);
   writer.bytes(publication.ownerEpochKey.wrapperId);
   writer.bytes(publication.ownerEpochKey.ciphertext);
   return writer.finish();

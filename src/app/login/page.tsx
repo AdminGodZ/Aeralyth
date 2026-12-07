@@ -131,7 +131,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
 function getSafeShareReturnPath(value?: string): string | null {
   const nextPath = value?.trim();
   if (
-    !nextPath?.startsWith("/s/") ||
+    !(nextPath?.startsWith("/s/") || nextPath?.startsWith("/l/")) ||
     nextPath.length > 512 ||
     /[\r\n#]/.test(nextPath)
   ) {

@@ -64,11 +64,17 @@ const VAULT_PUBLICATION_CONTENT_TYPE: &str = "application/vnd.aeralyth.vault-pub
 mod inline_batches;
 #[path = "vault_inline_uploads.rs"]
 mod inline_uploads;
+#[path = "vault_links.rs"]
+mod links;
 #[path = "vault_metadata_paging.rs"]
 mod metadata_paging;
 #[path = "vault_move.rs"]
 mod move_node;
 pub use inline_uploads::publish_inline_uploads;
+pub use links::{
+    create_share_link, link_children, link_download_plan, link_root, list_share_links,
+    revoke_share_link, update_share_link,
+};
 pub use move_node::move_node;
 
 const OWNED_METADATA_PLANS_QUERY: &str = "
@@ -4113,6 +4119,7 @@ pub async fn list_shares(
                          shares.created_at AS cursor_created_at
                   FROM vault_shares AS shares
                   WHERE shares.owner_id = $1
+                    AND shares.kind = 'recipient'
                     AND shares.status IN ('active', 'rotating')
                     AND ($2::text IS NULL OR shares.root_node_id = $2)
                     AND (
@@ -4322,7 +4329,7 @@ pub async fn begin_epoch_rotation(
                     SELECT root_node_id, active_epoch, record_version, record_hash,
                            status, publication_fenced
                     FROM vault_shares
-                    WHERE id = $1 AND owner_id = $2
+                    WHERE id = $1 AND owner_id = $2 AND kind = 'recipient'
                 ",
             &[&share_id, &user.id],
         )
@@ -4388,7 +4395,7 @@ pub async fn begin_epoch_rotation(
                 SELECT root_node_id, active_epoch, record_version, record_hash,
                        status, publication_fenced
                 FROM vault_shares
-                WHERE id = $1 AND owner_id = $2
+                WHERE id = $1 AND owner_id = $2 AND kind = 'recipient'
                 FOR UPDATE
             ",
         &[&share_id, &user.id],
@@ -7480,6 +7487,105 @@ fn shared_download_plan_from_row(
             "published share envelope is inconsistent with its active epoch",
         ));
     }
+    let VerifiedShareWrappers {
+        wrappers,
+        wrapper_proofs,
+        directory,
+    } = verify_share_wrapper_snapshots(
+        &ShareWrapperContext {
+            node_id,
+            node_record_version,
+            record_hash: &record_hash,
+            generation_id: &generation_id,
+            generation_number: current_generation_number,
+            signer_ed25519_public_key: &node_signer_ed25519_public_key,
+            epoch_protocol_version,
+            epoch_wrapper_set_root: epoch_wrapper_set_root.as_deref(),
+            epoch_wrapper_count,
+        },
+        wrapper_snapshots,
+        directory_snapshot,
+    )?;
+    let bootstrap = decode_bootstrap(&bootstrap_cbor).map_err(error::ErrorInternalServerError)?;
+    let authorization_version = encode_bytes(share_authorization_version(
+        &share_id,
+        active_epoch,
+        user_id,
+        recipient_key_version,
+        share_record_version,
+        &envelope.envelope_hash,
+    ));
+    let response = DownloadPlanResponse {
+        node_id: node_id.to_owned(),
+        entry_type,
+        generation_number: current_generation_number,
+        generation_id: encode_bytes(generation_id),
+        ciphertext_length: ciphertext_length.unwrap_or(0),
+        crypto_chunk_bytes: crypto_chunk_bytes.unwrap_or(CRYPTO_CHUNK_BYTES as i32),
+        chunk_count: chunk_count.unwrap_or(0),
+        ciphertext_merkle_root: encode_bytes(
+            ciphertext_merkle_root.unwrap_or_else(|| bootstrap.ciphertext_merkle_root.to_vec()),
+        ),
+        download_url,
+        bootstrap_cbor: encode_bytes(bootstrap_cbor),
+        bootstrap_signature: encode_bytes(bootstrap_signature),
+        encrypted_manifest: encode_bytes(encrypted_manifest),
+        wrappers,
+        signer_key_version,
+        signer_ed25519_public_key: encode_bytes(node_signer_ed25519_public_key),
+        record_version: node_record_version,
+        record_hash: encode_bytes(record_hash),
+        share: Some(ShareDownloadMaterial {
+            share_id,
+            epoch: active_epoch,
+            root_node_id,
+            sender_id: owner_id,
+            recipient_id: user_id.to_owned(),
+            record_version: share_record_version,
+            previous_record_hash: share_previous_record_hash.map(encode_bytes),
+            envelope_cbor: encode_bytes(envelope_cbor),
+            envelope_signature: encode_bytes(envelope.signature),
+            envelope_hash: encode_bytes(envelope.envelope_hash),
+            sender_key_version: envelope.sender_key_version,
+            sender_x25519_public_key: encode_bytes(envelope.sender_x25519_public_key),
+            sender_ed25519_public_key: encode_bytes(envelope.sender_ed25519_public_key),
+            sender_fingerprint_sha256: encode_bytes(envelope.sender_fingerprint_sha256),
+            recipient_key_version,
+            authorization_version,
+            wrapper_proofs,
+            directory,
+        }),
+    };
+
+    Ok(Some(response))
+}
+
+/// The node and epoch a stored set of share wrappers must match.
+struct ShareWrapperContext<'a> {
+    node_id: &'a str,
+    node_record_version: i64,
+    record_hash: &'a [u8],
+    generation_id: &'a [u8],
+    generation_number: i64,
+    signer_ed25519_public_key: &'a [u8],
+    epoch_protocol_version: i16,
+    epoch_wrapper_set_root: Option<&'a [u8]>,
+    epoch_wrapper_count: Option<i32>,
+}
+
+struct VerifiedShareWrappers {
+    wrappers: Vec<String>,
+    wrapper_proofs: Vec<Option<ShareWrapperProofResponse>>,
+    directory: Option<ShareDirectoryResponse>,
+}
+
+/// Checks a node's stored share wrappers against their epoch commitment or
+/// signed share-wrapper directory, and encodes them with their proofs.
+fn verify_share_wrapper_snapshots(
+    context: &ShareWrapperContext<'_>,
+    wrapper_snapshots: Vec<SharedWrapperSnapshot>,
+    directory_snapshot: Option<SharedDirectorySnapshot>,
+) -> Result<VerifiedShareWrappers> {
     let commitment_sources = wrapper_snapshots
         .iter()
         .map(|wrapper| wrapper.commitment_source.as_str())
@@ -7495,9 +7601,8 @@ fn shared_download_plan_from_row(
             "share-wrapper directory is missing",
         ));
     }
-    let bootstrap = decode_bootstrap(&bootstrap_cbor).map_err(error::ErrorInternalServerError)?;
-    let epoch_root = epoch_wrapper_set_root
-        .as_deref()
+    let epoch_root = context
+        .epoch_wrapper_set_root
         .map(<[u8; 32]>::try_from)
         .transpose()
         .map_err(|_| error::ErrorInternalServerError("stored wrapper root is invalid"))?;
@@ -7507,11 +7612,11 @@ fn shared_download_plan_from_row(
                 .map_err(|_| error::ErrorInternalServerError("stored directory root is invalid"))?;
             let decoded = decode_share_directory(&directory.canonical_cbor)
                 .map_err(error::ErrorInternalServerError)?;
-            if decoded.node_id != node_id
-                || i64::try_from(decoded.record_version).ok() != Some(node_record_version)
-                || decoded.record_hash.as_slice() != record_hash
-                || decoded.generation_id.as_slice() != generation_id
-                || i64::try_from(decoded.generation_number).ok() != Some(current_generation_number)
+            if decoded.node_id != context.node_id
+                || i64::try_from(decoded.record_version).ok() != Some(context.node_record_version)
+                || decoded.record_hash.as_slice() != context.record_hash
+                || decoded.generation_id.as_slice() != context.generation_id
+                || i64::try_from(decoded.generation_number).ok() != Some(context.generation_number)
                 || i64::try_from(decoded.signer_key_version).ok()
                     != Some(directory.signer_key_version)
                 || decoded.wrapper_set_root != root
@@ -7524,7 +7629,7 @@ fn shared_download_plan_from_row(
             verify_ed25519_signature(
                 &directory.canonical_cbor,
                 &directory.signature,
-                &node_signer_ed25519_public_key,
+                context.signer_ed25519_public_key,
             )
             .map_err(error::ErrorInternalServerError)?;
             Ok((
@@ -7550,12 +7655,12 @@ fn shared_download_plan_from_row(
             (_, Some(leaf_index), Some(proof)) if proof.len() % 32 == 0 => {
                 match commitment_source.as_str() {
                     "epoch" => {
-                        if epoch_protocol_version != SHARE_ENVELOPE_VERSION as i16
+                        if context.epoch_protocol_version != SHARE_ENVELOPE_VERSION as i16
                             || !verify_wrapper_set_proof(
                                 wrapper_hash,
                                 leaf_index,
                                 &proof,
-                                epoch_wrapper_count.unwrap_or_default(),
+                                context.epoch_wrapper_count.unwrap_or_default(),
                                 epoch_root.unwrap_or_default(),
                             )
                         {
@@ -7612,57 +7717,11 @@ fn shared_download_plan_from_row(
             signature: encode_bytes(signature),
             wrapper_proofs: directory_proofs,
         });
-    let authorization_version = encode_bytes(share_authorization_version(
-        &share_id,
-        active_epoch,
-        user_id,
-        recipient_key_version,
-        share_record_version,
-        &envelope.envelope_hash,
-    ));
-    let response = DownloadPlanResponse {
-        node_id: node_id.to_owned(),
-        entry_type,
-        generation_number: current_generation_number,
-        generation_id: encode_bytes(generation_id),
-        ciphertext_length: ciphertext_length.unwrap_or(0),
-        crypto_chunk_bytes: crypto_chunk_bytes.unwrap_or(CRYPTO_CHUNK_BYTES as i32),
-        chunk_count: chunk_count.unwrap_or(0),
-        ciphertext_merkle_root: encode_bytes(
-            ciphertext_merkle_root.unwrap_or_else(|| bootstrap.ciphertext_merkle_root.to_vec()),
-        ),
-        download_url,
-        bootstrap_cbor: encode_bytes(bootstrap_cbor),
-        bootstrap_signature: encode_bytes(bootstrap_signature),
-        encrypted_manifest: encode_bytes(encrypted_manifest),
+    Ok(VerifiedShareWrappers {
         wrappers,
-        signer_key_version,
-        signer_ed25519_public_key: encode_bytes(node_signer_ed25519_public_key),
-        record_version: node_record_version,
-        record_hash: encode_bytes(record_hash),
-        share: Some(ShareDownloadMaterial {
-            share_id,
-            epoch: active_epoch,
-            root_node_id,
-            sender_id: owner_id,
-            recipient_id: user_id.to_owned(),
-            record_version: share_record_version,
-            previous_record_hash: share_previous_record_hash.map(encode_bytes),
-            envelope_cbor: encode_bytes(envelope_cbor),
-            envelope_signature: encode_bytes(envelope.signature),
-            envelope_hash: encode_bytes(envelope.envelope_hash),
-            sender_key_version: envelope.sender_key_version,
-            sender_x25519_public_key: encode_bytes(envelope.sender_x25519_public_key),
-            sender_ed25519_public_key: encode_bytes(envelope.sender_ed25519_public_key),
-            sender_fingerprint_sha256: encode_bytes(envelope.sender_fingerprint_sha256),
-            recipient_key_version,
-            authorization_version,
-            wrapper_proofs,
-            directory,
-        }),
-    };
-
-    Ok(Some(response))
+        wrapper_proofs,
+        directory,
+    })
 }
 
 enum SharedDownloadCpuResponse {
@@ -7715,7 +7774,10 @@ fn shared_metadata_response(response: SharedDownloadCpuResponse) -> Result<Metad
     }
 }
 
-fn shared_download_snapshot_from_row(row: tokio_postgres::Row) -> Result<SharedDownloadSnapshot> {
+/// Reads the `wrapper_snapshot` aggregate columns of a shared node row.
+fn shared_wrapper_snapshots_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<Vec<SharedWrapperSnapshot>> {
     let wrapper_cbors: Vec<Vec<u8>> = row.get("wrapper_cbors");
     let wrapper_leaf_indexes: Vec<Option<i32>> = row.get("wrapper_leaf_indexes");
     let wrapper_merkle_proofs: Vec<Option<Vec<u8>>> = row.get("wrapper_merkle_proofs");
@@ -7729,7 +7791,7 @@ fn shared_download_snapshot_from_row(row: tokio_postgres::Row) -> Result<SharedD
             "shared download wrapper snapshot is misaligned",
         ));
     }
-    let wrappers = wrapper_cbors
+    Ok(wrapper_cbors
         .into_iter()
         .zip(wrapper_leaf_indexes)
         .zip(wrapper_merkle_proofs)
@@ -7744,7 +7806,29 @@ fn shared_download_snapshot_from_row(row: tokio_postgres::Row) -> Result<SharedD
                 }
             },
         )
-        .collect();
+        .collect())
+}
+
+/// Reads the optional `directory_*` columns of a shared node row.
+fn shared_directory_snapshot_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<Option<SharedDirectorySnapshot>> {
+    let directory_cbor: Option<Vec<u8>> = row.get("directory_cbor");
+    directory_cbor
+        .map(|canonical_cbor| -> Result<_> {
+            Ok(SharedDirectorySnapshot {
+                canonical_cbor,
+                signature: required_snapshot_column(row, "directory_signature")?,
+                wrapper_set_root: required_snapshot_column(row, "directory_wrapper_set_root")?,
+                wrapper_count: required_snapshot_column(row, "directory_wrapper_count")?,
+                signer_key_version: required_snapshot_column(row, "directory_signer_key_version")?,
+            })
+        })
+        .transpose()
+}
+
+fn shared_download_snapshot_from_row(row: tokio_postgres::Row) -> Result<SharedDownloadSnapshot> {
+    let wrappers = shared_wrapper_snapshots_from_row(&row)?;
 
     let envelope_cbor: Option<Vec<u8>> = row.get("envelope_cbor");
     let Some(envelope_cbor) = envelope_cbor else {
@@ -7777,18 +7861,7 @@ fn shared_download_snapshot_from_row(row: tokio_postgres::Row) -> Result<SharedD
         )?,
     };
 
-    let directory_cbor: Option<Vec<u8>> = row.get("directory_cbor");
-    let directory = directory_cbor
-        .map(|canonical_cbor| -> Result<_> {
-            Ok(SharedDirectorySnapshot {
-                canonical_cbor,
-                signature: required_snapshot_column(&row, "directory_signature")?,
-                wrapper_set_root: required_snapshot_column(&row, "directory_wrapper_set_root")?,
-                wrapper_count: required_snapshot_column(&row, "directory_wrapper_count")?,
-                signer_key_version: required_snapshot_column(&row, "directory_signer_key_version")?,
-            })
-        })
-        .transpose()?;
+    let directory = shared_directory_snapshot_from_row(&row)?;
 
     Ok(SharedDownloadSnapshot {
         share_id: row.get("share_id"),

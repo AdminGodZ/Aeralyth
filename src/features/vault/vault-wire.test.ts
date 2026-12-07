@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  encodeCreateShareLinkPublication,
   encodeCreateSharePublication,
   encodeFolderBatchPublication,
   encodeInlineUploadBatch,
@@ -10,6 +11,48 @@ import {
 } from "@/features/vault/vault-wire";
 
 describe("vault binary publication wire", () => {
+  it("encodes a share link publication in the backend's field order", () => {
+    const encoded = encodeCreateShareLinkPublication({
+      shareId: "shr_a",
+      rootNodeId: "fil_r",
+      accessHash: new Uint8Array(32).fill(9),
+      accessScope: "account",
+      expiresAt: 0x0102,
+      wrappers: [new Uint8Array([1, 2])],
+      ownerEpochKey: {
+        wrapperId: new Uint8Array(16).fill(3),
+        ciphertext: new Uint8Array([4]),
+      },
+    });
+    const text = (value: string) =>
+      `${value.length.toString(16).padStart(8, "0")}${Buffer.from(value).toString("hex")}`;
+    expect(Buffer.from(encoded).toString("hex")).toBe(
+      "41564c5401070000" +
+        text("shr_a") +
+        text("fil_r") +
+        `00000020${"09".repeat(32)}` +
+        text("account") +
+        "0000000000000102" +
+        "00000001000000020102" +
+        `00000010${"03".repeat(16)}` +
+        "0000000104",
+    );
+    expect(() =>
+      encodeCreateShareLinkPublication({
+        shareId: "shr_a",
+        rootNodeId: "fil_r",
+        accessHash: new Uint8Array(31),
+        accessScope: "public",
+        expiresAt: null,
+        wrappers: [],
+        ownerEpochKey: {
+          wrapperId: new Uint8Array(16),
+          ciphertext: new Uint8Array(48),
+        },
+      }),
+    ).toThrow("access hash");
+  });
+
   it("matches the backend's stable version-1 node fixture", () => {
     const encoded = encodeNodePublication(
       [{ partNumber: 7, etag: "e", checksumSha256: "c" }],
