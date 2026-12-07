@@ -1,7 +1,12 @@
 import { readEncryptedFileBlob } from "@/features/vault/encrypted-download";
-import type { VaultManifest } from "@/features/vault/protocol";
+import type {
+  VaultDownloadPlan,
+  VaultManifest,
+} from "@/features/vault/protocol";
 import { getVaultDownloadPlan } from "@/features/vault/vault-api";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
+import { VAULT_LOCKING_EVENT } from "@/features/vault/vault-events";
+import { abortReason } from "@/lib/abort";
 
 export type PreviewKind = "image" | "video" | "audio" | "pdf" | "text";
 
@@ -168,10 +173,12 @@ export type PreviewVault = {
   client: VaultCryptoClient | null;
   openNode(
     nodeId: string,
-    plan?: Awaited<ReturnType<typeof getVaultDownloadPlan>>,
+    plan?: VaultDownloadPlan,
     signal?: AbortSignal,
   ): Promise<VaultManifest>;
 };
+
+export type PreviewRead = { blob: Blob; mimeType: string | null };
 
 /** Reads a whole file into memory, decrypting it when it is encrypted. */
 export async function readFileForPreview(
@@ -180,11 +187,17 @@ export async function readFileForPreview(
   {
     signal,
     onProgress,
-  }: { signal?: AbortSignal; onProgress?(value: number): void } = {},
-): Promise<{ blob: Blob; mimeType: string | null }> {
+    plan: knownPlan,
+  }: {
+    signal?: AbortSignal;
+    onProgress?(value: number): void;
+    /** A download plan the caller already holds for this file. */
+    plan?: VaultDownloadPlan;
+  } = {},
+): Promise<PreviewRead> {
   if (entry.e2eeState === "encrypted") {
     if (!vault.client) throw new Error("Unlock the vault to open this file.");
-    const plan = await getVaultDownloadPlan(entry.id, signal);
+    const plan = knownPlan ?? (await getVaultDownloadPlan(entry.id, signal));
     const manifest = await vault.openNode(entry.id, plan, signal);
     const blob = await readEncryptedFileBlob({
       plan,
@@ -202,4 +215,262 @@ export async function readFileForPreview(
   if (!response.ok) throw new Error("The file could not be loaded.");
   const blob = await response.blob();
   return { blob, mimeType: blob.type || null };
+}
+
+/**
+ * Recently read files, kept decrypted in memory so stepping back to one, or
+ * copying a file that was just previewed, does not download and decrypt it
+ * again. A file larger than the per-file limit is read but not kept. The
+ * cache empties when the vault locks.
+ */
+const PREVIEW_CACHE_MAX_ENTRIES = 8;
+const PREVIEW_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_ENTRY_BYTES = 32 * 1024 * 1024;
+/** Files read ahead of a click: the neighbours of an open preview. */
+export const MAX_PREVIEW_LOOKAHEAD_BYTES = 16 * 1024 * 1024;
+/** Reads started ahead of a click that nobody is waiting on yet. */
+const MAX_HELD_PREVIEW_READS = 2;
+/** Presigned download URLs outlive this by a wide margin. */
+const PREVIEW_PLAN_REUSE_MS = 45_000;
+const MAX_WARM_PREVIEW_PLANS = 32;
+
+/** A file as a listing names it: the record hash tells its revisions apart. */
+export type PreviewTarget = PreviewSource & { vaultRecordHash: string | null };
+
+type PreviewFlight = {
+  key: string;
+  promise: Promise<PreviewRead>;
+  controller: AbortController;
+  listeners: Set<(value: number) => void>;
+  lastProgress: number | null;
+  /** Callers waiting on the read, plus one while it is held ahead of a click. */
+  interested: number;
+};
+
+// Map order is recency: the first key is the least recently used.
+const previewCache = new Map<string, PreviewRead>();
+let previewCacheBytes = 0;
+const previewFlights = new Map<string, PreviewFlight>();
+const heldPreviewFlights: PreviewFlight[] = [];
+const warmPreviewPlans = new Map<
+  string,
+  { at: number; plan: Promise<VaultDownloadPlan> }
+>();
+// Reads that began before a lock must not repopulate the cache after it.
+let previewEpoch = 0;
+
+if (typeof window !== "undefined") {
+  window.addEventListener(VAULT_LOCKING_EVENT, clearPreviewCache);
+}
+
+/** Drops every decrypted preview and stops the reads still in flight. */
+export function clearPreviewCache(): void {
+  previewEpoch += 1;
+  previewCache.clear();
+  previewCacheBytes = 0;
+  warmPreviewPlans.clear();
+  heldPreviewFlights.length = 0;
+  for (const flight of previewFlights.values()) flight.controller.abort();
+  previewFlights.clear();
+}
+
+function previewCacheKey(target: PreviewTarget): string | null {
+  return target.e2eeState === "encrypted" && target.vaultRecordHash
+    ? `${target.id}:${target.vaultRecordHash}`
+    : null;
+}
+
+function rememberPreview(key: string, read: PreviewRead): void {
+  if (read.blob.size > PREVIEW_CACHE_MAX_ENTRY_BYTES) return;
+  const previous = previewCache.get(key);
+  if (previous) previewCacheBytes -= previous.blob.size;
+  previewCache.delete(key);
+  previewCache.set(key, read);
+  previewCacheBytes += read.blob.size;
+  for (const [oldestKey, oldest] of previewCache) {
+    if (
+      previewCache.size <= PREVIEW_CACHE_MAX_ENTRIES &&
+      previewCacheBytes <= PREVIEW_CACHE_MAX_BYTES
+    ) {
+      break;
+    }
+    previewCache.delete(oldestKey);
+    previewCacheBytes -= oldest.blob.size;
+  }
+}
+
+function warmPreviewPlan(
+  key: string,
+  nodeId: string,
+): Promise<VaultDownloadPlan> {
+  const existing = warmPreviewPlans.get(key);
+  if (existing && Date.now() - existing.at < PREVIEW_PLAN_REUSE_MS) {
+    return existing.plan;
+  }
+  const entry = { at: Date.now(), plan: getVaultDownloadPlan(nodeId) };
+  warmPreviewPlans.delete(key);
+  warmPreviewPlans.set(key, entry);
+  entry.plan.catch(() => {
+    if (warmPreviewPlans.get(key) === entry) warmPreviewPlans.delete(key);
+  });
+  for (const oldestKey of warmPreviewPlans.keys()) {
+    if (warmPreviewPlans.size <= MAX_WARM_PREVIEW_PLANS) break;
+    warmPreviewPlans.delete(oldestKey);
+  }
+  return entry.plan;
+}
+
+function startPreviewFlight(
+  key: string,
+  target: PreviewTarget,
+  vault: PreviewVault,
+): PreviewFlight {
+  const controller = new AbortController();
+  const epoch = previewEpoch;
+  const flight: PreviewFlight = {
+    key,
+    promise: Promise.resolve({ blob: new Blob(), mimeType: null }),
+    controller,
+    listeners: new Set(),
+    lastProgress: null,
+    interested: 0,
+  };
+  flight.promise = (async () => {
+    try {
+      const plan = await warmPreviewPlan(key, target.id);
+      controller.signal.throwIfAborted();
+      const read = await readFileForPreview(target, vault, {
+        signal: controller.signal,
+        plan,
+        onProgress(value) {
+          flight.lastProgress = value;
+          for (const listener of flight.listeners) listener(value);
+        },
+      });
+      if (epoch === previewEpoch) rememberPreview(key, read);
+      return read;
+    } finally {
+      // The plan served its read; a later one starts from a fresh plan.
+      warmPreviewPlans.delete(key);
+      if (previewFlights.get(key) === flight) previewFlights.delete(key);
+      const held = heldPreviewFlights.indexOf(flight);
+      if (held !== -1) heldPreviewFlights.splice(held, 1);
+    }
+  })();
+  // A read nobody waits on any more must not surface as an unhandled error.
+  flight.promise.catch(() => undefined);
+  previewFlights.set(key, flight);
+  return flight;
+}
+
+function leavePreviewFlight(flight: PreviewFlight): void {
+  flight.interested -= 1;
+  if (flight.interested > 0) return;
+  flight.controller.abort();
+  if (previewFlights.get(flight.key) === flight) {
+    previewFlights.delete(flight.key);
+  }
+}
+
+/**
+ * Reads a file for display, from memory when it was read a moment ago and
+ * otherwise by joining or starting its one shared download. Aborting `signal`
+ * stops this caller waiting; the download itself stops once nobody waits.
+ */
+export function readPreview(
+  target: PreviewTarget,
+  vault: PreviewVault,
+  {
+    signal,
+    onProgress,
+  }: { signal?: AbortSignal; onProgress?(value: number): void } = {},
+): Promise<PreviewRead> {
+  const key = previewCacheKey(target);
+  if (!key) return readFileForPreview(target, vault, { signal, onProgress });
+  const cached = previewCache.get(key);
+  if (cached) {
+    previewCache.delete(key);
+    previewCache.set(key, cached);
+    return Promise.resolve(cached);
+  }
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  const flight =
+    previewFlights.get(key) ?? startPreviewFlight(key, target, vault);
+  flight.interested += 1;
+  if (onProgress) {
+    flight.listeners.add(onProgress);
+    if (flight.lastProgress !== null) onProgress(flight.lastProgress);
+  }
+  return new Promise<PreviewRead>((resolve, reject) => {
+    let left = false;
+    const leave = () => {
+      if (left) return;
+      left = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (onProgress) flight.listeners.delete(onProgress);
+      leavePreviewFlight(flight);
+    };
+    const onAbort = () => {
+      leave();
+      reject(abortReason(signal));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    flight.promise.then(
+      (read) => {
+        leave();
+        resolve(read);
+      },
+      (failure: unknown) => {
+        leave();
+        reject(failure);
+      },
+    );
+  });
+}
+
+/**
+ * Fetches a file's download plan and opens its key before it is asked for,
+ * which is one request and no file bytes: enough of a head start for the
+ * pointer resting on a file.
+ */
+export function warmPreview(target: PreviewTarget, vault: PreviewVault): void {
+  const key = previewCacheKey(target);
+  if (
+    !key ||
+    !vault.client ||
+    previewCache.has(key) ||
+    previewFlights.has(key)
+  ) {
+    return;
+  }
+  warmPreviewPlan(key, target.id)
+    .then((plan) => vault.openNode(target.id, plan))
+    .catch(() => undefined);
+}
+
+/**
+ * Starts reading a file that is about to be shown: the one being pressed, or
+ * the neighbours of an open preview. Only a few such reads are held at a
+ * time; an older one that nobody opened is stopped to make room.
+ */
+export function prefetchPreview(
+  target: PreviewTarget,
+  vault: PreviewVault,
+): void {
+  const key = previewCacheKey(target);
+  if (
+    !key ||
+    !vault.client ||
+    previewCache.has(key) ||
+    previewFlights.has(key)
+  ) {
+    return;
+  }
+  const flight = startPreviewFlight(key, target, vault);
+  flight.interested += 1;
+  heldPreviewFlights.push(flight);
+  while (heldPreviewFlights.length > MAX_HELD_PREVIEW_READS) {
+    const oldest = heldPreviewFlights.shift();
+    if (oldest) leavePreviewFlight(oldest);
+  }
 }

@@ -27,9 +27,11 @@ import {
 } from "@/features/vault/copy-to-clipboard";
 import {
   MAX_PREVIEW_BYTES,
+  MAX_PREVIEW_LOOKAHEAD_BYTES,
   type PreviewKind,
+  prefetchPreview,
   previewBlobType,
-  readFileForPreview,
+  readPreview,
 } from "@/features/vault/file-preview";
 import { useOptionalVault } from "@/features/vault/vault-provider";
 import { isAbortError } from "@/lib/abort";
@@ -103,6 +105,7 @@ export function FilePreviewDialog({
   const next =
     index !== -1 && index + 1 < entries.length ? entries[index + 1] : null;
   const preview = useFilePreview(entry);
+  usePreviewLookahead(preview.status === "ready", next, previous);
   const copy = useCopyFeedback(entry?.id ?? null);
   const copyKind = entry ? copyKindOf(entry.kind, entry.sizeBytes) : null;
 
@@ -410,6 +413,48 @@ function useCopyFeedback(entryId: string | null) {
   };
 }
 
+/**
+ * Once the open file is on screen, reads the files either side of it, so the
+ * arrow keys show the next one from memory. Video and audio are left out:
+ * they are the large ones, and stepping past them should not download them.
+ */
+function usePreviewLookahead(
+  ready: boolean,
+  next: FilePreviewEntry | null,
+  previous: FilePreviewEntry | null,
+): void {
+  // A share-link page reads through its own reader and has no vault to
+  // read ahead with.
+  const reader = useContext(FilePreviewReaderContext);
+  const vault = useOptionalVault();
+  const client = reader ? null : (vault?.client ?? null);
+  const openNode = vault?.openNode ?? null;
+  // The listing rebuilds these objects on every render; the effect follows
+  // the files they name instead.
+  const neighboursRef = useRef({ next, previous });
+  neighboursRef.current = { next, previous };
+  const nextKey = next ? `${next.id}:${next.vaultRecordHash ?? ""}` : null;
+  const previousKey = previous
+    ? `${previous.id}:${previous.vaultRecordHash ?? ""}`
+    : null;
+  useEffect(() => {
+    if (!ready || !client || !openNode || (!nextKey && !previousKey)) return;
+    const neighbours = neighboursRef.current;
+    // The next file first: it is the likelier step.
+    for (const neighbour of [neighbours.next, neighbours.previous]) {
+      if (
+        neighbour &&
+        (neighbour.kind === "image" ||
+          neighbour.kind === "pdf" ||
+          neighbour.kind === "text") &&
+        neighbour.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES
+      ) {
+        prefetchPreview(neighbour, { client, openNode });
+      }
+    }
+  }, [client, nextKey, openNode, previousKey, ready]);
+}
+
 function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
   const reader = useContext(FilePreviewReaderContext);
   const vault = useOptionalVault();
@@ -457,8 +502,8 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
         if (reader) {
           read = await reader(entryId, options);
         } else if (openNode) {
-          read = await readFileForPreview(
-            { id: entryId, e2eeState },
+          read = await readPreview(
+            { id: entryId, e2eeState, vaultRecordHash: recordHash },
             { client, openNode },
             options,
           );
@@ -504,6 +549,7 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     openNode,
     previewKey,
     reader,
+    recordHash,
     tooLarge,
   ]);
 

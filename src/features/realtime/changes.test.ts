@@ -29,6 +29,33 @@ describe("realtime refresh coordination", () => {
     coordinator.dispose();
   });
 
+  it("refreshes at once after a quiet spell and spaces out a burst", () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn();
+    const coordinator = new RefreshCoordinator(refresh);
+    coordinator.request([{ scope: "files", folderIds: ["a"] }]);
+    vi.advanceTimersByTime(0);
+    expect(refresh).toHaveBeenCalledOnce();
+    // Changes that follow closely merge into one refresh a moment later.
+    coordinator.request([{ scope: "files", folderIds: ["b"] }]);
+    vi.advanceTimersByTime(100);
+    coordinator.request([{ scope: "files", folderIds: ["c"] }]);
+    vi.advanceTimersByTime(199);
+    expect(refresh).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(1);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenLastCalledWith(
+      [{ scope: "files", folderIds: ["b", "c"] }],
+      false,
+    );
+    // The burst is over, so the next change is not held back either.
+    vi.advanceTimersByTime(1_000);
+    coordinator.request([{ scope: "files", folderIds: ["d"] }]);
+    vi.advanceTimersByTime(0);
+    expect(refresh).toHaveBeenCalledTimes(3);
+    coordinator.dispose();
+  });
+
   it("defers updates during a local mutation and follows an older in-flight refresh", () => {
     vi.useFakeTimers();
     const refresh = vi.fn();

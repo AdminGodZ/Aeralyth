@@ -1,4 +1,7 @@
-import type { VaultManifest } from "@/features/vault/protocol";
+import type {
+  VaultDownloadPlan,
+  VaultManifest,
+} from "@/features/vault/protocol";
 import { enqueueShareDirectorySync } from "@/features/vault/share-directory-sync";
 import {
   getVaultDownloadPlan,
@@ -40,7 +43,7 @@ type RenameDependencies = {
   csrfToken: string;
   openNode(
     nodeId: string,
-    plan?: Awaited<ReturnType<typeof getVaultDownloadPlan>>,
+    plan?: VaultDownloadPlan,
     signal?: AbortSignal,
   ): Promise<VaultManifest>;
 };
@@ -49,19 +52,32 @@ type RenameDependencies = {
  * Renames an encrypted file or folder by publishing its next record. The
  * content and node key stay untouched; a head that moved since the plan was
  * read is retried once against the fresh head.
+ *
+ * `warmPlan` is a plan read while the new name was still being typed. It
+ * serves the first attempt only, so saving costs one request instead of two;
+ * a plan that failed to load or has gone stale falls back to a fresh read.
  */
 export async function renameVaultNode(
   { client, csrfToken, openNode }: RenameDependencies,
   nodeId: string,
   name: string,
   signal?: AbortSignal,
+  warmPlan?: Promise<VaultDownloadPlan>,
 ): Promise<{ published: VaultPublishResponse; manifest: VaultManifest }> {
   const nameError = getItemNameError(name);
   if (nameError) throw new Error(nameError);
   const normalized = normalizeItemName(name);
 
   for (let attempt = 0; ; attempt += 1) {
-    const plan = await getVaultDownloadPlan(nodeId, signal);
+    const warm =
+      attempt === 0 && warmPlan
+        ? await warmPlan.catch(() => undefined)
+        : undefined;
+    signal?.throwIfAborted();
+    const plan =
+      warm?.nodeId === nodeId
+        ? warm
+        : await getVaultDownloadPlan(nodeId, signal);
     if (plan.share) throw new Error("Only the owner can rename this item.");
     // Opening the node also opens any locked ancestors its key is wrapped by.
     await openNode(nodeId, plan, signal);

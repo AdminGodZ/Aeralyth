@@ -31,6 +31,7 @@ import type {
   VaultDownloadPlan,
   VaultManifest,
   VaultMetadataReference,
+  VaultUnlockMaterial,
 } from "@/features/vault/protocol";
 import {
   cancelShareDirectorySyncForLock,
@@ -47,6 +48,8 @@ import {
   VaultCryptoClient,
   VaultWorkerError,
 } from "@/features/vault/vault-client";
+import { takeEarlyUnlockMaterial } from "@/features/vault/vault-early-start";
+import { VAULT_LOCKING_EVENT } from "@/features/vault/vault-events";
 import type {
   VaultCachedMetadataResult,
   VaultMetadataOpenResult,
@@ -116,7 +119,7 @@ type VaultContextValue = {
   ): void;
 };
 
-export const VAULT_LOCKING_EVENT = "aeralyth:vault-locking";
+export { VAULT_LOCKING_EVENT };
 
 const VAULT_RESUME_PERSIST_INTERVAL_MS = 1_000;
 
@@ -153,7 +156,7 @@ function useVaultProviderController({
   const nodeOpenFlightsRef = useRef(new Map<string, Promise<VaultManifest>>());
   const [metadataResolver] = useState(() => new VaultMetadataResolver());
   const [unlockPrewarm] = useState(
-    () => new VaultUnlockPrewarm<VaultCryptoClient>(getUnlockMaterial),
+    () => new VaultUnlockPrewarm<VaultCryptoClient>(readUnlockMaterial),
   );
   const lockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lockDeadlineRef = useRef(0);
@@ -304,7 +307,7 @@ function useVaultProviderController({
       let client: VaultCryptoClient | null = null;
       try {
         client = unlockPrewarm.claimClient(getClient(true));
-        const material = await getUnlockMaterial();
+        const material = await readUnlockMaterial();
         const resumed = await client.resume(
           marker.sessionId,
           csrfToken,
@@ -1015,6 +1018,18 @@ function RecoveryKeyConfirmation({
       </DialogFooter>
     </>
   );
+}
+
+/**
+ * The unlock material, taken from the request the page made before its
+ * scripts loaded when that one is still unclaimed and fresh. Resuming and the
+ * unlock dialog both read it here, so a marker that turns out to have expired
+ * does not cost the dialog a second request.
+ */
+async function readUnlockMaterial(
+  signal?: AbortSignal,
+): Promise<VaultUnlockMaterial> {
+  return (await takeEarlyUnlockMaterial()) ?? (await getUnlockMaterial(signal));
 }
 
 function getRequiredParentId(error: unknown): string | null {

@@ -656,11 +656,9 @@ export async function getFilesState(
         ...(sort ? { sort } : {}),
         ...(sort && direction ? { direction } : {}),
         ...(cursor ? { cursor } : {}),
-        // Folder views carry their first page of metadata plans so the
+        // Every listing carries its first page of metadata plans so the
         // browser can decrypt names without its own metadata-plans round trip.
-        ...(view === "files" || view === "shared"
-          ? { includePlans: "true" }
-          : {}),
+        includePlans: "true",
       })}`,
       {
         headers: getForwardedHeaders(requestHeaders, cookie),

@@ -15,10 +15,17 @@ export type VaultNamePresentation =
 export function getVaultNamePresentation({
   node,
   unlocked,
+  unlocking = false,
   resolution,
 }: {
   node: VaultNamedNode;
   unlocked: boolean;
+  /**
+   * The vault is being unlocked or resumed right now. Names are on their way,
+   * so they show as pending instead of flashing a "Locked" label that the
+   * real name replaces a moment later.
+   */
+  unlocking?: boolean;
   resolution?: VaultNameResolution;
 }): VaultNamePresentation {
   if (node.e2eeState !== "encrypted") {
@@ -26,7 +33,9 @@ export function getVaultNamePresentation({
   }
 
   if (!unlocked) {
-    return { status: "locked", name: lockedName(node.entryType) };
+    return unlocking
+      ? { status: "pending", name: null }
+      : { status: "locked", name: lockedName(node.entryType) };
   }
 
   if (!resolution) {

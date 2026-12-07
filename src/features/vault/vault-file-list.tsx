@@ -23,9 +23,9 @@ import {
   X,
 } from "lucide-react";
 import dynamic from "next/dynamic";
-import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { IntentLink, LinkPendingIndicator } from "@/components/intent-link";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -49,13 +49,18 @@ import {
 } from "@/features/vault/copy-to-clipboard";
 import { downloadEncryptedFile } from "@/features/vault/encrypted-download";
 import {
+  canPreview,
+  MAX_PREVIEW_LOOKAHEAD_BYTES,
   type PreviewKind,
+  prefetchPreview,
   previewKindOf,
-  readFileForPreview,
+  readPreview,
+  warmPreview,
 } from "@/features/vault/file-preview";
 import { FilePreviewDialog } from "@/features/vault/file-preview-dialog";
 import { MoveDialog } from "@/features/vault/move-dialog";
 import type {
+  VaultDownloadPlan,
   VaultMetadataPlan,
   VaultMetadataReference,
 } from "@/features/vault/protocol";
@@ -63,6 +68,7 @@ import { RenameDialog } from "@/features/vault/rename-dialog";
 import {
   type FileTreeMutation,
   getVaultDownloadPlan,
+  MAX_VAULT_DOWNLOAD_PLAN_BATCH,
   mutateFileTree,
   mutateFileTrees,
 } from "@/features/vault/vault-api";
@@ -151,6 +157,13 @@ type DownloadSession = {
   kind: "file" | "folder";
   progress: DownloadProgress;
 };
+
+/** How long the pointer rests on a file before its plan is fetched. */
+const PREVIEW_REST_MS = 80;
+
+// One collator for the whole sort: `localeCompare` with options builds a new
+// one for every comparison.
+const fileNameCollator = new Intl.Collator(undefined, { sensitivity: "base" });
 
 const fileDateFormatter = new Intl.DateTimeFormat("en", {
   dateStyle: "medium",
@@ -469,6 +482,7 @@ function useVaultFileListController({
       const presentation = getVaultNamePresentation({
         node: entry,
         unlocked: vault.state === "unlocked",
+        unlocking: vault.state === "unlocking",
         resolution,
       });
 
@@ -512,9 +526,7 @@ function useVaultFileListController({
       if (sort === "name") {
         comparison =
           left.resolved && right.resolved
-            ? left.name.localeCompare(right.name, undefined, {
-                sensitivity: "base",
-              })
+            ? fileNameCollator.compare(left.name, right.name)
             : left.id.localeCompare(right.id);
       }
       if (sort === "size")
@@ -624,12 +636,13 @@ function useVaultFileListController({
     targets: ResolvedEntry[],
     mutation: FileTreeMutation,
   ): Promise<void> {
+    // Only a running move holds these back. Deleting or restoring one item
+    // after another does not wait for the previous request: each call removes
+    // its rows at once, and the requests queue in the vault's recursive lane.
     if (targets.length === 0 || mutationBusyRef.current) return;
 
-    mutationBusyRef.current = true;
     const endRealtimeMutation = beginRealtimeMutation();
     for (const entry of targets) optimisticRemoved.current.add(entry.id);
-    setMutationBusy(true);
 
     const targetIds = new Set(targets.map((entry) => entry.id));
     setDeleteError(null);
@@ -668,8 +681,6 @@ function useVaultFileListController({
         }
       }
     } finally {
-      mutationBusyRef.current = false;
-      setMutationBusy(false);
       endRealtimeMutation();
     }
     if (failed.length === 0) return;
@@ -696,6 +707,24 @@ function useVaultFileListController({
     );
   }
 
+  // The rename dialog is open for as long as typing takes, which is ample
+  // time to read the item's plan and open its key. Saving then costs the one
+  // request that publishes the new name.
+  const renameWarmPlanRef = useRef<{
+    entryId: string;
+    plan: Promise<VaultDownloadPlan>;
+  } | null>(null);
+  function changeRenameEntry(entry: ResolvedEntry | null): void {
+    setRenameEntry(entry);
+    renameWarmPlanRef.current = null;
+    if (entry?.e2eeState !== "encrypted" || vault.state !== "unlocked") return;
+    const plan = getVaultDownloadPlan(entry.id);
+    renameWarmPlanRef.current = { entryId: entry.id, plan };
+    plan
+      .then((ready) => vault.openNode(entry.id, ready))
+      .catch(() => undefined);
+  }
+
   async function rename(entry: ResolvedEntry, name: string): Promise<void> {
     const endRealtimeMutation = beginRealtimeMutation();
     try {
@@ -704,10 +733,14 @@ function useVaultFileListController({
           vault.requestUnlock();
           throw new Error("Unlock the vault to rename encrypted items.");
         }
+        const warm = renameWarmPlanRef.current;
+        renameWarmPlanRef.current = null;
         const { published, manifest } = await renameVaultNode(
           { client: vault.client, csrfToken, openNode: vault.openNode },
           entry.id,
           name,
+          undefined,
+          warm?.entryId === entry.id ? warm.plan : undefined,
         );
         // The listing shows the new record at once; the realtime refresh that
         // follows carries the same record hash.
@@ -774,12 +807,32 @@ function useVaultFileListController({
     const leavesListing = sectionKey === "files";
     const failed: ResolvedEntry[] = [];
     let reason: string | null = null;
-    try {
-      // Names are encrypted, so only this browser can spot a clash.
-      const destination = await listFolderContents(
-        destinationId,
-        vault.resolveMetadata,
+    // The rows leave at once; the checks and requests below run behind them,
+    // and whatever cannot move comes back with the reason.
+    const movedIds = new Set(movable.map((entry) => entry.id));
+    if (leavesListing) {
+      for (const entryId of movedIds) optimisticRemoved.current.add(entryId);
+      setLocalEntries((current) =>
+        current.filter((entry) => !movedIds.has(entry.id)),
       );
+    }
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const entryId of movedIds) next.delete(entryId);
+      return next;
+    });
+    try {
+      // One batched request reads every item's plan and the destination's,
+      // while the destination is listed: names are encrypted, so only this
+      // browser can spot a clash.
+      const [destination, plans] = await Promise.all([
+        listFolderContents(destinationId, vault.resolveMetadata),
+        readMovePlans(
+          vault.getDownloadPlans,
+          movable.map((entry) => entry.id),
+          destinationId,
+        ),
+      ]);
       const taken = new Set(
         destination.entries.map((entry) => entry.name.toLocaleLowerCase()),
       );
@@ -787,40 +840,40 @@ function useVaultFileListController({
         taken.has(entry.name.toLocaleLowerCase()),
       );
       if (clash) {
-        throw new Error(
-          `An item named “${clash.name}” is already in that folder.`,
-        );
-      }
-      const movedIds = new Set(movable.map((entry) => entry.id));
-      if (leavesListing) {
-        for (const entryId of movedIds) optimisticRemoved.current.add(entryId);
-        setLocalEntries((current) =>
-          current.filter((entry) => !movedIds.has(entry.id)),
-        );
-      }
-      setSelectedIds((current) => {
-        const next = new Set(current);
-        for (const entryId of movedIds) next.delete(entryId);
-        return next;
-      });
-      for (const entry of movable) {
-        try {
-          // The server serializes an owner's moves; one at a time keeps every
-          // failure attributable to its item.
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop
-          await moveVaultNode(
-            { client, csrfToken, openNode: vault.openNode },
-            entry.id,
-            destinationId,
-          );
-        } catch (failure) {
-          failed.push(entry);
-          reason ??=
-            failure instanceof Error && failure.message
-              ? failure.message
-              : null;
+        failed.push(...movable);
+        reason = `An item named “${clash.name}” is already in that folder.`;
+      } else {
+        for (const entry of movable) {
+          try {
+            // The server serializes an owner's moves; one at a time keeps
+            // every failure attributable to its item.
+            // react-doctor-disable-next-line react-doctor/async-await-in-loop
+            await moveVaultNode(
+              { client, csrfToken, openNode: vault.openNode },
+              entry.id,
+              destinationId,
+              undefined,
+              {
+                plan: plans.get(entry.id),
+                destinationPlan: destinationId
+                  ? plans.get(destinationId)
+                  : undefined,
+              },
+            );
+          } catch (failure) {
+            failed.push(entry);
+            reason ??=
+              failure instanceof Error && failure.message
+                ? failure.message
+                : null;
+          }
         }
       }
+    } catch (failure) {
+      // Nothing was published: the listing or the plans could not be read.
+      failed.push(...movable.filter((entry) => !failed.includes(entry)));
+      reason ??=
+        failure instanceof Error && failure.message ? failure.message : null;
     } finally {
       mutationBusyRef.current = false;
       setMutationBusy(false);
@@ -836,6 +889,9 @@ function useVaultFileListController({
         ),
       ]);
     }
+    setSelectedIds(
+      (current) => new Set([...current, ...failed.map((entry) => entry.id)]),
+    );
     throw new Error(
       failed.length === 1
         ? (reason ?? "The item could not be moved.")
@@ -919,7 +975,7 @@ function useVaultFileListController({
       copyNoticeTimerRef.current = setTimeout(() => setCopyNotice(null), 4000);
     };
     showNotice({ tone: "status", text: `Copying “${entry.name}”…` });
-    const blob = readFileForPreview(entry, vault).then((read) => read.blob);
+    const blob = readPreview(entry, vault).then((read) => read.blob);
     copyFileToClipboard(kind, blob).then(
       () =>
         showNotice({
@@ -943,6 +999,53 @@ function useVaultFileListController({
   useEffect(
     () => () => {
       if (copyNoticeTimerRef.current) clearTimeout(copyNoticeTimerRef.current);
+    },
+    [],
+  );
+
+  /**
+   * Gets a head start on opening a file. Resting the pointer on it fetches
+   * its download plan and opens its key, which is one request and no file
+   * bytes; pressing it starts the download, a moment before the click lands.
+   */
+  const previewIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  function previewIntent(
+    entry: ResolvedEntry,
+    stage: "rest" | "press" | "leave",
+  ): void {
+    if (previewIntentTimerRef.current) {
+      clearTimeout(previewIntentTimerRef.current);
+      previewIntentTimerRef.current = null;
+    }
+    if (
+      stage === "leave" ||
+      vault.state !== "unlocked" ||
+      entry.e2eeState !== "encrypted" ||
+      !canPreview(entry.previewKind, entry.sizeBytes)
+    ) {
+      return;
+    }
+    if (stage === "press") {
+      // A press can also begin a drag, so only a modest file is read ahead.
+      if (entry.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES) {
+        prefetchPreview(entry, vault);
+      } else {
+        warmPreview(entry, vault);
+      }
+      return;
+    }
+    previewIntentTimerRef.current = setTimeout(() => {
+      previewIntentTimerRef.current = null;
+      warmPreview(entry, vault);
+    }, PREVIEW_REST_MS);
+  }
+  useEffect(
+    () => () => {
+      if (previewIntentTimerRef.current) {
+        clearTimeout(previewIntentTimerRef.current);
+      }
     },
     [],
   );
@@ -1151,9 +1254,10 @@ function useVaultFileListController({
       onShareEntryChange: setShareEntry,
       onSortChange: changeSort,
       onPreviewIdChange: setPreviewId,
+      onPreviewIntent: previewIntent,
       previewId,
       onRename: rename,
-      onRenameEntryChange: setRenameEntry,
+      onRenameEntryChange: changeRenameEntry,
       renameEntry,
       moveTargets,
       moveError,
@@ -1204,6 +1308,7 @@ function VaultFileListView({
   currentUserId,
   previewId,
   onPreviewIdChange,
+  onPreviewIntent,
   renameEntry,
   onRenameEntryChange,
   onRename,
@@ -1247,6 +1352,10 @@ function VaultFileListView({
   currentUserId: string;
   previewId: string | null;
   onPreviewIdChange(id: string | null): void;
+  onPreviewIntent(
+    entry: ResolvedEntry,
+    stage: "rest" | "press" | "leave",
+  ): void;
   renameEntry: ResolvedEntry | null;
   onRenameEntryChange(entry: ResolvedEntry | null): void;
   onRename(entry: ResolvedEntry, name: string): Promise<void>;
@@ -1458,7 +1567,9 @@ function VaultFileListView({
           </>
         )}
       </div>
-      {vault.enabled && vault.state !== "unlocked" ? (
+      {vault.enabled &&
+      vault.state !== "unlocked" &&
+      vault.state !== "unlocking" ? (
         <button
           type="button"
           onClick={vault.requestUnlock}
@@ -1528,6 +1639,8 @@ function VaultFileListView({
             selected={entry.resolved && selectedIds.has(entry.id)}
             onDownload={() => void onDownload(entry)}
             onDelete={() => void onMoveToTrash([entry])}
+            onRestore={() => void onRestore([entry])}
+            onDeletePermanently={() => void onDeletePermanently([entry])}
             onFavorite={() => void onFavorite(entry)}
             onPrefetchFolder={() =>
               void vault.prefetchFolderMetadata(
@@ -1573,6 +1686,7 @@ function VaultFileListView({
                 ? () => onPreviewIdChange(entry.id)
                 : undefined
             }
+            onPreviewIntent={(stage) => onPreviewIntent(entry, stage)}
             onCopy={
               isCopyable(entry, sectionKey) &&
               copyKindOf(entry.previewKind, entry.sizeBytes)
@@ -1704,6 +1818,8 @@ function VaultFileRow({
   selected,
   onDownload,
   onDelete,
+  onRestore,
+  onDeletePermanently,
   onFavorite,
   onPrefetchFolder,
   onSelectedChange,
@@ -1711,6 +1827,7 @@ function VaultFileRow({
   onRename,
   onMove,
   onPreview,
+  onPreviewIntent,
   onCopy,
   drag,
   drop,
@@ -1724,14 +1841,18 @@ function VaultFileRow({
   selected: boolean;
   onDownload(): void;
   onDelete(): void;
+  onRestore(): void;
+  onDeletePermanently(): void;
   onFavorite(): void;
   onPrefetchFolder(): void;
   onSelectedChange(selected: boolean): void;
   onShare(): void;
   /** Present for items the current user can rename. */
   onRename?(): void;
-  /** Present for image files that open in the preview on click. */
+  /** Present for files that open in the preview on click. */
   onPreview?(): void;
+  /** Signs that the file is about to be opened, ahead of the click. */
+  onPreviewIntent(stage: "rest" | "press" | "leave"): void;
   /** Present for items the current user can move. */
   onMove?(): void;
   /** Present for image and text files that can go on the clipboard. */
@@ -1829,7 +1950,9 @@ function VaultFileRow({
         />
       </span>
       {isFolder && !isTrash && entry.resolved ? (
-        <Link
+        // Resting on a folder fetches its page and decrypts its names, so
+        // the click that follows renders from memory.
+        <IntentLink
           href={{
             pathname: sectionKey === "shared" ? "/shared" : "/files",
             query: { folder: entry.id },
@@ -1842,12 +1965,17 @@ function VaultFileRow({
         >
           <Icon className="size-5 shrink-0 text-primary" aria-hidden="true" />
           <span className="truncate font-medium">{entry.name}</span>
-        </Link>
+          <LinkPendingIndicator />
+        </IntentLink>
       ) : onPreview ? (
         <button
           type="button"
           className="group flex min-w-0 items-center gap-3 text-left"
           onClick={onPreview}
+          onPointerEnter={() => onPreviewIntent("rest")}
+          onPointerLeave={() => onPreviewIntent("leave")}
+          onPointerDown={() => onPreviewIntent("press")}
+          onFocus={() => onPreviewIntent("rest")}
           aria-label={`Preview ${entry.name}`}
         >
           <Icon className="size-5 shrink-0 text-primary" aria-hidden="true" />
@@ -1929,24 +2057,21 @@ function VaultFileRow({
           <DropdownMenuContent align="end" className="min-w-44">
             {isTrash ? (
               <>
-                <ActionMenuForm
-                  action={`/api/files/${entry.id}/restore`}
-                  csrfToken={csrfToken}
-                  disabled={mutationBusy}
-                >
+                {/* The row leaves at once and comes back if the request
+                    fails; posting a form here reloaded the whole page. */}
+                <DropdownMenuItem disabled={mutationBusy} onSelect={onRestore}>
                   <RotateCcw className="size-4" aria-hidden="true" />
                   Restore
-                </ActionMenuForm>
+                </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <ActionMenuForm
-                  action={`/api/files/${entry.id}/delete`}
-                  csrfToken={csrfToken}
-                  destructive
+                <DropdownMenuItem
+                  variant="destructive"
                   disabled={mutationBusy}
+                  onSelect={onDeletePermanently}
                 >
                   <Trash2 className="size-4" aria-hidden="true" />
                   Delete
-                </ActionMenuForm>
+                </DropdownMenuItem>
               </>
             ) : (
               <>
@@ -2063,28 +2188,56 @@ function ActionMenuForm({
   action,
   csrfToken,
   children,
-  destructive,
-  disabled,
 }: {
   action: string;
   csrfToken: string;
   children: React.ReactNode;
-  destructive?: boolean;
-  disabled?: boolean;
 }) {
   return (
     <form action={action} method="post" className="contents">
       <input type="hidden" name="csrf_token" value={csrfToken} />
-      <DropdownMenuItem
-        asChild
-        variant={destructive ? "destructive" : "default"}
-      >
-        <button type="submit" className="w-full" disabled={disabled}>
+      <DropdownMenuItem asChild>
+        <button type="submit" className="w-full">
           {children}
         </button>
       </DropdownMenuItem>
     </form>
   );
+}
+
+/**
+ * Download plans for a move's items and its destination folder in as few
+ * requests as the batch route allows. A node whose plan could not be read is
+ * left out; the move then reads it alone and reports that node's own error.
+ */
+async function readMovePlans(
+  getDownloadPlans: ReturnType<typeof useVault>["getDownloadPlans"],
+  itemIds: readonly string[],
+  destinationId: string | null,
+): Promise<Map<string, VaultDownloadPlan>> {
+  const nodeIds = [
+    ...new Set([...itemIds, ...(destinationId ? [destinationId] : [])]),
+  ];
+  const plans = new Map<string, VaultDownloadPlan>();
+  try {
+    const batches: string[][] = [];
+    for (
+      let start = 0;
+      start < nodeIds.length;
+      start += MAX_VAULT_DOWNLOAD_PLAN_BATCH
+    ) {
+      batches.push(nodeIds.slice(start, start + MAX_VAULT_DOWNLOAD_PLAN_BATCH));
+    }
+    const results = await Promise.all(
+      batches.map((batch) => getDownloadPlans(batch)),
+    );
+    for (const result of results.flat()) {
+      if (!(result instanceof Error)) plans.set(result.nodeId, result);
+    }
+  } catch {
+    // Each move falls back to reading its own plan.
+  }
+  return plans;
 }
 
 /** Owners rename encrypted items once their names are revealed. */

@@ -50,6 +50,16 @@ describe("getVaultNamePresentation", () => {
     ).toEqual({ status: "locked", name: "Locked folder" });
   });
 
+  it("shows a name as pending while the vault is being unlocked", () => {
+    expect(
+      getVaultNamePresentation({
+        node: encryptedFolder,
+        unlocked: false,
+        unlocking: true,
+      }),
+    ).toEqual({ status: "pending", name: null });
+  });
+
   it("preserves server metadata for content that is not encrypted", () => {
     expect(
       getVaultNamePresentation({

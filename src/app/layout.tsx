@@ -7,9 +7,14 @@ import { ThemeProvider } from "@/components/theme-provider";
 import { cn } from "@/lib/utils";
 import "./globals.css";
 
+// Only Geist is preloaded: the dashboard and the sign-in page set every word
+// in it. Figtree heads the share and invitation pages alone, and Geist Mono
+// appears in a few settings and dialogs, so both load when first used instead
+// of competing with the styles and scripts of every page.
 const figtree = Figtree({
   variable: "--font-figtree",
   subsets: ["latin"],
+  preload: false,
 });
 
 const geistSans = Geist({
@@ -20,6 +25,7 @@ const geistSans = Geist({
 const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
+  preload: false,
 });
 
 export const metadata: Metadata = {

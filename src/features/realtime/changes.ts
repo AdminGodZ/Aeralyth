@@ -142,7 +142,17 @@ export class SnapshotHistory {
   }
 }
 
-/** One trailing refresh, bounded memory, and no starvation during bulk uploads. */
+/**
+ * The least time between the starts of two route refreshes. A change that
+ * arrives after a quiet spell refreshes at once; only the changes of a burst
+ * wait, and those merge into the refresh that follows.
+ */
+const REFRESH_SPACING_MS = 300;
+
+/**
+ * One refresh at a time, bounded memory, and no starvation during bulk
+ * uploads. The first change after a quiet spell is not held back.
+ */
 export class RefreshCoordinator {
   private changes: RealtimeChange[] = [];
   private reset = false;
@@ -154,6 +164,7 @@ export class RefreshCoordinator {
   private timerDeadline = 0;
   private disposed = false;
   private urgent = false;
+  private lastRefreshAt = Number.NEGATIVE_INFINITY;
   private waiters: (() => void)[] = [];
   private settling: (() => void)[] = [];
 
@@ -222,15 +233,15 @@ export class RefreshCoordinator {
       (!this.reset && this.changes.length === 0)
     )
       return;
+    const now = Date.now();
     const delay = this.urgent
       ? 0
       : Math.max(
-          200,
-          this.mutations
-            ? 1_000 - (Date.now() - (this.pendingSince ?? Date.now()))
-            : 0,
+          0,
+          this.lastRefreshAt + REFRESH_SPACING_MS - now,
+          this.mutations ? 1_000 - (now - (this.pendingSince ?? now)) : 0,
         );
-    const deadline = Date.now() + delay;
+    const deadline = now + delay;
     // Completion may bring a refresh forward, but must never postpone one.
     if (this.timer && this.timerDeadline <= deadline) return;
     clearTimeout(this.timer);
@@ -253,6 +264,7 @@ export class RefreshCoordinator {
       this.reset = false;
       this.urgent = false;
       this.pendingSince = undefined;
+      this.lastRefreshAt = Date.now();
       this.refresh(changes, reset);
       // The callback marks a started route refresh synchronously.
       if (this.refreshing) this.settling.push(...waiters);
