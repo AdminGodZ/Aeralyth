@@ -63,11 +63,9 @@ describe("worker asset fingerprints", () => {
       /const fileName = `\$\{workerName\}\.\$\{fingerprint\}\.worker\.js`;/u,
     );
     expect(buildScript).not.toMatch(/\?v=\$\{fingerprint\}/u);
-    // The production image adds a `.br` and `.gz` copy beside each asset
-    // (scripts/precompress-static.mjs); those carry the same content name.
     for (const name of readdirSync(resolve(root, "public/workers"))) {
       expect(name).toMatch(
-        /^(?:(?:vault|folder-zip|upload-checksum|zip-codec)\.[a-f0-9]{64}\.worker\.js|zip-module\.[a-f0-9]{64}\.wasm)(?:\.(?:br|gz))?$/u,
+        /^(?:(?:vault|folder-zip|upload-checksum|zip-codec)\.[a-f0-9]{64}\.worker\.js|zip-module\.[a-f0-9]{64}\.wasm)$/u,
       );
     }
     expect(readdirSync(resolve(root, "public/workers"))).toEqual(

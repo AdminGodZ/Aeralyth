@@ -24,8 +24,6 @@
 /.worker-reports/
 /public/workers/*.worker.js
 /public/workers/zip-module.*.wasm
-/public/workers/*.br
-/public/workers/*.gz
 
 # production
 /build
