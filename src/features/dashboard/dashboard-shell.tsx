@@ -5,6 +5,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import { AeralythLogo } from "@/components/aeralyth-logo";
 import { GhostMascot } from "@/components/ghost-mascot";
+import { IntentLink } from "@/components/intent-link";
 import { Button } from "@/components/ui/button";
 import {
   type DashboardSection,
@@ -12,12 +13,14 @@ import {
   getDashboardSection,
 } from "@/features/dashboard/config";
 import { DashboardSidebar } from "@/features/dashboard/dashboard-sidebar";
-import { ProfileSettingsForm } from "@/features/dashboard/profile-settings-form";
-import { StorageContent } from "@/features/dashboard/storage-content";
+import {
+  ProfileSettingsForm,
+  StorageContent,
+  UsersContent as UsersDirectory,
+} from "@/features/dashboard/lazy-sections";
 import type { StorageOverviewState } from "@/features/dashboard/storage-overview";
 import { UploadPanel } from "@/features/dashboard/upload-panel";
 import { UserPreferenceHydrator } from "@/features/dashboard/user-preference-hydrator";
-import { UsersContent as UsersDirectory } from "@/features/dashboard/users-content";
 import { FileSummaryMetrics } from "@/features/realtime/file-summary-metrics";
 import {
   RealtimeFolderScope,
@@ -45,6 +48,8 @@ import { getInitials } from "@/lib/format";
 
 type DashboardFrameProps = {
   children: ReactNode;
+  /** An inline script that starts the vault before the page hydrates. */
+  earlyStart?: ReactNode;
   currentUser: CurrentUser;
   csrfToken: string;
   initialSidebarCollapsed: boolean;
@@ -69,6 +74,7 @@ type ReadyFilesState = Extract<FilesState, { status: "ready" }>;
 
 export function DashboardFrame({
   children,
+  earlyStart,
   currentUser,
   csrfToken,
   initialSidebarCollapsed,
@@ -85,6 +91,7 @@ export function DashboardFrame({
       className="dashboard-frame flex min-h-dvh bg-sidebar text-foreground"
       style={dashboardStyle}
     >
+      {earlyStart}
       <UserPreferenceHydrator
         accentColor={accentColor}
         themePreference={currentUser.themePreference}
@@ -441,7 +448,7 @@ function FileContent({
               {hasMore && nextCursor ? (
                 <div className="flex shrink-0 justify-end border-t px-4 py-3">
                   <Button asChild variant="outline">
-                    <Link
+                    <IntentLink
                       href={{
                         pathname: `/${section.key}`,
                         query: {
@@ -455,7 +462,7 @@ function FileContent({
                     >
                       Next page
                       <ChevronRight className="size-4" aria-hidden="true" />
-                    </Link>
+                    </IntentLink>
                   </Button>
                 </div>
               ) : null}

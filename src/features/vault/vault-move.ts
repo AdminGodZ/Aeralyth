@@ -1,4 +1,7 @@
-import type { VaultManifest } from "@/features/vault/protocol";
+import type {
+  VaultDownloadPlan,
+  VaultManifest,
+} from "@/features/vault/protocol";
 import { enqueueShareDirectorySync } from "@/features/vault/share-directory-sync";
 import {
   getVaultDownloadPlan,
@@ -15,9 +18,20 @@ type MoveDependencies = {
   csrfToken: string;
   openNode(
     nodeId: string,
-    plan?: Awaited<ReturnType<typeof getVaultDownloadPlan>>,
+    plan?: VaultDownloadPlan,
     signal?: AbortSignal,
   ): Promise<VaultManifest>;
+};
+
+/**
+ * Plans a caller already holds, typically from one batched request for a
+ * whole selection, so a move does not fetch them again one by one.
+ */
+export type PrefetchedMovePlans = {
+  /** The node's plan. Used for the first attempt only; a retry reads afresh. */
+  plan?: VaultDownloadPlan;
+  /** The destination folder's plan, which opens its key. */
+  destinationPlan?: VaultDownloadPlan;
 };
 
 // Opening a node can evict another folder key from the worker's bounded
@@ -36,16 +50,21 @@ export async function moveVaultNode(
   nodeId: string,
   destinationId: string | null,
   signal?: AbortSignal,
+  prefetched: PrefetchedMovePlans = {},
 ): Promise<{ published: VaultPublishResponse; manifest: VaultManifest }> {
   if (destinationId === nodeId) {
     throw new Error("A folder cannot be moved into itself.");
   }
   for (let attempt = 0; ; attempt += 1) {
-    const plan = await getVaultDownloadPlan(nodeId, signal);
+    const plan =
+      (attempt === 0 ? prefetched.plan : undefined) ??
+      (await getVaultDownloadPlan(nodeId, signal));
     if (plan.share) throw new Error("Only the owner can move this item.");
     // Opening the node also opens any locked ancestors its key is wrapped by.
     await openNode(nodeId, plan, signal);
-    if (destinationId) await openNode(destinationId, undefined, signal);
+    if (destinationId) {
+      await openNode(destinationId, prefetched.destinationPlan, signal);
+    }
     signal?.throwIfAborted();
     let moved: VaultRenameResult | null = null;
     for (let reopen = 0; moved === null; reopen += 1) {
