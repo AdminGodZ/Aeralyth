@@ -1077,6 +1077,11 @@ function vaultAbortReason(signal: AbortSignal): unknown {
   );
 }
 
+/** The vault, or null on pages outside VaultProvider (such as share links). */
+export function useOptionalVault(): VaultContextValue | null {
+  return useContext(VaultContext);
+}
+
 export function useVault(): VaultContextValue {
   const value = useContext(VaultContext);
   if (!value) throw new Error("useVault must be used inside VaultProvider.");

@@ -14,6 +14,7 @@ import type {
   VaultEncryptionComplete,
   VaultEncryptionInput,
   VaultEncryptionStart,
+  VaultLinkSessionInput,
   VaultMetadataOpenResult,
   VaultMoveInput,
   VaultOpenPlanResult,
@@ -24,6 +25,9 @@ import type {
   VaultSetupResult,
   VaultShareDirectoryInput,
   VaultShareDirectoryResult,
+  VaultShareLinkMaterialInput,
+  VaultShareLinkMaterialResult,
+  VaultShareLinkRevealInput,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
@@ -447,6 +451,43 @@ export class VaultCryptoClient {
     return collector.finish(material);
   }
 
+  async createShareLinkMaterial(
+    input: VaultShareLinkMaterialInput,
+    options: {
+      onProgress?(progress: VaultShareMaterialProgress): void;
+    } = {},
+  ): Promise<VaultShareLinkMaterialResult> {
+    const collector = createShareMaterialCollector(input.nodes, options);
+    const material = expectResult(
+      await this.send({ type: "createShareLinkMaterial", input }, [], {
+        onProgress: collector.accept,
+      }),
+      "createShareLinkMaterial",
+    ).result;
+    return { ...collector.finish(material), ...linkSecrets(material) };
+  }
+
+  async revealShareLinkKey(
+    input: VaultShareLinkRevealInput,
+  ): Promise<Uint8Array> {
+    return expectResult(
+      await this.send({ type: "revealShareLinkKey", input }),
+      "revealShareLinkKey",
+    ).result.linkKey;
+  }
+
+  /** Starts a viewer session that can open only this link's items. */
+  async openLinkSession(input: VaultLinkSessionInput): Promise<void> {
+    const linkKey = input.linkKey.slice();
+    expectResult(
+      await this.send(
+        { type: "openLinkSession", input: { ...input, linkKey } },
+        [linkKey.buffer],
+      ),
+      "openLinkSession",
+    );
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -611,7 +652,11 @@ function isExpectedProgress(
       progress.results.every(isMetadataResult)
     );
   }
-  if (type === "createShareMaterial" || type === "rotateShareMaterial") {
+  if (
+    type === "createShareMaterial" ||
+    type === "rotateShareMaterial" ||
+    type === "createShareLinkMaterial"
+  ) {
     return (
       progress.type === "shareMaterial" &&
       typeof progress.nodeId === "string" &&
@@ -724,6 +769,24 @@ function isExpectedResult(
         Array.isArray(result.envelopes) &&
         isObject(result.ownerEpochKey)
       );
+    case "createShareLinkMaterial":
+      return (
+        isObject(result) &&
+        Array.isArray(result.wrappers) &&
+        Array.isArray(result.envelopes) &&
+        result.envelopes.length === 0 &&
+        isObject(result.ownerEpochKey) &&
+        result.linkKey instanceof Uint8Array &&
+        result.linkKey.length === 32 &&
+        result.accessHash instanceof Uint8Array &&
+        result.accessHash.length === 32
+      );
+    case "revealShareLinkKey":
+      return (
+        isObject(result) &&
+        result.linkKey instanceof Uint8Array &&
+        result.linkKey.length === 32
+      );
     case "createShareDirectory":
       return (
         isObject(result) &&
@@ -734,6 +797,13 @@ function isExpectedResult(
     default:
       return true;
   }
+}
+
+function linkSecrets(material: VaultShareLinkMaterialResult): {
+  linkKey: Uint8Array;
+  accessHash: Uint8Array;
+} {
+  return { linkKey: material.linkKey, accessHash: material.accessHash };
 }
 
 function createShareMaterialCollector(

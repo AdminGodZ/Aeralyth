@@ -16,6 +16,7 @@ import type {
 } from "@/features/vault/protocol";
 import { fromBase64Url, toArrayBuffer } from "@/features/vault/protocol";
 import {
+  encodeCreateShareLinkPublication,
   encodeCreateSharePublication,
   encodeFolderBatchPublication,
   encodeInlineUploadBatch,
@@ -1092,6 +1093,83 @@ export function createVaultShare(
     () =>
       vaultBinaryMutation("/api/vault/shares", csrfToken, publication, signal),
     signal,
+  );
+}
+
+export type VaultShareLinkScope = "public" | "account";
+
+export type VaultShareLinkSummary = {
+  shareId: string;
+  rootNodeId: string;
+  accessScope: VaultShareLinkScope;
+  expiresAt: string | null;
+  createdAt: string;
+  status: "active" | "expired";
+};
+
+/** A link as listed for its owner, with the owner's copy of its key. */
+export type VaultOwnedShareLink = VaultShareLinkSummary & {
+  epoch: number;
+  ownerEpochKey: { wrapperId: string; ciphertext: string };
+};
+
+export function createVaultShareLink(
+  csrfToken: string,
+  payload: {
+    shareId: string;
+    rootNodeId: string;
+    accessHash: Uint8Array;
+    accessScope: VaultShareLinkScope;
+    expiresAt: number | null;
+    wrappers: Uint8Array[];
+    ownerEpochKey: { wrapperId: Uint8Array; ciphertext: Uint8Array };
+  },
+  signal?: AbortSignal,
+): Promise<VaultShareLinkSummary> {
+  const publication = encodeCreateShareLinkPublication(payload);
+  return runVaultRecursiveOperation(
+    () =>
+      vaultBinaryMutation(
+        "/api/vault/share-links",
+        csrfToken,
+        publication,
+        signal,
+      ),
+    signal,
+  );
+}
+
+export async function getOwnedVaultShareLinks(
+  rootNodeId: string,
+  signal?: AbortSignal,
+): Promise<VaultOwnedShareLink[]> {
+  const page = await vaultRequest<{ links: VaultOwnedShareLink[] }>(
+    `/api/vault/share-links?${new URLSearchParams({ rootNodeId })}`,
+    { signal },
+  );
+  return page.links;
+}
+
+export function updateVaultShareLink(
+  csrfToken: string,
+  shareId: string,
+  payload: { accessScope: VaultShareLinkScope; expiresAt: string | null },
+): Promise<VaultShareLinkSummary> {
+  return vaultMutation(
+    `/api/vault/share-links/${encodeURIComponent(shareId)}`,
+    csrfToken,
+    payload,
+  );
+}
+
+export async function revokeVaultShareLink(
+  csrfToken: string,
+  shareId: string,
+): Promise<void> {
+  await vaultRequest(
+    `/api/vault/share-links/${encodeURIComponent(shareId)}`,
+    { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } },
+    true,
   );
 }
 
