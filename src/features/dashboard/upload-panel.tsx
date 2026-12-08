@@ -4,9 +4,12 @@ import {
   ChevronDown,
   CircleAlert,
   FileArchive,
+  FilePlus,
   FileUp,
   Folder,
+  FolderPlus,
   FolderUp,
+  Plus,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -25,6 +28,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
@@ -74,8 +78,14 @@ import {
   mapWithConcurrency,
   WeightedSemaphore,
 } from "@/features/vault/bounded-async";
-import { uploadEncryptedSelections } from "@/features/vault/encrypted-upload";
+import {
+  createEncryptedFolder,
+  uploadEncryptedSelections,
+} from "@/features/vault/encrypted-upload";
+import { type NewItemKind, newTextFile } from "@/features/vault/new-item";
+import { NewItemDialog } from "@/features/vault/new-item-dialog";
 import type { VaultMetadataReference } from "@/features/vault/protocol";
+import { getSiblingConflict } from "@/features/vault/rename-dialog";
 import {
   getVaultDownloadPlan,
   getVaultMetadataPlans,
@@ -238,6 +248,11 @@ function useUploadPanelController({
     useState<PendingFolderUpload | null>(null);
   const [pendingReplacementUpload, setPendingReplacementUpload] =
     useState<PendingReplacementUpload | null>(null);
+  const [newItemKind, setNewItemKind] = useState<NewItemKind | null>(null);
+  // Only an owner's own encrypted folders take new items; a share link's
+  // editor upload and a file replacement keep their single purpose.
+  const canCreateItems =
+    !replacementFileId && !shareToken && e2eeMode !== "off";
   const [isCompressing, setIsCompressing] = useState(false);
   const [compressionError, setCompressionError] = useState<string | null>(null);
   const [compressionProgress, setCompressionProgress] =
@@ -1377,6 +1392,57 @@ function useUploadPanelController({
     setPendingFolderUpload(null);
   }
 
+  /**
+   * Creates a folder, or writes a text file through the normal encrypted
+   * upload path. Throws (keeping the dialog open) when the name is taken or
+   * the vault is locked.
+   */
+  async function createNewItem(
+    kind: NewItemKind,
+    name: string,
+    content: string,
+  ) {
+    if (!csrfToken) {
+      throw new Error("Your session has expired. Sign in again.");
+    }
+    if (vault.state !== "unlocked" || !vault.client) {
+      vault.requestUnlock();
+      throw new Error("Unlock the vault, then press Create again.");
+    }
+    if (kind === "text" && isBusy) {
+      throw new Error("Wait for the current upload to finish.");
+    }
+    const controller = new AbortController();
+    if (parentFolderId) {
+      await vault.openNode(parentFolderId);
+    }
+    const siblings = await loadUploadTreeChildren(
+      parentFolderId ?? null,
+      controller.signal,
+    );
+    const conflict = getSiblingConflict(
+      name,
+      siblings.map((entry) => entry.name),
+    );
+    if (conflict) throw new Error(conflict);
+
+    if (kind === "text") {
+      submitFiles([{ file: newTextFile(name, content), relativePath: name }]);
+      return;
+    }
+    await createEncryptedFolder({
+      name,
+      parentId: parentFolderId ?? null,
+      csrfToken,
+      client: vault.client,
+      signal: controller.signal,
+    });
+    await waitForListRefresh(
+      refreshRoute([{ scope: "files", folderIds: [parentFolderId ?? ""] }]),
+      controller.signal,
+    );
+  }
+
   function cancelUpload() {
     uploadAbortRef.current?.abort();
     for (const request of activeUploadRequests) {
@@ -1410,6 +1476,11 @@ function useUploadPanelController({
     cancelUpload,
     dismissUploadSession: () => setUploadSession(null),
     replacementFileId,
+    canCreateItems,
+    newItemKind,
+    openNewItem: setNewItemKind,
+    closeNewItem: () => setNewItemKind(null),
+    createNewItem,
   };
 }
 
@@ -1437,6 +1508,11 @@ function UploadPanelView({
   cancelUpload,
   dismissUploadSession,
   replacementFileId,
+  canCreateItems,
+  newItemKind,
+  openNewItem,
+  closeNewItem,
+  createNewItem,
 }: ReturnType<typeof useUploadPanelController>) {
   const isBusy = activity !== "idle";
   const isCompressing = activity === "compressing";
@@ -1471,12 +1547,29 @@ function UploadPanelView({
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button type="button" disabled={isBusy}>
-              <UploadCloud className="size-4" aria-hidden="true" />
-              Upload
+              {canCreateItems ? (
+                <Plus className="size-4" aria-hidden="true" />
+              ) : (
+                <UploadCloud className="size-4" aria-hidden="true" />
+              )}
+              {canCreateItems ? "New" : "Upload"}
               <ChevronDown className="size-4 opacity-70" aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-44">
+            {canCreateItems ? (
+              <>
+                <DropdownMenuItem onSelect={() => openNewItem("folder")}>
+                  <FolderPlus className="size-4" aria-hidden="true" />
+                  New folder
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => openNewItem("text")}>
+                  <FilePlus className="size-4" aria-hidden="true" />
+                  New text file
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            ) : null}
             <DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
               <FileUp className="size-4" aria-hidden="true" />
               Upload files
@@ -1550,6 +1643,17 @@ function UploadPanelView({
           pendingUpload={pendingReplacementUpload}
           onClose={closePendingReplacementUpload}
           onReplace={confirmReplacementUpload}
+        />
+      ) : null}
+
+      {newItemKind ? (
+        <NewItemDialog
+          key={newItemKind}
+          kind={newItemKind}
+          onCreate={(name, content) =>
+            createNewItem(newItemKind, name, content)
+          }
+          onClose={closeNewItem}
         />
       ) : null}
 

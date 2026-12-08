@@ -300,6 +300,7 @@ async function setUpVault() {
     await page
       .getByRole("link", { name: FOLDER_NAME, exact: true })
       .waitFor({ timeout: SETUP_TIMEOUT_MS });
+    await checkNewItems(page);
   } catch (error) {
     await describeFailure(currentPage).catch((diagnostic) =>
       console.error(`No failure diagnostics: ${diagnostic.message}`),
@@ -308,6 +309,49 @@ async function setUpVault() {
   } finally {
     await context.close();
   }
+}
+
+/**
+ * The New menu end to end: a folder and a text file made in the browser land
+ * encrypted in the listing, a taken name is refused, and the file previews.
+ */
+async function checkNewItems(page) {
+  const openNew = async (item, title) => {
+    await page.getByRole("button", { name: "New", exact: true }).click();
+    await page.getByRole("menuitem", { name: item }).click();
+    return page.getByRole("dialog", { name: title });
+  };
+
+  let dialog = await openNew("New folder", "New folder");
+  await dialog.getByLabel("Name").fill("Made here");
+  await dialog.getByRole("button", { name: "Create" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("link", { name: "Made here", exact: true }).waitFor();
+
+  dialog = await openNew("New folder", "New folder");
+  await dialog.getByLabel("Name").fill("made HERE");
+  await dialog.getByRole("button", { name: "Create" }).click();
+  await dialog.getByRole("alert").getByText("is already here").waitFor();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "hidden" });
+
+  const text = "# Written in the browser\n\nEncrypted before upload.";
+  dialog = await openNew("New text file", "New text file");
+  await dialog.getByLabel("Name").fill("hello.md");
+  await dialog.getByLabel("Contents").fill(text);
+  await dialog.getByRole("button", { name: "Create" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const preview = page.getByRole("button", { name: "Preview hello.md" });
+  await preview.waitFor({ timeout: SETUP_TIMEOUT_MS });
+  await preview.click();
+  await page
+    .getByRole("dialog", { name: "hello.md" })
+    .locator("pre")
+    .getByText("Written in the browser")
+    .waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  console.log("New folder and New text file work end to end.");
 }
 
 /**
