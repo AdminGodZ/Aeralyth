@@ -53,7 +53,7 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run test:performance
-      - run: node --test performance/arrival-load.node-test.mjs
+      - run: node --test performance/arrival-load.node-test.mjs performance/page-load-budget.node-test.mjs
       - run: npm run build
       - run: node scripts/verify-worker-release.mjs
 
@@ -357,6 +357,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install headless Chromium for the page-load budgets
+        run: npx playwright-core install --with-deps --only-shell chromium
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -500,6 +504,14 @@ jobs:
             verify_worker "${checksum_worker_path}"
             node scripts/test-worker-http.mjs http://127.0.0.1:18081
             node scripts/test-static-http.mjs http://127.0.0.1:18081
+            if test "${public_port}" = 8080; then
+              # Page loads, navigation and previews in a real browser, held to
+              # performance/page-load-budgets.json. Runs before the mixed load
+              # so the measurement does not share the container with it.
+              AERALYTH_PAGE_LOAD_URL=http://127.0.0.1:18081 \
+                AERALYTH_PAGE_LOAD_OUTPUT=performance-results/production-image-page-load.json \
+                node performance/page-load.mjs
+            fi
             docker logs aeralyth-production-smoke 2>&1 | grep "127.0.0.1:${expected_api_port}"
             if test "${public_port}" = 8080; then
               image_id="$(docker image inspect aeralyth-ci:latest --format '{{.Id}}')"
