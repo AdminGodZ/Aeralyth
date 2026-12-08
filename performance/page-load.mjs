@@ -41,8 +41,12 @@ const budgetFile = await readBudgetFile(
 const runs = Number(env.AERALYTH_PAGE_LOAD_RUNS ?? budgetFile.runs);
 const enforce = env.AERALYTH_PAGE_LOAD_ENFORCE !== "0";
 const outputPath = env.AERALYTH_PAGE_LOAD_OUTPUT;
-/** The intent delay in src/components/intent-link.tsx, plus a little slack. */
-const HOVER_INTENT_MS = 80;
+/**
+ * How long the pointer rests on a link before the click. Well past the 50 ms
+ * intent delay in src/components/intent-link.tsx, so the prefetch has started
+ * before the wait for quiet begins (the method behind PR #95's numbers).
+ */
+const HOVER_DWELL_MS = 500;
 /** Requests must stay finished this long before the pointer counts as rested. */
 const QUIET_MS = 150;
 const STEP_TIMEOUT_MS = 60_000;
@@ -91,6 +95,8 @@ for (let index = 1; index <= runs; index++) {
 }
 
 const browser = await chromium.launch({ headless: true });
+/** The page a step is driving, kept for diagnostics when a step fails. */
+let currentPage = null;
 let failure;
 try {
   await setUpVault();
@@ -125,6 +131,27 @@ if (result.violations.length && enforce) {
 }
 
 // ---------------------------------------------------------------------------
+
+/** Logs what the page showed when a step failed and keeps a screenshot. */
+async function describeFailure(page) {
+  if (!page || page.isClosed()) return;
+  console.error(`Failed on ${page.url()}`);
+  const visible = await page.evaluate(() => {
+    const dialog = document.querySelector("[role=dialog]");
+    const text = (dialog ?? document.querySelector("main") ?? document.body)
+      .innerText;
+    return `${dialog ? "Open dialog" : "Page"}: ${text.slice(0, 2000)}`;
+  });
+  console.error(visible);
+  if (outputPath) {
+    const screenshot = path.join(
+      path.dirname(outputPath),
+      "page-load-failure.png",
+    );
+    await page.screenshot({ path: screenshot, fullPage: true });
+    console.error(`Screenshot: ${screenshot}`);
+  }
+}
 
 /**
  * Tracks requests the page makes to the app, apart from the long-lived
@@ -246,6 +273,7 @@ async function setUpVault() {
   const context = await newContext();
   try {
     const page = await context.newPage();
+    currentPage = page;
     await page.goto("/login");
     await signIn(page);
     const dialog = page.getByRole("dialog", {
@@ -260,6 +288,11 @@ async function setUpVault() {
     await page
       .getByRole("link", { name: FOLDER_NAME, exact: true })
       .waitFor({ timeout: SETUP_TIMEOUT_MS });
+  } catch (error) {
+    await describeFailure(currentPage).catch((diagnostic) =>
+      console.error(`No failure diagnostics: ${diagnostic.message}`),
+    );
+    throw error;
   } finally {
     await context.close();
   }
@@ -300,7 +333,7 @@ function listingReady(page, { pathname = "/files", expect }) {
 async function timedClick(page, locator, ready) {
   const requests = page.context().requests;
   await locator.hover();
-  await page.waitForTimeout(HOVER_INTENT_MS);
+  await page.waitForTimeout(HOVER_DWELL_MS);
   await requests.quiet(page);
   const clickedAt = performance.now();
   await locator.click();
@@ -327,6 +360,7 @@ async function measureColdSignIn(firstRun) {
   const assets = trackAssetBytes(context);
   try {
     const page = await context.newPage();
+    currentPage = page;
     assets.start("login");
     await page.goto("/login", { waitUntil: "load" });
     const paint = await page
@@ -390,6 +424,11 @@ async function measureColdSignIn(firstRun) {
 
     // The in-session steps need one sample per run, not one per context.
     if (firstRun) await measureInSession(page);
+  } catch (error) {
+    await describeFailure(currentPage).catch((diagnostic) =>
+      console.error(`No failure diagnostics: ${diagnostic.message}`),
+    );
+    throw error;
   } finally {
     await context.close();
   }
