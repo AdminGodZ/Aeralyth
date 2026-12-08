@@ -204,6 +204,11 @@ async function newContext() {
   const context = await browser.newContext({
     baseURL: origin,
     viewport: { width: 1440, height: 900 },
+    // CI's MinIO bucket speaks plain HTTP, and a production build's CSP only
+    // admits an HTTPS bucket origin (src/lib/storage-origin.ts), so previews
+    // could not reach it. Production's bucket is HTTPS; nothing timed here
+    // depends on the policy.
+    bypassCSP: true,
   });
   context.requests = trackRequests(context);
   // Every document records when the last click happened, on the page clock
@@ -332,10 +337,16 @@ function listingReady(page, { pathname = "/files", expect }) {
  */
 async function timedClick(page, locator, ready) {
   const requests = page.context().requests;
+  const hoveredAt = performance.now();
   await locator.hover();
   await page.waitForTimeout(HOVER_DWELL_MS);
   await requests.quiet(page);
   const clickedAt = performance.now();
+  const prefetched = requests.since(hoveredAt);
+  if (prefetched.length)
+    console.log(
+      `  requests while resting: ${prefetched.map((entry) => entry.url).join(", ")}`,
+    );
   await locator.click();
   const readyAt = await ready();
   const clickAt = await page.evaluate(() => window.__pageLoadClickAt);
