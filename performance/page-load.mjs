@@ -5,6 +5,13 @@
 // Every request goes through a proxy that adds production-like latency (see
 // latency-proxy.mjs), so a change that adds a round trip shows up as time.
 //
+// How the budgets were set (December 2026, from CI medians): navigation that
+// renders from memory takes 7-42 ms, and anything that waits on the server
+// takes at least one 90 ms round trip, so navigation budgets sit just under
+// that. Before PR #95 the same clicks took 187-799 ms. Byte budgets are about
+// 10% over the measured transfer. Raise a budget only with the reason in the
+// commit; a slower median usually means a click now waits on the network.
+//
 // Needs an isolated deployment: it creates its own account directly in the
 // database (like mixed-fixture.mjs) and uploads a small folder to it.
 //
@@ -337,6 +344,9 @@ function listingReady(page, { pathname = "/files", expect }) {
  */
 async function timedClick(page, locator, ready) {
   const requests = page.context().requests;
+  // A link that appears under a still pointer gets no pointerenter, so start
+  // every rest from outside it, as a hand moving to the link does.
+  await page.mouse.move(1, 1);
   const hoveredAt = performance.now();
   await locator.hover();
   await page.waitForTimeout(HOVER_DWELL_MS);
@@ -347,6 +357,7 @@ async function timedClick(page, locator, ready) {
     console.log(
       `  requests while resting: ${prefetched.map((entry) => entry.url).join(", ")}`,
     );
+  const destination = await locator.getAttribute("href");
   await locator.click();
   const readyAt = await ready();
   const clickAt = await page.evaluate(() => window.__pageLoadClickAt);
@@ -355,7 +366,25 @@ async function timedClick(page, locator, ready) {
     console.log(
       `  requests after click: ${made.map((entry) => entry.url).join(", ")}`,
     );
-  return { ms: readyAt - clickAt, requests: made.length };
+  // Only requests for the page being opened count: its page payload or its
+  // folder listing. Background work a click also starts (another link's
+  // loading shell, settings data) does not hold the page back.
+  const forDestination = destination
+    ? made.filter((entry) => isRequestFor(entry.url, destination))
+    : made;
+  return { ms: readyAt - clickAt, requests: forDestination.length };
+}
+
+/** Whether `url` fetches the page at `href` or that page's folder listing. */
+function isRequestFor(url, href) {
+  const request = new URL(url, origin);
+  const target = new URL(href, origin);
+  const folder = (value) => value.searchParams.get("folder");
+  if (request.pathname === "/api/files")
+    return folder(request) !== null && folder(request) === folder(target);
+  return (
+    request.pathname === target.pathname && folder(request) === folder(target)
+  );
 }
 
 /** Records a timed click as `<name>` and `<name>-requests`. */
