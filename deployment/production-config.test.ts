@@ -259,6 +259,10 @@ describe("Railway production deployment", () => {
     expect(workflow).toContain(
       "git diff --exit-code -- src/generated/worker-assets.ts",
     );
+    // Page-load, navigation and preview budgets in a real browser against
+    // the production image (performance/page-load-budgets.json).
+    expect(workflow).toContain("node performance/page-load.mjs");
+    expect(workflow).toContain("performance/page-load-budget.node-test.mjs");
     expect(workflow).toContain("python3 database/tests/run_audit_suite.py");
     expect(read("database/tests/run_audit_suite.py")).toContain(
       '"production-preflight-fresh"',

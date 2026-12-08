@@ -1,0 +1,90 @@
+{
+  "runs": 5,
+  "network": {
+    "latencyMs": 90,
+    "downloadBytesPerSecond": 6250000,
+    "uploadBytesPerSecond": 2500000
+  },
+  "budgets": {
+    "login-first-byte": {
+      "unit": "ms",
+      "max": 2000,
+      "description": "a cold visit to /login receives the first byte of HTML"
+    },
+    "login-first-contentful-paint": {
+      "unit": "ms",
+      "max": 4000,
+      "description": "a cold visit to /login paints the sign-in form"
+    },
+    "login-transfer-bytes": {
+      "unit": "bytes",
+      "max": 8000000,
+      "description": "scripts, styles, workers and WebAssembly a cold /login downloads"
+    },
+    "sign-in-to-files": {
+      "unit": "ms",
+      "max": 15000,
+      "description": "from pressing sign in to a decrypted files listing, cold cache"
+    },
+    "dashboard-transfer-bytes": {
+      "unit": "bytes",
+      "max": 8000000,
+      "description": "scripts, styles, workers and WebAssembly the dashboard adds after sign-in"
+    },
+    "files-reload": {
+      "unit": "ms",
+      "max": 8000,
+      "description": "reloading /files with a warm cache until names are decrypted"
+    },
+    "home-document-requests": {
+      "unit": "requests",
+      "max": 1,
+      "description": "the bare domain renders the files view without a redirect"
+    },
+    "folder-navigation": {
+      "unit": "ms",
+      "max": 1000,
+      "description": "click on a folder the pointer rested on until its decrypted listing shows"
+    },
+    "folder-navigation-requests": {
+      "unit": "requests",
+      "max": 0,
+      "description": "a folder the pointer rested on renders from memory"
+    },
+    "folder-back": {
+      "unit": "ms",
+      "max": 1000,
+      "description": "back to the folder just left until its listing shows"
+    },
+    "folder-back-requests": {
+      "unit": "requests",
+      "max": 0,
+      "description": "back to the folder just left renders from memory"
+    },
+    "folder-revisit": {
+      "unit": "ms",
+      "max": 1000,
+      "description": "into a folder visited a moment ago, without hovering first"
+    },
+    "folder-revisit-requests": {
+      "unit": "requests",
+      "max": 0,
+      "description": "a folder visited a moment ago renders from memory"
+    },
+    "section-navigation": {
+      "unit": "ms",
+      "max": 1000,
+      "description": "click on a sidebar section the pointer rested on until it renders"
+    },
+    "section-navigation-requests": {
+      "unit": "requests",
+      "max": 0,
+      "description": "a sidebar section the pointer rested on renders from memory"
+    },
+    "preview-open": {
+      "unit": "ms",
+      "max": 5000,
+      "description": "click on a small text file until its decrypted contents show"
+    }
+  }
+}

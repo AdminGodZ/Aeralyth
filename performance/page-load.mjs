@@ -1,0 +1,512 @@
+// Browser page-load gate: drives headless Chromium through a production build
+// and fails when a page, a navigation or a preview gets slower (or heavier)
+// than its budget in performance/page-load-budgets.json.
+//
+// Every request goes through a proxy that adds production-like latency (see
+// latency-proxy.mjs), so a change that adds a round trip shows up as time.
+//
+// Needs an isolated deployment: it creates its own account directly in the
+// database (like mixed-fixture.mjs) and uploads a small folder to it.
+//
+//   AERALYTH_PERF_ISOLATED=1 AERALYTH_PAGE_LOAD_URL=http://127.0.0.1:18081 \
+//     node performance/page-load.mjs
+
+import { randomBytes } from "node:crypto";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { chromium } from "playwright-core";
+
+import { isolatedOrigin } from "./arrival-load.mjs";
+import { startLatencyProxy } from "./latency-proxy.mjs";
+import { quote, sqlClient } from "./mixed-fixture.mjs";
+import {
+  evaluateBudgets,
+  format,
+  markdownSummary,
+  readBudgetFile,
+  summarize,
+} from "./page-load-budget.mjs";
+
+const env = process.env;
+const target = new URL(
+  isolatedOrigin(env.AERALYTH_PAGE_LOAD_URL ?? "http://127.0.0.1:8080"),
+);
+const budgetFile = await readBudgetFile(
+  env.AERALYTH_PAGE_LOAD_BUDGETS ??
+    fileURLToPath(new URL("./page-load-budgets.json", import.meta.url)),
+);
+const runs = Number(env.AERALYTH_PAGE_LOAD_RUNS ?? budgetFile.runs);
+const enforce = env.AERALYTH_PAGE_LOAD_ENFORCE !== "0";
+const outputPath = env.AERALYTH_PAGE_LOAD_OUTPUT;
+/** The intent delay in src/components/intent-link.tsx, plus a little slack. */
+const HOVER_INTENT_MS = 80;
+/** Requests must stay finished this long before the pointer counts as rested. */
+const QUIET_MS = 150;
+const STEP_TIMEOUT_MS = 60_000;
+/** Vault setup derives a key with Argon2id (256 MiB) on a shared runner. */
+const SETUP_TIMEOUT_MS = 180_000;
+const FOLDER_NAME = "page-load";
+
+const network = budgetFile.network;
+const proxy = await startLatencyProxy({
+  target: { host: target.hostname, port: Number(target.port || 80) },
+  ...network,
+});
+const origin = `http://127.0.0.1:${proxy.port}`;
+
+const samples = {};
+const record = (name, value) => {
+  samples[name] ??= [];
+  samples[name].push(value);
+  const unit = budgetFile.budgets[name]?.unit ?? "ms";
+  console.log(`${name}: ${format(value, unit)}`);
+};
+
+const sql = sqlClient(env, STEP_TIMEOUT_MS);
+const suffix = randomBytes(6).toString("hex");
+const username = `pageload${suffix}`;
+const password = randomBytes(18).toString("base64url");
+const fixtureDirectory = await mkdtemp(path.join(tmpdir(), "aeralyth-pl-"));
+
+// A user without a vault, as an invitation leaves one. Auto-lock "never"
+// keeps the resume marker in localStorage, so a reload resumes the vault the
+// way a returning visitor's tab does instead of asking for the password.
+await sql(`INSERT INTO users (id, username, password_hash, role,
+  vault_auto_lock_minutes, folder_zip_prompt_enabled)
+  VALUES (${quote(`usr_${username}`)}, ${quote(username)},
+  crypt(${quote(password)}, gen_salt('bf')), 'user', 0, FALSE);`);
+
+// page-load/folder-1/note-1.txt … one folder per measured navigation, so no
+// run is served from a page or a preview an earlier run already cached.
+const root = path.join(fixtureDirectory, FOLDER_NAME);
+for (let index = 1; index <= runs; index++) {
+  await mkdir(path.join(root, `folder-${index}`), { recursive: true });
+  await writeFile(
+    path.join(root, `folder-${index}`, `note-${index}.txt`),
+    `Aeralyth page-load fixture ${index}\n`,
+  );
+}
+
+const browser = await chromium.launch({ headless: true });
+let failure;
+try {
+  await setUpVault();
+  for (let run = 0; run < runs; run++) await measureColdSignIn(run === 0);
+  console.log(`Measured ${runs} runs of each step through ${origin}.`);
+} catch (error) {
+  failure = error;
+} finally {
+  await browser.close();
+  await proxy.close();
+  await rm(fixtureDirectory, { recursive: true, force: true });
+}
+if (failure) throw failure;
+
+const measured = Object.fromEntries(
+  Object.entries(samples).map(([name, values]) => [name, summarize(values)]),
+);
+const result = evaluateBudgets(measured, budgetFile.budgets);
+const summary = markdownSummary(result, network);
+console.log(summary);
+if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, summary);
+if (outputPath) {
+  await writeFile(
+    outputPath,
+    `${JSON.stringify({ network, runs, measured, violations: result.violations }, null, 2)}\n`,
+  );
+}
+if (result.violations.length && enforce) {
+  console.error("Page-load budgets exceeded:");
+  for (const violation of result.violations) console.error(`- ${violation}`);
+  process.exitCode = 1;
+}
+
+// ---------------------------------------------------------------------------
+
+/**
+ * Tracks requests the page makes to the app, apart from the long-lived
+ * realtime stream, so a step can wait for prefetches to finish and count what
+ * a click still had to fetch.
+ */
+function trackRequests(context) {
+  const inFlight = new Set();
+  const started = [];
+  const counted = (request) => {
+    const url = new URL(request.url());
+    return url.origin === origin && url.pathname !== "/api/events";
+  };
+  context.on("request", (request) => {
+    if (!counted(request)) return;
+    inFlight.add(request);
+    started.push({
+      at: performance.now(),
+      url: request.url(),
+      document: request.resourceType() === "document",
+    });
+  });
+  for (const event of ["requestfinished", "requestfailed"]) {
+    context.on(event, (request) => inFlight.delete(request));
+  }
+  return {
+    /** Resolves once no request has been in flight for `QUIET_MS`. */
+    async quiet(page, timeoutMs = 10_000) {
+      const deadline = performance.now() + timeoutMs;
+      let quietSince = performance.now();
+      while (performance.now() < deadline) {
+        if (inFlight.size) quietSince = performance.now();
+        else if (performance.now() - quietSince >= QUIET_MS) return;
+        await page.waitForTimeout(25);
+      }
+      throw new Error(
+        `Requests still in flight after ${timeoutMs} ms: ${[...inFlight].map((request) => request.url()).join(", ")}`,
+      );
+    },
+    since(at) {
+      return started.filter((entry) => entry.at >= at);
+    },
+    documentsSince(at) {
+      return started.filter((entry) => entry.at >= at && entry.document);
+    },
+  };
+}
+
+async function newContext() {
+  const context = await browser.newContext({
+    baseURL: origin,
+    viewport: { width: 1440, height: 900 },
+  });
+  context.requests = trackRequests(context);
+  // Every document records when the last click happened, on the page clock
+  // and as an absolute time that survives a full page load in this tab.
+  await context.addInitScript(() => {
+    document.addEventListener(
+      "click",
+      (event) => {
+        window.__pageLoadClickAt = event.timeStamp;
+        sessionStorage.setItem(
+          "page-load-click-at",
+          String(performance.timeOrigin + event.timeStamp),
+        );
+      },
+      { capture: true },
+    );
+  });
+  context.setDefaultTimeout(STEP_TIMEOUT_MS);
+  return context;
+}
+
+/** Sums the encoded bytes of built assets fetched while `phase` is current. */
+function trackAssetBytes(context) {
+  const totals = {};
+  const pending = [];
+  let phase = null;
+  context.on("requestfinished", (request) => {
+    const current = phase;
+    if (!current) return;
+    const url = new URL(request.url());
+    if (url.origin !== origin) return;
+    const asset =
+      url.pathname.startsWith("/_next/static/") ||
+      url.pathname.startsWith("/workers/") ||
+      url.pathname.endsWith(".wasm");
+    if (!asset) return;
+    pending.push(
+      request.sizes().then(
+        (sizes) => {
+          totals[current] = (totals[current] ?? 0) + sizes.responseBodySize;
+        },
+        () => {},
+      ),
+    );
+  });
+  return {
+    start(name) {
+      phase = name;
+      totals[name] = 0;
+    },
+    async stop() {
+      phase = null;
+      await Promise.all(pending.splice(0));
+      return totals;
+    },
+  };
+}
+
+async function signIn(page) {
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+}
+
+/** First sign-in creates the vault; then the fixture folder is uploaded. */
+async function setUpVault() {
+  const context = await newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto("/login");
+    await signIn(page);
+    const dialog = page.getByRole("dialog", {
+      name: "Store your recovery key",
+    });
+    await dialog.waitFor({ timeout: SETUP_TIMEOUT_MS });
+    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await page.waitForURL("**/files");
+    await page.getByText("No files or folders yet").waitFor();
+    await page.getByLabel("Choose a folder to upload").setInputFiles(root);
+    await page
+      .getByRole("link", { name: FOLDER_NAME, exact: true })
+      .waitFor({ timeout: SETUP_TIMEOUT_MS });
+  } finally {
+    await context.close();
+  }
+}
+
+/**
+ * Resolves once the current listing is on screen with every name decrypted,
+ * returning the page clock at that frame.
+ */
+function listingReady(page, { pathname = "/files", expect }) {
+  return page
+    .waitForFunction(
+      ({ pathname, expect }) => {
+        if (location.pathname !== pathname) return false;
+        const rows = [...document.querySelectorAll("[data-metadata-status]")];
+        if (!rows.length) return false;
+        if (rows.some((row) => row.dataset.metadataStatus !== "ready"))
+          return false;
+        if (expect && !document.querySelector(`[aria-label="${expect}"]`)) {
+          const links = [...document.querySelectorAll("a")];
+          if (!links.some((link) => link.textContent?.trim() === expect))
+            return false;
+        }
+        return performance.now();
+      },
+      { pathname, expect },
+      { polling: "raf", timeout: STEP_TIMEOUT_MS },
+    )
+    .then((handle) => handle.jsonValue());
+}
+
+/**
+ * Rests the pointer on `locator` until whatever that intent fetches has
+ * arrived, clicks, and returns the time from click to `ready` along with the
+ * requests the click still had to make. This is the path PR #95 made render
+ * from memory: 0 requests and well under one round trip.
+ */
+async function timedClick(page, locator, ready) {
+  const requests = page.context().requests;
+  await locator.hover();
+  await page.waitForTimeout(HOVER_INTENT_MS);
+  await requests.quiet(page);
+  const clickedAt = performance.now();
+  await locator.click();
+  const readyAt = await ready();
+  const clickAt = await page.evaluate(() => window.__pageLoadClickAt);
+  const made = requests.since(clickedAt);
+  if (made.length)
+    console.log(
+      `  requests after click: ${made.map((entry) => entry.url).join(", ")}`,
+    );
+  return { ms: readyAt - clickAt, requests: made.length };
+}
+
+/** Records a timed click as `<name>` and `<name>-requests`. */
+function recordClick(name, { ms, requests }) {
+  record(name, ms);
+  if (budgetFile.budgets[`${name}-requests`])
+    record(`${name}-requests`, requests);
+}
+
+async function measureColdSignIn(firstRun) {
+  // A new context has an empty HTTP cache, like a first visit.
+  const context = await newContext();
+  const assets = trackAssetBytes(context);
+  try {
+    const page = await context.newPage();
+    assets.start("login");
+    await page.goto("/login", { waitUntil: "load" });
+    const paint = await page
+      .waitForFunction(
+        () => {
+          const [navigation] = performance.getEntriesByType("navigation");
+          const [fcp] = performance.getEntriesByName("first-contentful-paint");
+          return navigation && fcp
+            ? { firstByte: navigation.responseStart, fcp: fcp.startTime }
+            : false;
+        },
+        undefined,
+        { timeout: STEP_TIMEOUT_MS },
+      )
+      .then((handle) => handle.jsonValue());
+    record("login-first-byte", paint.firstByte);
+    record("login-first-contentful-paint", paint.fcp);
+    // The form boots the vault worker on mount; count it with the page.
+    await page.waitForLoadState("networkidle");
+
+    assets.start("dashboard");
+    await signIn(page);
+    await page.waitForURL("**/files", { timeout: SETUP_TIMEOUT_MS });
+    const signInMs = await page
+      .waitForFunction(
+        (expect) => {
+          const rows = [...document.querySelectorAll("[data-metadata-status]")];
+          if (!rows.length) return false;
+          if (rows.some((row) => row.dataset.metadataStatus !== "ready"))
+            return false;
+          const links = [...document.querySelectorAll("a")];
+          if (!links.some((link) => link.textContent?.trim() === expect))
+            return false;
+          const clickAt = Number(sessionStorage.getItem("page-load-click-at"));
+          return performance.timeOrigin + performance.now() - clickAt;
+        },
+        FOLDER_NAME,
+        { polling: "raf", timeout: SETUP_TIMEOUT_MS },
+      )
+      .then((handle) => handle.jsonValue());
+    record("sign-in-to-files", signInMs);
+    const bytes = await assets.stop();
+    record("login-transfer-bytes", bytes.login);
+    record("dashboard-transfer-bytes", bytes.dashboard);
+
+    // Reload with a warm cache: the early-start script resumes the vault.
+    await page.reload({ waitUntil: "commit" });
+    record("files-reload", await listingReady(page, { expect: FOLDER_NAME }));
+
+    // The bare domain renders the files view itself; a redirect to /files
+    // would cost every visit that starts there a second document request.
+    const homeAt = performance.now();
+    await page.goto("/", { waitUntil: "commit" });
+    await listingReady(page, { pathname: "/", expect: FOLDER_NAME });
+    record(
+      "home-document-requests",
+      context.requests.documentsSince(homeAt).length,
+    );
+    await page.goto("/files", { waitUntil: "commit" });
+    await listingReady(page, { expect: FOLDER_NAME });
+
+    // The in-session steps need one sample per run, not one per context.
+    if (firstRun) await measureInSession(page);
+  } finally {
+    await context.close();
+  }
+}
+
+async function measureInSession(page) {
+  const mainNavigation = page.getByRole("navigation", {
+    name: "Main navigation",
+  });
+  const folderLink = (name) => page.getByRole("link", { name, exact: true });
+
+  await folderLink(FOLDER_NAME).click();
+  await listingReady(page, { expect: "folder-1" });
+
+  for (let index = 1; index <= runs; index++) {
+    const folder = `folder-${index}`;
+    const note = `note-${index}.txt`;
+    recordClick(
+      "folder-navigation",
+      await timedClick(page, folderLink(folder), () =>
+        listingReady(page, { expect: `Preview ${note}` }),
+      ),
+    );
+    const marker = `Aeralyth page-load fixture ${index}`;
+    recordClick(
+      "preview-open",
+      await timedClick(
+        page,
+        page.getByRole("button", { name: `Preview ${note}` }),
+        () =>
+          page
+            .waitForFunction(
+              (marker) =>
+                [...document.querySelectorAll("[role=dialog] pre")].some(
+                  (pre) => pre.textContent?.includes(marker),
+                ) && performance.now(),
+              marker,
+              { polling: "raf", timeout: STEP_TIMEOUT_MS },
+            )
+            .then((handle) => handle.jsonValue()),
+      ),
+    );
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({ state: "hidden" });
+    await page.context().requests.quiet(page);
+
+    // Back to the folder just left: the router keeps it, so no request.
+    const backAt = performance.now();
+    const startedAt = await page.evaluate(() => {
+      const at = performance.now();
+      history.back();
+      return at;
+    });
+    const readyAt = await listingReady(page, {
+      pathname: "/files",
+      expect: folder,
+    });
+    recordClick("folder-back", {
+      ms: readyAt - startedAt,
+      requests: page.context().requests.since(backAt).length,
+    });
+
+    // Into the same folder again, with no hover first: the visited page is
+    // kept for a minute, so this renders from memory too.
+    await page.context().requests.quiet(page);
+    const revisitAt = performance.now();
+    const revisitStartedAt = await folderLink(folder).evaluate((link) => {
+      const at = performance.now();
+      link.click();
+      return at;
+    });
+    recordClick("folder-revisit", {
+      ms:
+        (await listingReady(page, { expect: `Preview ${note}` })) -
+        revisitStartedAt,
+      requests: page.context().requests.since(revisitAt).length,
+    });
+    await page.goBack();
+    await listingReady(page, { expect: folder });
+  }
+
+  const sections = [
+    { link: "Trash", pathname: "/trash", text: "Trash is empty." },
+    { link: "Settings", pathname: "/settings", heading: "Profile" },
+    { link: "Favorites", pathname: "/favorites", text: "No favorite files." },
+    { link: "Shared", pathname: "/shared", text: "No shared files." },
+    { link: "Files", pathname: "/files", listing: FOLDER_NAME },
+  ];
+  for (let index = 0; index < runs; index++) {
+    const section = sections[index % sections.length];
+    const ready = section.listing
+      ? () => listingReady(page, { expect: section.listing })
+      : () =>
+          page
+            .waitForFunction(
+              ({ pathname, text, heading }) => {
+                if (location.pathname !== pathname) return false;
+                if (heading) {
+                  const headings = [...document.querySelectorAll("h2")];
+                  if (!headings.some((h) => h.textContent?.trim() === heading))
+                    return false;
+                } else if (!document.body.innerText.includes(text)) {
+                  return false;
+                }
+                return performance.now();
+              },
+              section,
+              { polling: "raf", timeout: STEP_TIMEOUT_MS },
+            )
+            .then((handle) => handle.jsonValue());
+    recordClick(
+      "section-navigation",
+      await timedClick(
+        page,
+        mainNavigation.getByRole("link", { name: section.link, exact: true }),
+        ready,
+      ),
+    );
+  }
+}
