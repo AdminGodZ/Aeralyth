@@ -1,42 +1,49 @@
-import { type Target, VaultOperations } from "@/mcp/operations";
-import type { AeralythSession, FolderListing, VaultEntry } from "@/mcp/session";
-import type {
-  JsonSchema,
-  ToolDefinition,
-  ToolResult,
-} from "@/mcp/stdio-server";
+import path from "node:path";
+
+import { type AccountConfig, VaultAccount } from "@/mcp/account";
+import { MAX_EDIT_BYTES, type Target, VaultOperations } from "@/mcp/operations";
+import type { AeralythSession, FolderListing } from "@/mcp/session";
+import { VaultSharing } from "@/mcp/sharing";
+import type { ToolDefinition } from "@/mcp/stdio-server";
+import {
+  batchResult,
+  formatBytes,
+  formatEntry,
+  formatFailures,
+  idProperty,
+  idsProperty,
+  pathProperty,
+  pathsProperty,
+  targetOf,
+  targetsOf,
+  text,
+} from "@/mcp/tool-helpers";
+import { createAccountTools } from "@/mcp/tools-account";
+import { createSharingTools } from "@/mcp/tools-sharing";
 
 const DEFAULT_READ_BYTES = 256 * 1024;
-const MAX_READ_BYTES = 10 * 1024 * 1024;
-const MAX_WRITE_CHARACTERS = 20 * 1024 * 1024;
+const MAX_READ_BYTES = 100 * 1024 * 1024;
+const MAX_WRITE_CHARACTERS = 100 * 1024 * 1024;
 
-const pathProperty: JsonSchema = {
-  type: "string",
-  description:
-    "Absolute vault path such as /Documents/report.pdf. Use / for the top level.",
-  maxLength: 4096,
-};
-const idProperty: JsonSchema = {
-  type: "string",
-  description:
-    "Item id from an earlier listing (fil_…). Use it instead of path when names repeat.",
-  maxLength: 128,
-};
-
-function targetOf(args: Record<string, unknown>): Target {
-  return {
-    ...(typeof args.path === "string" ? { path: args.path } : {}),
-    ...(typeof args.id === "string" ? { id: args.id } : {}),
-  };
-}
-
-function text(value: string): ToolResult {
-  return { content: [{ type: "text", text: value }] };
-}
-
-export function createTools(session: AeralythSession): ToolDefinition[] {
+/** Every tool: files, sharing, the account and, for admins, the instance. */
+export function createTools(
+  session: AeralythSession,
+  accountConfig: AccountConfig = {},
+): ToolDefinition[] {
   const operations = new VaultOperations(session);
+  const sharing = new VaultSharing(session, operations);
+  const account = new VaultAccount(session, accountConfig);
+  return [
+    ...createFileTools(session, operations),
+    ...createSharingTools(session, operations, sharing),
+    ...createAccountTools(session, account),
+  ];
+}
 
+export function createFileTools(
+  session: AeralythSession,
+  operations: VaultOperations,
+): ToolDefinition[] {
   return [
     {
       name: "list_folder",
@@ -56,7 +63,7 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
           limit: {
             type: "integer",
             minimum: 1,
-            maximum: 5000,
+            maximum: 20_000,
             description: "Most entries to return (default 500).",
           },
         },
@@ -93,12 +100,12 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
           },
           id: idProperty,
           type: { type: "string", enum: ["file", "folder"] },
-          max_results: { type: "integer", minimum: 1, maximum: 500 },
+          max_results: { type: "integer", minimum: 1, maximum: 2_000 },
           max_folders: {
             type: "integer",
             minimum: 1,
-            maximum: 5000,
-            description: "Most folders to open before stopping (default 300).",
+            maximum: 20_000,
+            description: "Most folders to open before stopping (default 1000).",
           },
         },
         required: ["query"],
@@ -112,7 +119,7 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
               query: args.query as string,
               type: args.type as "file" | "folder" | undefined,
               maxResults: (args.max_results as number) ?? 50,
-              maxFolders: (args.max_folders as number) ?? 300,
+              maxFolders: (args.max_folders as number) ?? 1_000,
               signal,
               progress,
             });
@@ -442,12 +449,14 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       name: "move",
       title: "Move",
       description:
-        "Move a file or folder (with everything in it) into another folder. Give the destination folder as destination (a vault path, “/” for the top level) or destination_id. Moving into or out of a shared folder is not supported yet.",
+        "Move files or folders (with everything in them) into another folder. Name one item with path or id, or many with paths and ids. Give the destination folder as destination (a vault path, “/” for the top level) or destination_id. Moving into or out of a shared folder is not supported yet.",
       inputSchema: {
         type: "object",
         properties: {
           path: pathProperty,
           id: idProperty,
+          paths: pathsProperty,
+          ids: idsProperty,
           destination: {
             type: "string",
             description: "Absolute vault path of the destination folder.",
@@ -468,9 +477,11 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
-            const target = targetOf(args);
-            if (!target.path && !target.id) {
-              throw new Error("Name the item to move with path or id.");
+            const targets = targetsOf(args);
+            if (targets.length === 0) {
+              throw new Error(
+                "Name the item to move with path, id, paths or ids.",
+              );
             }
             const destination: Target = {
               ...(typeof args.destination === "string"
@@ -485,13 +496,42 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
                 "Name the destination folder with destination or destination_id.",
               );
             }
-            const moved = await operations.move(
-              connection,
-              target,
-              destination,
-              signal,
-            );
-            return text(`Moved ${moved.from} to ${moved.to ?? "the folder"}.`);
+            if (targets.length === 1) {
+              const moved = await operations.move(
+                connection,
+                targets[0],
+                destination,
+                signal,
+              );
+              return text(
+                `Moved ${moved.from} to ${moved.to ?? "the folder"}.`,
+              );
+            }
+            const lines: string[] = [];
+            const failed: Array<{ item: string; error: string }> = [];
+            for (const target of targets) {
+              try {
+                // Each move checks the destination for name clashes first.
+                // react-doctor-disable-next-line react-doctor/async-await-in-loop
+                const moved = await operations.move(
+                  connection,
+                  target,
+                  destination,
+                  signal,
+                );
+                lines.push(`- ${moved.from} → ${moved.to ?? "the folder"}`);
+              } catch (error) {
+                if (signal.aborted) throw error;
+                failed.push({
+                  item: target.path ?? target.id ?? "?",
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
+            }
+            return batchResult(lines.length, failed, [
+              `Moved ${lines.length} of ${targets.length} item(s).`,
+              ...lines,
+            ]);
           },
           { repeatable: false },
         ),
@@ -500,10 +540,15 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       name: "move_to_trash",
       title: "Move to trash",
       description:
-        "Move a file or folder (with everything in it) to the trash. It can be restored with restore_from_trash until the trash retention period ends.",
+        "Move files or folders (with everything in them) to the trash. Name one item with path or id, or many with paths and ids. They can be restored with restore_from_trash until the trash retention period ends.",
       inputSchema: {
         type: "object",
-        properties: { path: pathProperty, id: idProperty },
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          paths: pathsProperty,
+          ids: idsProperty,
+        },
         additionalProperties: false,
       },
       annotations: {
@@ -515,19 +560,40 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
-            const target = targetOf(args);
-            if (!target.path && !target.id) {
+            const targets = targetsOf(args);
+            if (targets.length === 0) {
               throw new Error(
-                "Name the item to move to the trash with path or id.",
+                "Name the item to move to the trash with path, id, paths or ids.",
               );
             }
-            const node = await operations.moveToTrash(
+            const { nodes, failed } = await operations.resolveMany(
               connection,
-              target,
+              targets,
               signal,
             );
-            return text(
-              `Moved ${node.path ?? node.name} to the trash (id ${node.id}; restore_from_trash brings it back).`,
+            const result = await operations.mutateMany(
+              connection,
+              nodes.map((node) => node.id as string),
+              "trash",
+              signal,
+            );
+            const done = new Set(result.done);
+            const trashed = nodes.filter((node) => done.has(node.id as string));
+            if (targets.length === 1 && trashed.length === 1) {
+              const node = trashed[0];
+              return text(
+                `Moved ${node.path ?? node.name} to the trash (id ${node.id}; restore_from_trash brings it back).`,
+              );
+            }
+            return batchResult(
+              trashed.length,
+              [...failed, ...result.failed],
+              [
+                `Moved ${trashed.length} of ${targets.length} item(s) to the trash (restore_from_trash brings them back).`,
+                ...trashed.map(
+                  (node) => `- ${node.path ?? node.name} (id ${node.id})`,
+                ),
+              ],
             );
           },
           { repeatable: false },
@@ -537,13 +603,13 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       name: "restore_from_trash",
       title: "Restore from trash",
       description:
-        "Restore an item from the trash to where it was. Find its id with list_folder view=trash.",
+        "Restore items from the trash to where they were. Find their ids with list_folder view=trash; pass one id or many ids.",
       inputSchema: {
         type: "object",
         properties: {
           id: { ...idProperty, description: "Id of the trashed item." },
+          ids: idsProperty,
         },
-        required: ["id"],
         additionalProperties: false,
       },
       annotations: {
@@ -555,10 +621,389 @@ export function createTools(session: AeralythSession): ToolDefinition[] {
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
-            await operations.restore(connection, args.id as string, signal);
-            return text(`Restored ${args.id as string} from the trash.`);
+            const ids = [
+              ...(typeof args.id === "string" ? [args.id] : []),
+              ...((args.ids as string[] | undefined) ?? []),
+            ];
+            if (ids.length === 0) throw new Error("Give id or ids to restore.");
+            const result = await operations.mutateMany(
+              connection,
+              ids,
+              "restore",
+              signal,
+            );
+            if (ids.length === 1 && result.done.length === 1) {
+              return text(`Restored ${ids[0]} from the trash.`);
+            }
+            return batchResult(result.done.length, result.failed, [
+              `Restored ${result.done.length} of ${ids.length} item(s) from the trash.`,
+            ]);
           },
           { repeatable: false },
+        ),
+    },
+    {
+      name: "delete_permanently",
+      title: "Delete permanently",
+      description:
+        "Permanently delete files or folders with everything in them. Items not yet in the trash are moved there first. This cannot be undone: the encrypted data is erased. Name one item with path or id, or many with paths and ids (ids from list_folder view=trash work too).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          paths: pathsProperty,
+          ids: idsProperty,
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      handler: (args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const targets = targetsOf(args);
+            if (targets.length === 0) {
+              throw new Error(
+                "Name what to delete with path, id, paths or ids.",
+              );
+            }
+            // Trashed items cannot be found by path, so ids go straight through.
+            const pathTargets = targets.filter((target) => target.path);
+            const ids = targets.flatMap((target) =>
+              target.id ? [target.id] : [],
+            );
+            const { nodes, failed } = await operations.resolveMany(
+              connection,
+              pathTargets,
+              signal,
+            );
+            const labels = new Map<string, string>(
+              nodes.map((node) => [node.id as string, node.path ?? node.name]),
+            );
+            const result = await operations.deleteForever(
+              connection,
+              [...nodes.map((node) => node.id as string), ...ids],
+              signal,
+            );
+            return batchResult(
+              result.done.length,
+              [...failed, ...result.failed],
+              [
+                `Permanently deleted ${result.done.length} of ${targets.length} item(s).`,
+                ...result.done.map((id) => `- ${labels.get(id) ?? id}`),
+              ],
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
+      name: "empty_trash",
+      title: "Empty trash",
+      description:
+        "Permanently delete everything in the trash. This cannot be undone.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      handler: (_args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const result = await operations.emptyTrash(connection, signal);
+            return text(
+              [
+                result.deleted === 0 && result.failed.length === 0
+                  ? "The trash is already empty."
+                  : `Permanently deleted ${result.deleted} item(s) from the trash.`,
+                ...formatFailures(result.failed),
+              ].join("\n"),
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
+      name: "set_favorite",
+      title: "Mark as favorite",
+      description:
+        "Mark a file or folder as a favorite, or unmark it with favorite=false. Favorites are listed with list_folder view=favorites.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          favorite: {
+            type: "boolean",
+            description: "true to mark (default), false to unmark.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      handler: (args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const target = targetOf(args);
+            if (!target.path && !target.id) {
+              throw new Error("Name the item with path or id.");
+            }
+            const result = await operations.setFavorite(
+              connection,
+              target,
+              args.favorite !== false,
+              signal,
+            );
+            return text(
+              `${result.node.path ?? result.node.name} is ${result.favorite ? "now" : "no longer"} a favorite.`,
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
+      name: "copy",
+      title: "Copy",
+      description:
+        "Copy a file or folder (with everything in it) into a folder, optionally under a new name. The copy is decrypted to a private temporary folder on this computer and encrypted again with fresh keys, so large folders take as long as a download plus an upload. Empty subfolders are not copied.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          destination: {
+            ...pathProperty,
+            description:
+              "Vault folder to copy into (created if missing), e.g. /Backups. Default: the item's own folder when a new name is given.",
+          },
+          destination_id: {
+            ...idProperty,
+            description: "Id of the folder to copy into.",
+          },
+          name: {
+            type: "string",
+            maxLength: 180,
+            description: "Name for the copy (default: the original name).",
+          },
+          overwrite: {
+            type: "boolean",
+            description:
+              "Replace a file of that name with a new version, or merge into a folder of that name (default false).",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      handler: (args, { signal, progress }) =>
+        session.run(
+          async (connection) => {
+            const source = targetOf(args);
+            if (!source.path && !source.id) {
+              throw new Error("Name the item to copy with path or id.");
+            }
+            let destination: Target;
+            if (typeof args.destination_id === "string") {
+              destination = { id: args.destination_id };
+            } else if (typeof args.destination === "string") {
+              destination = { path: args.destination };
+            } else {
+              const node = await operations.resolve(connection, source, signal);
+              if (typeof args.name !== "string") {
+                throw new Error(
+                  "Give destination, destination_id or a new name for the copy.",
+                );
+              }
+              destination =
+                node.path !== null
+                  ? { path: path.posix.dirname(node.path) }
+                  : node.parentId
+                    ? { id: node.parentId }
+                    : { path: "/" };
+            }
+            const result = await operations.copy(
+              connection,
+              source,
+              destination,
+              {
+                name: args.name as string | undefined,
+                overwrite: args.overwrite === true,
+                signal,
+                progress,
+              },
+            );
+            return text(
+              `Copied ${result.from} to ${result.to ?? "the folder"} (${result.files} file(s), ${formatBytes(result.bytes)}).`,
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
+      name: "edit_file",
+      title: "Edit text file",
+      description: `Change a text file in place without sending all of it: each edit replaces old_text (which must occur exactly once, unless replace_all) with new_text, in order; prepend and append add text at the start or end. Saved as a new version. Files up to ${MAX_EDIT_BYTES / 1024 / 1024} MB.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: pathProperty,
+          id: idProperty,
+          edits: {
+            type: "array",
+            maxItems: 200,
+            items: {
+              type: "object",
+              properties: {
+                old_text: {
+                  type: "string",
+                  minLength: 1,
+                  maxLength: 1_000_000,
+                },
+                new_text: { type: "string", maxLength: 10_000_000 },
+                replace_all: { type: "boolean" },
+              },
+              required: ["old_text", "new_text"],
+              additionalProperties: false,
+            },
+          },
+          prepend: { type: "string", maxLength: 10_000_000 },
+          append: { type: "string", maxLength: 10_000_000 },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      handler: (args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const target = targetOf(args);
+            if (!target.path && !target.id) {
+              throw new Error("Name the file with path or id.");
+            }
+            const edits = (
+              (args.edits as Array<Record<string, unknown>> | undefined) ?? []
+            ).map((edit) => ({
+              oldText: edit.old_text as string,
+              newText: edit.new_text as string,
+              replaceAll: edit.replace_all === true,
+            }));
+            if (
+              edits.length === 0 &&
+              args.prepend === undefined &&
+              args.append === undefined
+            ) {
+              throw new Error("Give edits, prepend or append.");
+            }
+            const result = await operations.editFile(connection, target, {
+              edits,
+              prepend: args.prepend as string | undefined,
+              append: args.append as string | undefined,
+              signal,
+            });
+            return text(
+              `Edited ${result.path}: ${result.replacements} replacement(s), now ${formatBytes(result.bytes)}.`,
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
+      name: "grep",
+      title: "Search file contents",
+      description:
+        "Find lines in text files that contain a phrase (or match a regular expression), in one file or a folder and everything below it. Contents are end-to-end encrypted, so each file is decrypted on this computer; narrow it with path and file_glob for large vaults. Images, media and archives are left out.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", minLength: 1, maxLength: 1_000 },
+          path: {
+            ...pathProperty,
+            description: "File or folder to search (default /).",
+          },
+          id: idProperty,
+          regex: {
+            type: "boolean",
+            description: "Treat pattern as a regular expression.",
+          },
+          case_sensitive: { type: "boolean" },
+          file_glob: {
+            type: "string",
+            maxLength: 200,
+            description: "Only file names like this, e.g. *.md.",
+          },
+          max_files: {
+            type: "integer",
+            minimum: 1,
+            maximum: 20_000,
+            description: "Most files to read (default 500).",
+          },
+          max_matches: {
+            type: "integer",
+            minimum: 1,
+            maximum: 5_000,
+            description: "Most matching lines to return (default 200).",
+          },
+          max_file_bytes: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_EDIT_BYTES,
+            description: "Skip files larger than this (default 2 MB).",
+          },
+        },
+        required: ["pattern"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      handler: (args, { signal, progress }) =>
+        session.run(
+          async (connection) => {
+            const result = await operations.grep(connection, targetOf(args), {
+              pattern: args.pattern as string,
+              regex: args.regex === true,
+              caseSensitive: args.case_sensitive === true,
+              fileGlob: args.file_glob as string | undefined,
+              maxFiles: (args.max_files as number) ?? 500,
+              maxMatches: (args.max_matches as number) ?? 200,
+              maxFileBytes: (args.max_file_bytes as number) ?? 2 * 1024 * 1024,
+              signal,
+              progress,
+            });
+            const footer = result.complete
+              ? `Searched ${result.filesSearched} file(s)${result.skipped ? `, skipped ${result.skipped} binary or oversized` : ""}.`
+              : `Stopped after ${result.filesSearched} file(s) and ${result.matches.length} match(es); narrow path or raise max_files / max_matches to search further.`;
+            return text(
+              [
+                `${result.matches.length} matching line(s) for “${args.pattern as string}”.`,
+                ...result.matches.map(
+                  (match) => `${match.path}:${match.line}: ${match.text}`,
+                ),
+                footer,
+              ].join("\n"),
+            );
+          },
+          { repeatable: true },
         ),
     },
   ];
@@ -575,30 +1020,4 @@ function formatListing(listing: FolderListing, view: string): string {
     `${heading}: ${listing.entries.length} item(s)${listing.truncated ? ", more not shown (raise limit)" : ""}.`,
     ...lines,
   ].join("\n");
-}
-
-function formatEntry(entry: VaultEntry, label: string): string {
-  const details = [
-    entry.type === "folder" ? "folder" : formatBytes(entry.size),
-    `modified ${entry.updatedAt.slice(0, 16).replace("T", " ")}`,
-    `id ${entry.id}`,
-  ];
-  if (entry.state === "trashed") details.push("in trash");
-  if (entry.shared) details.push("shared");
-  if (entry.owner) details.push(`owner ${entry.owner}`);
-  if (entry.unreadable) details.push(`name unreadable: ${entry.unreadable}`);
-  return `${entry.type === "folder" ? `${label}/` : label}  (${details.join(", ")})`;
-}
-
-export function formatBytes(bytes: number | null): string {
-  if (bytes === null) return "size unknown";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
 }

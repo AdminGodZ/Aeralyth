@@ -175,16 +175,24 @@ On [Railway](https://railway.com), migrations run as a pre-deploy command and a 
 
 ## Agent access (MCP)
 
-AI agents such as Claude Code and Claude Desktop can work with your vault through an [MCP](https://modelcontextprotocol.io) server that runs on your own machine. It is a full vault client: it signs in, unlocks the vault in a worker thread and encrypts and decrypts locally, so Aeralyth still only ever sees ciphertext. The agent can do whatever your account can, except delete permanently.
+AI agents such as Claude Code and Claude Desktop can work with your vault through an [MCP](https://modelcontextprotocol.io) server that runs on your own machine. It is a full vault client: it signs in, unlocks the vault in a worker thread and encrypts and decrypts locally, so Aeralyth still only ever sees ciphertext. The agent can do everything your account can, including what an admin can.
 
-| Tool                                    | What it does                                                               |
-| :-------------------------------------- | :------------------------------------------------------------------------- |
-| `list_folder`, `search`                 | Browse and find items by their decrypted names, including shared and trash |
-| `read_file`                             | Read text, or see PNG, JPEG, GIF and WebP images                           |
-| `download_file`, `upload`               | Move files or whole folders between the vault and this computer            |
-| `write_file`, `create_folder`, `rename` | Create and change items; replacing a file needs `overwrite`                |
-| `move`                                  | Move a file or folder into another folder                                  |
-| `move_to_trash`, `restore_from_trash`   | Trash and restore; nothing is deleted permanently                          |
+| Tool                                                                              | What it does                                                                |
+| :-------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
+| `list_folder`, `search`, `file_info`                                              | Browse, find items by name, and see one item's details, sharing and links   |
+| `read_file`, `grep`                                                               | Read text and images; search inside text files, decrypted locally           |
+| `download_file`, `upload`                                                         | Move files or whole folders between the vault and this computer             |
+| `write_file`, `edit_file`, `create_folder`, `rename`                              | Create items and change text files in place, saved as new versions          |
+| `move`, `copy`, `set_favorite`                                                    | Move or copy items (copies get fresh keys) and mark favorites               |
+| `move_to_trash`, `restore_from_trash`                                             | Trash and restore, one item or many at once                                 |
+| `delete_permanently`, `empty_trash`                                               | Erase items for good                                                        |
+| `create_share_link`, `list_share_links`, `update_share_link`, `revoke_share_link` | Share links with access scope and expiry; the full URL is shown again later |
+| `share_with_user`, `list_shares`, `unshare`                                       | Share with another user after confirming their key fingerprint              |
+| `account_info`, `storage_usage`, `update_profile`, `change_password`              | The account, its usage, profile and settings                                |
+| `changes_since`                                                                   | What changed since an earlier call                                          |
+| `admin_*`                                                                         | Users, invitations and instance storage, for admin accounts                 |
+
+Destructive tools carry the MCP `destructiveHint`, so a client can ask before running them; in Claude Code, permission rules decide per tool.
 
 ```bash
 npm install && npm run mcp:build      # → .mcp-build/aeralyth-mcp.mjs (Node.js 22+)
@@ -200,6 +208,8 @@ claude mcp add aeralyth --scope user \
 ```
 
 For Claude Desktop or any other client, run the same `node …/aeralyth-mcp.mjs` command with those three variables. `AERALYTH_PASSWORD` works in place of the command where no keychain is available. The account's vault must already exist: sign in once in a browser first, which also hands you the recovery key.
+
+So that `change_password` also updates the keychain, add `-e AERALYTH_PASSWORD_STORE_COMMAND='security add-generic-password -U -a "$USER" -s aeralyth-mcp -w "$(cat)"'`: the server passes the new password on its standard input. Without it, the server keeps working with the new password until it restarts and tells the agent to update the password source.
 
 <br>
 
