@@ -1,4 +1,5 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -16,8 +17,10 @@ import {
   uploadEncryptedSelections,
 } from "@/features/vault/encrypted-upload";
 import {
+  type FileTreeMutation,
   getVaultMetadataPlans,
   mutateFileTree,
+  mutateFileTrees,
 } from "@/features/vault/vault-api";
 import { moveVaultNode } from "@/features/vault/vault-move";
 import {
@@ -34,14 +37,14 @@ import {
   resolveLocalPath,
   writeStreamAtomically,
 } from "@/mcp/local-files";
-import type {
-  AeralythSession,
-  FolderListing,
-  ListView,
-  VaultEntry,
+import {
+  type AeralythSession,
+  type Connection,
+  type FolderListing,
+  type ListView,
+  messageOf,
+  type VaultEntry,
 } from "@/mcp/session";
-
-type Connection = Awaited<ReturnType<AeralythSession["connect"]>>;
 
 export type Target = { path?: string; id?: string };
 
@@ -60,8 +63,21 @@ export type ResolvedNode = {
 export type Progress = (done: number, total?: number, message?: string) => void;
 
 const MAX_PATH_SEGMENTS = 64;
-const MAX_UPLOAD_FILES = 10_000;
-const MAX_DOWNLOAD_FILES = 10_000;
+const MAX_UPLOAD_FILES = 50_000;
+const MAX_DOWNLOAD_FILES = 50_000;
+/** The largest file edit_file reads whole and writes back. */
+export const MAX_EDIT_BYTES = 32 * 1024 * 1024;
+const BINARY_TYPE_PREFIXES = ["image/", "video/", "audio/", "font/"];
+const BINARY_TYPES = new Set([
+  "application/pdf",
+  "application/zip",
+  "application/gzip",
+  "application/x-tar",
+  "application/octet-stream",
+  "application/msword",
+  "application/vnd.ms-excel",
+  "application/vnd.ms-powerpoint",
+]);
 const REPLACEMENT_PLAN_BATCH = 100;
 const IMAGE_TYPES = new Set([
   "image/png",
@@ -744,6 +760,480 @@ export class VaultOperations {
     await mutateFileTree(id, "restore", connection.csrfToken, signal);
   }
 
+  /** Resolves several targets, reporting each one that cannot be found. */
+  async resolveMany(
+    connection: Connection,
+    targets: Target[],
+    signal?: AbortSignal,
+  ): Promise<{ nodes: ResolvedNode[]; failed: ItemFailure[] }> {
+    const nodes: ResolvedNode[] = [];
+    const failed: ItemFailure[] = [];
+    for (const target of targets) {
+      try {
+        // Paths share folder listings, so they resolve one after another.
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        const node = await this.resolve(connection, target, signal);
+        if (!node.id) throw new Error("The top level cannot be changed here.");
+        nodes.push(node);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        failed.push({
+          item: target.path ?? target.id ?? "?",
+          error: messageOf(error),
+        });
+      }
+    }
+    return { nodes, failed };
+  }
+
+  /**
+   * Trashes, restores or permanently deletes many items. Small trees go in
+   * one request per 256 ids; large trees run as durable jobs one at a time.
+   */
+  async mutateMany(
+    connection: Connection,
+    ids: string[],
+    mutation: FileTreeMutation,
+    signal?: AbortSignal,
+  ): Promise<{ done: string[]; failed: ItemFailure[] }> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return { done: [], failed: [] };
+    const batch = await mutateFileTrees(
+      unique,
+      mutation,
+      connection.csrfToken,
+      signal,
+    );
+    const missing =
+      mutation === "trash"
+        ? "not found, or already in the trash"
+        : "not in the trash, or already gone";
+    const failed: ItemFailure[] = batch.missing.map((item) => ({
+      item,
+      error: missing,
+    }));
+    const done = [...batch.completed];
+    for (const id of batch.deferred) {
+      try {
+        // Large trees share one recursive lane per account on the server.
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        await mutateFileTree(id, mutation, connection.csrfToken, signal);
+        done.push(id);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        failed.push({ item: id, error: messageOf(error) });
+      }
+    }
+    return { done, failed };
+  }
+
+  /** Deletes items for good, moving any that are not yet trashed first. */
+  async deleteForever(
+    connection: Connection,
+    ids: string[],
+    signal?: AbortSignal,
+  ): Promise<{ done: string[]; failed: ItemFailure[] }> {
+    // Items already in the trash report as missing here, which is fine.
+    await this.mutateMany(connection, ids, "trash", signal);
+    return this.mutateMany(connection, ids, "delete", signal);
+  }
+
+  /** Permanently deletes everything in the trash. */
+  async emptyTrash(
+    connection: Connection,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: number; failed: ItemFailure[] }> {
+    let deleted = 0;
+    const failed = new Map<string, string>();
+    for (;;) {
+      // Each round removes what the previous listing showed.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const listing = await this.session.list(connection, {
+        folderId: null,
+        view: "trash",
+        signal,
+        maxEntries: 5_000,
+      });
+      const ids = listing.entries
+        .map((entry) => entry.id)
+        .filter((id) => !failed.has(id));
+      if (ids.length === 0) break;
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const result = await this.mutateMany(connection, ids, "delete", signal);
+      deleted += result.done.length;
+      for (const failure of result.failed) {
+        failed.set(failure.item, failure.error);
+      }
+      if (result.done.length === 0) break;
+    }
+    if (failed.size > 0) {
+      // Items inside a deleted folder go with it; only report what is left.
+      const left = await this.session.list(connection, {
+        folderId: null,
+        view: "trash",
+        signal,
+        maxEntries: 5_000,
+      });
+      const remaining = new Set(left.entries.map((entry) => entry.id));
+      for (const id of failed.keys()) {
+        if (!remaining.has(id)) failed.delete(id);
+      }
+    }
+    return {
+      deleted,
+      failed: [...failed].map(([item, error]) => ({ item, error })),
+    };
+  }
+
+  /** Marks or unmarks an item as a favorite; returns the state it now has. */
+  async setFavorite(
+    connection: Connection,
+    target: Target,
+    favorite: boolean,
+    signal?: AbortSignal,
+  ): Promise<{ node: ResolvedNode; favorite: boolean }> {
+    const node = await this.resolve(connection, target, signal);
+    if (!node.id) throw new Error("The top level cannot be a favorite.");
+    // The API only toggles, so toggle until the state is the one asked for.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const now = await toggleFavorite(node.id, connection.csrfToken, signal);
+      if (now === favorite) return { node, favorite };
+    }
+    throw new Error("The favorite could not be changed.");
+  }
+
+  /** Everything the listing knows about one item, with its full path. */
+  async info(
+    connection: Connection,
+    target: Target,
+    signal?: AbortSignal,
+  ): Promise<{ node: ResolvedNode; entry: VaultEntry | null }> {
+    const node = await this.resolve(connection, target, signal);
+    if (!node.id) return { node, entry: null };
+    let siblings: FolderListing;
+    try {
+      siblings = await this.session.list(connection, {
+        folderId: node.parentId,
+        signal,
+        maxEntries: 100_000,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { node, entry: null };
+    }
+    const entry = siblings.entries.find((item) => item.id === node.id) ?? null;
+    return {
+      node: {
+        ...node,
+        path: node.path ?? joinVaultPath(siblings.path, node.name),
+      },
+      entry,
+    };
+  }
+
+  /**
+   * Copies a file or folder by decrypting it to a private temporary folder
+   * on this machine and encrypting it again into the destination, so the
+   * copy gets fresh keys of its own. Empty folders inside are not copied.
+   */
+  async copy(
+    connection: Connection,
+    source: Target,
+    destination: Target,
+    {
+      name,
+      overwrite,
+      signal,
+      progress,
+    }: {
+      name?: string;
+      overwrite: boolean;
+      signal: AbortSignal;
+      progress: Progress;
+    },
+  ): Promise<{
+    from: string;
+    to: string | null;
+    files: number;
+    bytes: number;
+  }> {
+    const node = await this.resolve(connection, source, signal);
+    if (!node.id) {
+      throw new Error("The top level cannot be copied; copy its folders.");
+    }
+    const copyName = checkedName(name ?? node.name);
+    const folder = await this.ensureFolder(connection, destination, signal);
+    const existing = await this.findChild(
+      connection,
+      folder,
+      copyName,
+      signal,
+      true,
+    );
+    if (existing && !overwrite) {
+      throw new Error(
+        `${joinVaultPath(folder.path, copyName) ?? copyName} already exists. Pass overwrite to ${
+          existing.type === "folder" ? "merge into it" : "replace it"
+        }, or give the copy another name.`,
+      );
+    }
+    const to = joinVaultPath(folder.path, copyName);
+    const temporary = await mkdtemp(path.join(tmpdir(), "aeralyth-copy-"));
+    try {
+      const local = path.join(temporary, "item");
+      const downloaded = await this.download(
+        connection,
+        { id: node.id },
+        { destination: local, overwrite: false, signal, progress },
+      );
+      if (node.type === "folder" && downloaded.files === 0) {
+        if (!existing) {
+          await createEncryptedFolder({
+            name: copyName,
+            parentId: folder.id,
+            csrfToken: connection.csrfToken,
+            client: connection.client,
+            signal,
+          });
+        }
+        return { from: node.path ?? node.name, to, files: 0, bytes: 0 };
+      }
+      await this.upload(connection, {
+        source: local,
+        destination: folder.id === null ? { path: "/" } : { id: folder.id },
+        name: copyName,
+        overwrite,
+        includeIgnored: true,
+        signal,
+        progress,
+      });
+      return {
+        from: node.path ?? node.name,
+        to,
+        files: downloaded.files,
+        bytes: downloaded.bytes,
+      };
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Edits a text file in place: exact replacements, then text added at the
+   * start or end. The result is saved as a new version of the same file.
+   */
+  async editFile(
+    connection: Connection,
+    target: Target,
+    {
+      edits,
+      prepend,
+      append,
+      signal,
+    }: {
+      edits: TextEdit[];
+      prepend?: string;
+      append?: string;
+      signal: AbortSignal;
+    },
+  ): Promise<{ path: string; bytes: number; replacements: number }> {
+    const node = await this.resolve(connection, target, signal);
+    if (node.type !== "file" || !node.id) {
+      throw new Error(`${node.path ?? node.name} is a folder, not a file.`);
+    }
+    const { plan, manifest } = await this.session.describe(
+      connection,
+      node.id,
+      signal,
+    );
+    if (manifest.plaintextBytes > MAX_EDIT_BYTES) {
+      throw new Error(
+        `${manifest.name} is larger than ${MAX_EDIT_BYTES / 1024 / 1024} MB; download, edit and upload it instead.`,
+      );
+    }
+    let original = "";
+    if (manifest.plaintextBytes > 0) {
+      const { blob } = await readEncryptedFilePrefix({
+        plan,
+        manifest,
+        client: connection.client,
+        maxPlaintextBytes: manifest.plaintextBytes,
+        signal,
+      });
+      const decoded = decodeText(new Uint8Array(await blob.arrayBuffer()));
+      if (decoded === null) {
+        throw new Error(`${manifest.name} is not a text file.`);
+      }
+      original = decoded;
+    }
+    const { text: edited, replacements } = applyTextEdits(original, edits);
+    const updated = `${prepend ?? ""}${edited}${append ?? ""}`;
+    const parent = await this.session.list(connection, {
+      folderId: node.parentId,
+      signal,
+      maxEntries: 100_000,
+    });
+    const filePath =
+      node.path ?? joinVaultPath(parent.path, manifest.name) ?? manifest.name;
+    if (updated === original) {
+      return { path: filePath, bytes: manifest.plaintextBytes, replacements };
+    }
+    const current = parent.entries.find((entry) => entry.id === node.id);
+    if (!current || current.record?.hash !== plan.recordHash) {
+      throw new Error(
+        `${filePath} changed while it was being edited. Read it again and retry.`,
+      );
+    }
+    const bytes = Buffer.from(updated, "utf8");
+    const file = new File([bytes], manifest.name, {
+      type: manifest.mimeType || guessMimeType(manifest.name),
+      lastModified: Date.now(),
+    });
+    await this.uploadSelections(
+      connection,
+      [{ file, relativePath: manifest.name }],
+      node.parentId,
+      { overwrite: true, signal, progress: () => undefined },
+    );
+    return { path: filePath, bytes: bytes.length, replacements };
+  }
+
+  /**
+   * Searches inside text files below a folder. Contents are end-to-end
+   * encrypted, so each file is decrypted here; the limits bound the work.
+   */
+  async grep(
+    connection: Connection,
+    target: Target,
+    {
+      pattern,
+      regex,
+      caseSensitive,
+      fileGlob,
+      maxFiles,
+      maxMatches,
+      maxFileBytes,
+      signal,
+      progress,
+    }: {
+      pattern: string;
+      regex: boolean;
+      caseSensitive: boolean;
+      fileGlob?: string;
+      maxFiles: number;
+      maxMatches: number;
+      maxFileBytes: number;
+      signal?: AbortSignal;
+      progress: Progress;
+    },
+  ): Promise<{
+    matches: GrepMatch[];
+    filesSearched: number;
+    skipped: number;
+    complete: boolean;
+  }> {
+    const start = await this.resolve(connection, target, signal);
+    const matcher = lineMatcher(pattern, { regex, caseSensitive });
+    const nameFilter = fileGlob ? globMatcher(fileGlob) : null;
+    const matches: GrepMatch[] = [];
+    let filesSearched = 0;
+    let skipped = 0;
+    const searchFile = async (entry: {
+      id: string;
+      name: string;
+      size: number | null;
+      mimeType: string | null;
+      path: string | null;
+    }) => {
+      if (nameFilter && !nameFilter(entry.name)) return;
+      const type = entry.mimeType || guessMimeType(entry.name);
+      if (
+        (entry.size ?? 0) > maxFileBytes ||
+        BINARY_TYPES.has(type) ||
+        BINARY_TYPE_PREFIXES.some((prefix) => type.startsWith(prefix))
+      ) {
+        skipped += 1;
+        return;
+      }
+      filesSearched += 1;
+      if (entry.size === 0) return;
+      const { plan, manifest } = await this.session.describe(
+        connection,
+        entry.id,
+        signal,
+      );
+      const { blob } = await readEncryptedFilePrefix({
+        plan,
+        manifest,
+        client: connection.client,
+        maxPlaintextBytes: Math.min(maxFileBytes, manifest.plaintextBytes),
+        signal,
+      });
+      const text = decodeText(new Uint8Array(await blob.arrayBuffer()));
+      if (text === null) return;
+      const lines = text.split(/\r?\n/);
+      for (const [index, line] of lines.entries()) {
+        if (!matcher(line)) continue;
+        matches.push({
+          path: entry.path ?? entry.name,
+          id: entry.id,
+          line: index + 1,
+          text: line.length > 400 ? `${line.slice(0, 400)}…` : line,
+        });
+        if (matches.length >= maxMatches) return;
+      }
+    };
+    if (start.type === "file") {
+      await searchFile({
+        id: start.id as string,
+        name: start.name,
+        size: start.size,
+        mimeType: start.mimeType,
+        path: start.path,
+      });
+      return { matches, filesSearched, skipped, complete: true };
+    }
+    const queue: Array<{ id: string | null; path: string | null }> = [
+      { id: start.id, path: start.path },
+    ];
+    while (queue.length > 0) {
+      const folder = queue.shift() as {
+        id: string | null;
+        path: string | null;
+      };
+      // Breadth first keeps shallow files first and bounds the walk.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const listing = await this.session.list(connection, {
+        folderId: folder.id,
+        signal,
+        maxEntries: 100_000,
+      });
+      const folderPath = folder.path ?? listing.path;
+      for (const entry of listing.entries) {
+        const entryPath = joinVaultPath(folderPath, entry.name);
+        if (entry.type === "folder") {
+          queue.push({ id: entry.id, path: entryPath });
+          continue;
+        }
+        if (entry.unreadable) continue;
+        if (filesSearched >= maxFiles || matches.length >= maxMatches) {
+          return { matches, filesSearched, skipped, complete: false };
+        }
+        // Files are decrypted one at a time to keep memory and requests low.
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        await searchFile({ ...entry, path: entryPath });
+        progress(filesSearched, undefined, `Searched ${filesSearched} files`);
+      }
+    }
+    return {
+      matches,
+      filesSearched,
+      skipped,
+      complete: matches.length < maxMatches,
+    };
+  }
+
   private async findChild(
     connection: Connection,
     folder: ResolvedNode,
@@ -923,6 +1413,115 @@ export class VaultOperations {
       } while (continuation !== undefined);
     }
   }
+}
+
+export type ItemFailure = { item: string; error: string };
+
+export type TextEdit = {
+  oldText: string;
+  newText: string;
+  replaceAll?: boolean;
+};
+
+export type GrepMatch = {
+  path: string;
+  id: string;
+  line: number;
+  text: string;
+};
+
+/** Applies exact replacements in order; each must match as described. */
+export function applyTextEdits(
+  text: string,
+  edits: TextEdit[],
+): { text: string; replacements: number } {
+  let result = text;
+  let replacements = 0;
+  for (const [index, edit] of edits.entries()) {
+    const label = edits.length > 1 ? `Edit ${index + 1}: ` : "";
+    if (edit.oldText === "") {
+      throw new Error(`${label}old_text must not be empty.`);
+    }
+    const count = result.split(edit.oldText).length - 1;
+    if (count === 0) {
+      throw new Error(`${label}old_text was not found in the file.`);
+    }
+    if (count > 1 && !edit.replaceAll) {
+      throw new Error(
+        `${label}old_text occurs ${count} times. Include more surrounding text to pick one, or set replace_all.`,
+      );
+    }
+    result = edit.replaceAll
+      ? result.split(edit.oldText).join(edit.newText)
+      : result.replace(edit.oldText, () => edit.newText);
+    replacements += edit.replaceAll ? count : 1;
+  }
+  return { text: result, replacements };
+}
+
+export function lineMatcher(
+  pattern: string,
+  { regex, caseSensitive }: { regex: boolean; caseSensitive: boolean },
+): (line: string) => boolean {
+  if (regex) {
+    let expression: RegExp;
+    try {
+      expression = new RegExp(pattern, caseSensitive ? "u" : "iu");
+    } catch (error) {
+      throw new Error(
+        `The pattern is not a valid regular expression: ${messageOf(error)}`,
+      );
+    }
+    return (line) => expression.test(line);
+  }
+  if (caseSensitive) return (line) => line.includes(pattern);
+  const needle = pattern.toLocaleLowerCase();
+  return (line) => line.toLocaleLowerCase().includes(needle);
+}
+
+/** Matches a file name against a glob with * and ? (case-insensitive). */
+export function globMatcher(glob: string): (name: string) => boolean {
+  const source = glob
+    .split("")
+    .map((character) =>
+      character === "*"
+        ? ".*"
+        : character === "?"
+          ? "."
+          : character.replace(/[.+^${}()|[\]\\]/g, "\\$&"),
+    )
+    .join("");
+  const expression = new RegExp(`^${source}$`, "iu");
+  return (name) => expression.test(name);
+}
+
+async function toggleFavorite(
+  id: string,
+  csrfToken: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const response = await fetch(
+    `/api/files/${encodeURIComponent(id)}/favorite`,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ csrf_token: csrfToken }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    throw new Error(
+      (await response.text()).trim() || "The favorite could not be changed.",
+    );
+  }
+  const payload = (await response.json()) as { favorite?: unknown };
+  if (typeof payload.favorite !== "boolean") {
+    throw new Error("The favorite endpoint answered unexpectedly.");
+  }
+  return payload.favorite;
 }
 
 function checkedName(name: string): string {

@@ -7,8 +7,10 @@
  *   AERALYTH_MCP_E2E_ADMIN_USERNAME  an admin account (default aeralyth)
  *   AERALYTH_MCP_E2E_ADMIN_PASSWORD  its password (default aeralyth)
  *
- * The admin creates a fresh one-password user; that user's vault is set up
- * here, and the MCP server then signs in as that user like a real install.
+ * The admin creates two fresh one-password users and sets up their vaults
+ * here. The MCP server signs in as the first (an admin, so the admin tools
+ * can run) like a real install; a second server signs in as the other user
+ * to check what was shared with them.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -161,18 +163,91 @@ function idIn(listing: string, name: string): string {
   return id;
 }
 
+async function createAccount(
+  client: VaultCryptoClient,
+  api: ReturnType<typeof createApiFetch>,
+  account: { username: string; password: string; role: "admin" | "user" },
+) {
+  api.clearCookies();
+  const admin = await signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD);
+  const salt = toBase64Url(new Uint8Array(randomBytes(16)));
+  const created = await fetch("/api/admin/users/one-password", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": admin.login.csrfToken,
+    },
+    body: JSON.stringify({
+      username: account.username,
+      credential: await client.deriveAuthCredential(
+        account.username,
+        account.password,
+        salt,
+      ),
+      salt,
+      role: account.role,
+    }),
+  });
+  expect(created.status, await created.text()).toBe(201);
+
+  api.clearCookies();
+  const user = await signIn(client, account.username, account.password);
+  expect(user.login.user.vaultConfigured).toBe(false);
+  const setup = await client.setup(account.password);
+  await setupVault(user.login.csrfToken, setup.payload, {
+    currentCredential: user.credential,
+  });
+  await client.lock();
+}
+
+async function startServer(
+  username: string,
+  password: string,
+  env: Record<string, string> = {},
+): Promise<{ child: ChildProcess; mcp: McpClient }> {
+  const child = spawn(
+    process.execPath,
+    [path.join(BUILD, "aeralyth-mcp.mjs")],
+    {
+      env: {
+        ...process.env,
+        AERALYTH_URL: ORIGIN,
+        AERALYTH_USERNAME: username,
+        AERALYTH_PASSWORD_COMMAND: `printf '%s\\n' '${password}'`,
+        AERALYTH_PASSWORD: "",
+        ...env,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  const mcp = new McpClient(child);
+  const initialized = await mcp.request("initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "e2e", version: "1" },
+  });
+  expect(initialized.result).toMatchObject({
+    serverInfo: { name: "aeralyth" },
+  });
+  return { child, mcp };
+}
+
 describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
-  const username = `mcp-e2e-${randomBytes(4).toString("hex")}`;
+  const suffix = randomBytes(4).toString("hex");
+  const username = `mcp-e2e-${suffix}`;
   const password = `mcp-${randomBytes(18).toString("base64url")}`;
+  const peerUsername = `mcp-peer-${suffix}`;
+  const peerPassword = `mcp-${randomBytes(18).toString("base64url")}`;
   let child: ChildProcess;
   let mcp: McpClient;
+  let peerChild: ChildProcess | undefined;
   let scratch: string;
 
   beforeAll(async () => {
     execFileSync(process.execPath, ["scripts/build-mcp.mjs"], { cwd: ROOT });
     scratch = await mkdtemp(path.join(tmpdir(), "aeralyth-mcp-e2e-"));
 
-    // Set up the account the way the admin page and first sign-in do.
+    // Set up the accounts the way the admin page and first sign-in do.
     const api = createApiFetch({
       origin: ORIGIN as string,
       userAgent: "aeralyth-mcp-e2e",
@@ -184,63 +259,27 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       ),
     );
     try {
-      const admin = await signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD);
-      const salt = toBase64Url(new Uint8Array(randomBytes(16)));
-      const created = await fetch("/api/admin/users/one-password", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": admin.login.csrfToken,
-        },
-        body: JSON.stringify({
-          username,
-          credential: await client.deriveAuthCredential(
-            username,
-            password,
-            salt,
-          ),
-          salt,
-          role: "user",
-        }),
-      });
-      expect(created.status, await created.text()).toBe(201);
-
-      api.clearCookies();
-      const user = await signIn(client, username, password);
-      expect(user.login.user.vaultConfigured).toBe(false);
-      const setup = await client.setup(password);
-      await setupVault(user.login.csrfToken, setup.payload, {
-        currentCredential: user.credential,
+      await createAccount(client, api, { username, password, role: "admin" });
+      await createAccount(client, api, {
+        username: peerUsername,
+        password: peerPassword,
+        role: "user",
       });
     } finally {
       await client.close();
       vi.unstubAllGlobals();
     }
 
-    child = spawn(process.execPath, [path.join(BUILD, "aeralyth-mcp.mjs")], {
-      env: {
-        ...process.env,
-        AERALYTH_URL: ORIGIN,
-        AERALYTH_USERNAME: username,
-        AERALYTH_PASSWORD_COMMAND: `printf '%s\\n' '${password}'`,
-        AERALYTH_PASSWORD: "",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    mcp = new McpClient(child);
-    const initialized = await mcp.request("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo: { name: "e2e", version: "1" },
-    });
-    expect(initialized.result).toMatchObject({
-      serverInfo: { name: "aeralyth" },
-    });
+    ({ child, mcp } = await startServer(username, password, {
+      AERALYTH_PASSWORD_STORE_COMMAND: `cat > '${path.join(scratch, "stored-password")}'`,
+    }));
   }, 300_000);
 
   afterAll(async () => {
     child?.stdin?.end();
     child?.kill();
+    peerChild?.stdin?.end();
+    peerChild?.kill();
     if (scratch) await rm(scratch, { recursive: true, force: true });
   });
 
@@ -249,15 +288,42 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       tools: Array<{ name: string }>;
     };
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+      "account_info",
+      "admin_create_user",
+      "admin_delete_user",
+      "admin_invite_user",
+      "admin_list_users",
+      "admin_revoke_invitation",
+      "admin_rotate_invitation",
+      "admin_storage_overview",
+      "admin_update_user",
+      "change_password",
+      "changes_since",
+      "copy",
       "create_folder",
+      "create_share_link",
+      "delete_permanently",
       "download_file",
+      "edit_file",
+      "empty_trash",
+      "file_info",
+      "grep",
       "list_folder",
+      "list_share_links",
+      "list_shares",
       "move",
       "move_to_trash",
       "read_file",
       "rename",
       "restore_from_trash",
+      "revoke_share_link",
       "search",
+      "set_favorite",
+      "share_with_user",
+      "storage_usage",
+      "unshare",
+      "update_profile",
+      "update_share_link",
       "upload",
       "write_file",
     ]);
@@ -429,6 +495,251 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       expect(await mcp.text("list_folder", { path: "/Projects" })).toContain(
         "Alpha/",
       );
+    } catch (failure) {
+      console.error(mcp.stderr.join(""));
+      throw failure;
+    }
+  }, 600_000);
+
+  it("edits, copies, searches, shares and cleans up", async () => {
+    try {
+      const start = await mcp.text("changes_since");
+      const cursor = start.match(/^Cursor: ([0-9]+)/)?.[1];
+      expect(cursor, start).toBeTruthy();
+
+      await mcp.text("write_file", {
+        path: "/Docs/plan.md",
+        content: "line one\nTODO: ship it\nTODO: test it\n",
+      });
+      expect(
+        await mcp.failure("edit_file", {
+          path: "/Docs/plan.md",
+          edits: [{ old_text: "TODO", new_text: "DONE" }],
+        }),
+      ).toMatch(/occurs 2 times/);
+      expect(
+        await mcp.text("edit_file", {
+          path: "/Docs/plan.md",
+          edits: [{ old_text: "TODO: ship it", new_text: "DONE: shipped" }],
+          append: "tail\n",
+        }),
+      ).toMatch(/^Edited \/Docs\/plan\.md: 1 replacement/);
+      expect(await mcp.text("read_file", { path: "/Docs/plan.md" })).toContain(
+        "line one\nDONE: shipped\nTODO: test it\ntail\n",
+      );
+
+      const grep = await mcp.text("grep", { pattern: "shipped" });
+      expect(grep).toContain("/Docs/plan.md:2: DONE: shipped");
+      expect(
+        await mcp.text("grep", {
+          pattern: "^todo",
+          regex: true,
+          path: "/Docs",
+          file_glob: "*.md",
+        }),
+      ).toContain("/Docs/plan.md:3: TODO: test it");
+
+      expect(
+        await mcp.text("copy", { path: "/Docs", destination: "/Backup" }),
+      ).toBe("Copied /Docs to /Backup/Docs (1 file(s), 42 B).");
+      expect(
+        await mcp.text("read_file", { path: "/Backup/Docs/plan.md" }),
+      ).toContain("DONE: shipped");
+      expect(
+        await mcp.text("copy", { path: "/Docs/plan.md", name: "plan-copy.md" }),
+      ).toMatch(/^Copied \/Docs\/plan\.md to \/Docs\/plan-copy\.md/);
+      expect(
+        await mcp.failure("copy", {
+          path: "/Docs/plan.md",
+          name: "plan-copy.md",
+        }),
+      ).toMatch(/already exists/);
+
+      await mcp.text("set_favorite", { path: "/Docs/plan.md" });
+      expect(await mcp.text("list_folder", { view: "favorites" })).toContain(
+        "plan.md",
+      );
+      const info = await mcp.text("file_info", { path: "/Docs/plan.md" });
+      expect(info).toContain("Favorite: yes");
+      expect(info).toContain(`Owner: ${username}`);
+      expect(info).toContain("Shared with: nobody");
+      expect(
+        await mcp.text("set_favorite", {
+          path: "/Docs/plan.md",
+          favorite: false,
+        }),
+      ).toMatch(/no longer a favorite/);
+
+      const created = await mcp.text("create_share_link", {
+        path: "/Docs",
+        expires_in_hours: 2,
+      });
+      const shareId = created.match(/id (shr_[A-Za-z0-9_-]+)/)?.[1];
+      expect(created).toMatch(
+        new RegExp(`${ORIGIN}/l/shr_[A-Za-z0-9_-]+#[A-Za-z0-9_-]{43}`),
+      );
+      expect(shareId).toBeTruthy();
+      const links = await mcp.text("list_share_links", { path: "/Docs" });
+      expect(links).toContain(shareId);
+      expect(links).toContain("anyone with the link");
+      expect(
+        await mcp.text("update_share_link", {
+          path: "/Docs",
+          share_id: shareId,
+          access: "account",
+          never_expires: true,
+        }),
+      ).toContain("signed-in users, never expires");
+      await mcp.text("revoke_share_link", { share_id: shareId });
+      expect(await mcp.text("list_share_links", { path: "/Docs" })).toContain(
+        "has no share links",
+      );
+
+      const unconfirmed = await mcp.failure("share_with_user", {
+        path: "/Docs",
+        username: peerUsername,
+      });
+      const fingerprint = unconfirmed.match(/fingerprint is ([^.]+)\./)?.[1];
+      expect(fingerprint, unconfirmed).toBeTruthy();
+      expect(
+        await mcp.failure("share_with_user", {
+          path: "/Docs",
+          username: peerUsername,
+          fingerprint: "AAAA",
+        }),
+      ).toMatch(/does not match/);
+      expect(
+        await mcp.text("share_with_user", {
+          path: "/Docs",
+          username: peerUsername,
+          fingerprint,
+        }),
+      ).toMatch(new RegExp(`^Shared /Docs with ${peerUsername}`));
+      expect(await mcp.text("list_shares", { path: "/Docs" })).toContain(
+        `- ${peerUsername}`,
+      );
+
+      const peer = await startServer(peerUsername, peerPassword);
+      peerChild = peer.child;
+      try {
+        const shared = await peer.mcp.text("list_folder", { view: "shared" });
+        expect(shared).toContain("Docs/");
+        const peerFingerprint = await peer.mcp.text("account_info");
+        expect(peerFingerprint.replace(/\s/g, "")).toContain(
+          (fingerprint as string).replace(/\s/g, ""),
+        );
+        const docsId = idIn(shared, "Docs/");
+        const inside = await peer.mcp.text("list_folder", {
+          id: docsId,
+          view: "shared",
+        });
+        expect(
+          await peer.mcp.text("read_file", { id: idIn(inside, "plan.md") }),
+        ).toContain("DONE: shipped");
+      } finally {
+        peer.child.stdin?.end();
+        peer.child.kill();
+        peerChild = undefined;
+      }
+
+      expect(
+        await mcp.text("unshare", { path: "/Docs", username: peerUsername }),
+      ).toBe(`${peerUsername} no longer has access to /Docs.`);
+      expect(await mcp.text("list_shares", { path: "/Docs" })).toContain(
+        "is not shared with anyone",
+      );
+
+      expect(
+        await mcp.text("move_to_trash", {
+          paths: ["/Backup", "/Docs/plan-copy.md"],
+        }),
+      ).toMatch(/^Moved 2 of 2 item\(s\) to the trash/);
+      const trash = await mcp.text("list_folder", { view: "trash" });
+      expect(
+        await mcp.text("delete_permanently", { ids: [idIn(trash, "Backup/")] }),
+      ).toMatch(/^Permanently deleted 1 of 1/);
+      expect(await mcp.text("empty_trash")).toMatch(
+        /^Permanently deleted [1-9][0-9]* item\(s\)/,
+      );
+      expect(await mcp.text("list_folder", { view: "trash" })).toBe(
+        "Trash: empty.",
+      );
+      expect(await mcp.text("empty_trash")).toBe("The trash is already empty.");
+
+      const changes = await mcp.text("changes_since", { cursor });
+      expect(changes).toMatch(/cursor: [0-9]+$/i);
+      expect(changes).not.toBe(`Nothing changed.\nCursor: ${cursor}`);
+
+      expect(await mcp.text("storage_usage")).toMatch(/^Used .* free\./);
+      await mcp.text("update_profile", {
+        display_name: "Agent Smith",
+        trash_retention_minutes: 60,
+      });
+      const account = await mcp.text("account_info");
+      expect(account).toContain(`as ${username} (Agent Smith), admin, active.`);
+      expect(account).toContain("Trash keeps items for 1 hour(s).");
+    } catch (failure) {
+      console.error(mcp.stderr.join(""));
+      throw failure;
+    }
+  }, 600_000);
+
+  it("administers users and changes its own password", async () => {
+    try {
+      const invited = `mcp-inv-${randomBytes(3).toString("hex")}`;
+      const created = `mcp-new-${randomBytes(3).toString("hex")}`;
+      expect(
+        await mcp.text("admin_invite_user", { username: invited }),
+      ).toMatch(new RegExp(`${ORIGIN}/invite/[A-Za-z0-9_-]{32,}$`));
+      expect(
+        await mcp.failure("admin_invite_user", { username: invited }),
+      ).toMatch(/already exists/);
+      expect(
+        await mcp.text("admin_rotate_invitation", { username: invited }),
+      ).toMatch(new RegExp(`${ORIGIN}/invite/[A-Za-z0-9_-]{32,}$`));
+      await mcp.text("admin_revoke_invitation", { username: invited });
+
+      await mcp.text("admin_create_user", {
+        username: created,
+        password: `pw-${randomBytes(12).toString("base64url")}`,
+      });
+      await mcp.text("admin_update_user", {
+        username: created,
+        status: "disabled",
+        display_name: "Temporary",
+      });
+      expect(await mcp.text("admin_list_users", { query: created })).toContain(
+        `- ${created} (Temporary)  (user, disabled,`,
+      );
+      expect(await mcp.failure("admin_delete_user", { username })).toMatch(
+        /own account/,
+      );
+      await mcp.text("admin_delete_user", { username: created });
+      expect(
+        await mcp.text("admin_list_users", { query: created }),
+      ).not.toContain(`- ${created}`);
+      expect(await mcp.text("admin_storage_overview")).toMatch(/^\{/);
+
+      const newPassword = `mcp-${randomBytes(18).toString("base64url")}`;
+      expect(
+        await mcp.text("change_password", { new_password: newPassword }),
+      ).toMatch(/^Changed the password and saved it/);
+      expect(
+        await readFile(path.join(scratch, "stored-password"), "utf8"),
+      ).toBe(newPassword);
+      // The server signs in again with the new password on its own.
+      expect(await mcp.text("list_folder", { path: "/Docs" })).toContain(
+        "plan.md",
+      );
+      const restarted = await startServer(username, newPassword);
+      try {
+        expect(
+          await restarted.mcp.text("read_file", { path: "/Docs/plan.md" }),
+        ).toContain("DONE: shipped");
+      } finally {
+        restarted.child.stdin?.end();
+        restarted.child.kill();
+      }
     } catch (failure) {
       console.error(mcp.stderr.join(""));
       throw failure;
