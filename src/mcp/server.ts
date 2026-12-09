@@ -9,10 +9,14 @@
  *   AERALYTH_USERNAME          account name
  *   AERALYTH_PASSWORD_COMMAND  command that prints the password (preferred), or
  *   AERALYTH_PASSWORD          the password itself
+ *   AERALYTH_PASSWORD_STORE_COMMAND
+ *                              optional: command that reads a new password on
+ *                              stdin and saves it where the password command
+ *                              reads it, so change_password survives restarts
  */
 import { execFile } from "node:child_process";
 
-import { createApiFetch } from "@/mcp/api-fetch";
+import { createApiFetch, normalizeOrigin } from "@/mcp/api-fetch";
 import { startNodeVaultWorker } from "@/mcp/node-worker-port";
 import { AeralythSession, messageOf } from "@/mcp/session";
 import { StdioMcpServer } from "@/mcp/stdio-server";
@@ -71,6 +75,31 @@ function passwordSource(): () => Promise<string> {
   );
 }
 
+function passwordStore(): ((password: string) => Promise<void>) | undefined {
+  const command = process.env.AERALYTH_PASSWORD_STORE_COMMAND?.trim();
+  if (!command) return undefined;
+  return (password) =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        "/bin/sh",
+        ["-c", command],
+        { timeout: PASSWORD_COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+        (error) => {
+          if (error) {
+            reject(
+              new Error(
+                `AERALYTH_PASSWORD_STORE_COMMAND failed (${error.code ?? error.message}).`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        },
+      );
+      child.stdin?.end(password);
+    });
+}
+
 async function main(): Promise<void> {
   const origin = requiredEnv("AERALYTH_URL");
   const username = requiredEnv("AERALYTH_USERNAME");
@@ -86,6 +115,7 @@ async function main(): Promise<void> {
   globalThis.fetch = api.fetch;
 
   session = new AeralythSession({
+    origin: normalizeOrigin(origin),
     username,
     password,
     startWorker: () => startNodeVaultWorker(workerUrl),
@@ -98,8 +128,8 @@ async function main(): Promise<void> {
     title: "Aeralyth",
     version: VERSION,
     instructions:
-      "Aeralyth is the user's end-to-end encrypted cloud drive. Paths are absolute vault paths such as /Documents/report.pdf; / is the top level. List or search before acting on items you have not seen. Ids (fil_…) from listings identify items exactly when names repeat. move_to_trash is reversible with restore_from_trash; nothing here deletes permanently.",
-    tools: createTools(activeSession),
+      "Aeralyth is the user's end-to-end encrypted cloud drive, and these tools can do everything their account can. Paths are absolute vault paths such as /Documents/report.pdf; / is the top level. List or search before acting on items you have not seen. Ids (fil_…) from listings identify items exactly when names repeat. move_to_trash is reversible with restore_from_trash; delete_permanently and empty_trash are not. Share links and shares with people reach outside the vault, so only create them when asked. admin_* tools need an admin account.",
+    tools: createTools(activeSession, { storePassword: passwordStore() }),
     write: (line) => process.stdout.write(line),
     log,
   });

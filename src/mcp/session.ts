@@ -17,7 +17,7 @@ import {
   type VaultWorkerPort,
 } from "@/features/vault/vault-client";
 import { VaultMetadataResolver } from "@/features/vault/vault-metadata-resolver";
-import type { FileEntry, FolderBreadcrumb } from "@/lib/api";
+import type { CurrentUser, FileEntry, FolderBreadcrumb } from "@/lib/api";
 
 /** A file or folder as the tools present it, with its decrypted name. */
 export type VaultEntry = {
@@ -31,7 +31,10 @@ export type VaultEntry = {
   createdAt: string;
   updatedAt: string;
   state: "active" | "trashed";
+  trashedAt: string | null;
+  favorite: boolean;
   shared: boolean;
+  hasActiveShareLink: boolean;
   owner: string | null;
   encrypted: boolean;
   /** Set when the name could not be decrypted. */
@@ -55,16 +58,19 @@ export type FolderListing = {
 export type ListView = "files" | "shared" | "trash" | "recent" | "favorites";
 
 export type SessionConfig = {
+  /** The Aeralyth origin, used to build share and invitation links. */
+  origin: string;
   username: string;
   password(): Promise<string>;
   startWorker(): VaultWorkerPort;
   log(message: string): void;
 };
 
-type Connection = {
+export type Connection = {
   client: VaultCryptoClient;
   csrfToken: string;
   username: string;
+  user: CurrentUser;
   signedInAt: number;
 };
 
@@ -91,8 +97,36 @@ export class AeralythSession {
   private connecting: Promise<Connection> | null = null;
   private unlocked = false;
   private sessionExpired = false;
+  private passwordOverride: string | null = null;
+  private fingerprint: string | null = null;
 
   constructor(private readonly config: SessionConfig) {}
+
+  get origin(): string {
+    return this.config.origin;
+  }
+
+  /**
+   * This account's identity key fingerprint, from the unlock material the
+   * vault worker checked against the keys it unlocked.
+   */
+  get identityFingerprint(): string | null {
+    return this.fingerprint;
+  }
+
+  /** The password the session signs in with, as the configuration gives it. */
+  async password(): Promise<string> {
+    return this.passwordOverride ?? (await this.config.password());
+  }
+
+  /**
+   * Signs in with a new password from now on, as after a password change
+   * that ended every session. The vault key itself is unchanged.
+   */
+  adoptPassword(password: string): void {
+    this.passwordOverride = password;
+    this.sessionExpired = true;
+  }
 
   /** Called by the API fetch for every response; a 401 ends the session. */
   noteApiResponse(status: number, path: string): void {
@@ -169,7 +203,7 @@ export class AeralythSession {
 
   private async establish(): Promise<Connection> {
     const client = this.getClient();
-    const password = await this.config.password();
+    const password = await this.password();
     const username = this.config.username.trim();
     const authInfo = await getAccountAuthInfo(username);
     const credential =
@@ -210,12 +244,14 @@ export class AeralythSession {
         throw failure;
       }
       this.unlocked = true;
+      this.fingerprint = material.identity.fingerprintSha256;
       this.config.log(`Signed in as ${login.user.username}; vault unlocked.`);
     }
     this.connection = {
       client,
       csrfToken: login.csrfToken,
       username: login.user.username,
+      user: login.user,
       signedInAt: Date.now(),
     };
     return this.connection;
@@ -462,7 +498,10 @@ function toVaultEntry(
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
     state: entry.state,
+    trashedAt: entry.trashedAt ?? null,
+    favorite: entry.favorite === true,
     shared: entry.shared,
+    hasActiveShareLink: entry.hasActiveShareLink === true,
     owner: entry.ownerUsername,
     encrypted,
     ...(encrypted && !manifest
