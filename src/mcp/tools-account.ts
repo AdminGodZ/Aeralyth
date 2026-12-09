@@ -45,11 +45,10 @@ export function createAccountTools(
       annotations: { readOnlyHint: true, openWorldHint: false },
       handler: (_args, { signal }) =>
         session.run(
-          async (connection) => {
-            const { user, fingerprint } = await account.info(
-              connection,
-              signal,
-            );
+          async () => {
+            // Running inside the session means the vault is unlocked, so
+            // the fingerprint is known.
+            const { user, fingerprint } = await account.info(signal);
             return text(
               [
                 `Signed in to ${session.origin} as ${user.username}${user.displayName ? ` (${user.displayName})` : ""}, ${user.role}, ${user.status}.`,

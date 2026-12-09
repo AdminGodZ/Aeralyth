@@ -98,11 +98,20 @@ export class AeralythSession {
   private unlocked = false;
   private sessionExpired = false;
   private passwordOverride: string | null = null;
+  private fingerprint: string | null = null;
 
   constructor(private readonly config: SessionConfig) {}
 
   get origin(): string {
     return this.config.origin;
+  }
+
+  /**
+   * This account's identity key fingerprint, from the unlock material the
+   * vault worker checked against the keys it unlocked.
+   */
+  get identityFingerprint(): string | null {
+    return this.fingerprint;
   }
 
   /** The password the session signs in with, as the configuration gives it. */
@@ -235,6 +244,7 @@ export class AeralythSession {
         throw failure;
       }
       this.unlocked = true;
+      this.fingerprint = material.identity.fingerprintSha256;
       this.config.log(`Signed in as ${login.user.username}; vault unlocked.`);
     }
     this.connection = {

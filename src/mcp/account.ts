@@ -3,10 +3,7 @@ import path from "node:path";
 
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
 import { randomBytes, toBase64Url } from "@/features/vault/protocol";
-import {
-  getUnlockMaterial,
-  getVaultIdentity,
-} from "@/features/vault/vault-api";
+import { getUnlockMaterial } from "@/features/vault/vault-api";
 import type { CurrentUser } from "@/lib/api";
 import { postForm, postJson, postMultipart } from "@/mcp/api-calls";
 import { guessMimeType, resolveLocalPath } from "@/mcp/local-files";
@@ -118,7 +115,6 @@ export class VaultAccount {
 
   /** The signed-in user, with this account's own key fingerprint. */
   async info(
-    connection: Connection,
     signal?: AbortSignal,
   ): Promise<{ user: CurrentUser; fingerprint: string | null }> {
     const me = await apiJson<{ user: CurrentUser | null }>(
@@ -126,10 +122,7 @@ export class VaultAccount {
       signal,
     );
     if (!me.user) throw new Error("The Aeralyth session is not signed in.");
-    const identity = await getVaultIdentity(connection.username, signal).catch(
-      () => null,
-    );
-    return { user: me.user, fingerprint: identity?.fingerprintSha256 ?? null };
+    return { user: me.user, fingerprint: this.session.identityFingerprint };
   }
 
   async storage(signal?: AbortSignal): Promise<{
