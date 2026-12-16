@@ -1,5 +1,7 @@
 import type { CurrentUser } from "@/lib/api";
 
+export const INVALID_CREDENTIALS_MESSAGE = "Invalid username or password.";
+
 export type AccountAuthInfo = {
   authVersion: number;
   salt: string;
@@ -45,7 +47,7 @@ export async function loginAccount(
   if (!response.ok) {
     const detail = await response.text();
     if (response.status === 401) {
-      throw new Error("Invalid username or password.");
+      throw new Error(INVALID_CREDENTIALS_MESSAGE);
     }
     if (response.status === 429) {
       throw new Error("Too many login attempts. Wait a moment and try again.");
