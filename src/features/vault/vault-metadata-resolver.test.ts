@@ -119,7 +119,7 @@ describe("VaultMetadataResolver", () => {
       parentId: parent.nodeId,
     }));
     const delivered = [planFor(parent), ...references.map(planFor)];
-    const { client, openMetadataPlans } = fakeClient();
+    const { client, getCachedMetadata, openMetadataPlans } = fakeClient();
     const resolver = new VaultMetadataResolver();
     const context = {
       csrfToken: "csrf",
@@ -134,6 +134,7 @@ describe("VaultMetadataResolver", () => {
     expect(results.every((result) => result.status === "ready")).toBe(true);
     expect(apiMocks.getVaultMetadataPlans).not.toHaveBeenCalled();
     expect(openMetadataPlans).toHaveBeenCalledOnce();
+    expect(getCachedMetadata).not.toHaveBeenCalled();
     // The parent travels in the same worker batch, ahead of its children.
     expect(openMetadataPlans.mock.calls[0][0]).toEqual(delivered);
   });

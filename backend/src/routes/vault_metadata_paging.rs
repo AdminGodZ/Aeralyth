@@ -3,21 +3,29 @@ use super::*;
 use std::io::Write;
 use std::sync::LazyLock;
 
+// UNION deduplicates shared ancestors and terminates cycles. Never sort the
+// recursive result: LIMIT must stop expansion at the identity budget. The
+// existing order_identities traversal validates depth, cycles and missing
+// parents, then restores request order before snapshotting.
 const IDENTITY_QUERY: &str = r#"
-    SELECT files.id, files.parent_id, files.state, files.current_generation_number,
-           heads.record_version, heads.record_hash
-    FROM unnest($1::text[]) WITH ORDINALITY AS requested(id, ordinal)
-    CROSS JOIN LATERAL (
-      SELECT files.id, files.parent_id, files.state, files.current_generation_number
-      FROM visible_files AS files
-      WHERE files.id = requested.id AND files.owner_id = $2
-        AND files.e2ee_state = 'encrypted'
-        AND (files.state = 'active' OR ($4 AND files.state = 'trashed'))
-      LIMIT 1
-    ) files
-    JOIN vault_node_heads AS heads ON heads.node_id = files.id
-    ORDER BY requested.ordinal
-    LIMIT $3
+    WITH RECURSIVE owned AS (
+        SELECT f.id, f.parent_id, f.state, f.current_generation_number,
+               h.record_version, h.record_hash
+        FROM unnest($1::text[]) AS requested(id)
+        JOIN visible_files f ON f.id = requested.id
+        JOIN vault_node_heads h ON h.node_id = f.id
+        WHERE f.owner_id = $2 AND f.e2ee_state = 'encrypted'
+          AND (f.state = 'active' OR ($4 AND f.state = 'trashed'))
+        UNION
+        SELECT f.id, f.parent_id, f.state, f.current_generation_number,
+               h.record_version, h.record_hash
+        FROM owned child
+        JOIN visible_files f ON f.id = child.parent_id
+        JOIN vault_node_heads h ON h.node_id = f.id
+        WHERE $4 AND f.owner_id = $2 AND f.e2ee_state = 'encrypted'
+          AND f.state IN ('active', 'trashed')
+    )
+    SELECT * FROM owned LIMIT $3
 "#;
 
 const OWNED_SIZES_QUERY: &str = r#"
@@ -104,7 +112,6 @@ struct Identity {
 
 pub(super) struct Page {
     pub owned_rows: Vec<tokio_postgres::Row>,
-    pub wrapper_rows: Vec<tokio_postgres::Row>,
     pub shared_rows: Vec<(String, tokio_postgres::Row)>,
     pub order: Vec<String>,
     pub continuation: Option<usize>,
@@ -251,58 +258,34 @@ pub(super) async fn load_transaction_page(
         return Err(conflict());
     }
     let mut nodes = HashMap::new();
-    let mut attempted = HashSet::new();
-    let mut frontier = body.node_ids.clone();
-    for _depth in 0..=100 {
-        frontier.retain(|id| attempted.insert(id.clone()));
-        if frontier.is_empty() {
-            break;
-        }
-        let limit = (MAX_METADATA_PLAN_EXPANDED_NODES - nodes.len() + 1) as i64;
-        let rows = query_cached(
-            transaction,
-            IDENTITY_QUERY,
-            &[&frontier, &user_id, &limit, &!share_preparation],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-        if nodes.len() + rows.len() > MAX_METADATA_PLAN_EXPANDED_NODES {
-            return Err(error::ErrorPayloadTooLarge(
-                "metadata plan ancestry exceeds the bounded batch limit",
-            ));
-        }
-        frontier.clear();
-        for row in rows {
-            let id: String = row.get("id");
-            let parent_id: Option<String> = row.get("parent_id");
-            if !share_preparation && let Some(parent) = &parent_id {
-                frontier.push(parent.clone());
-            }
-            nodes.insert(
-                id.clone(),
-                Identity {
-                    id,
-                    parent_id,
-                    version: row.get("record_version"),
-                    hash: row.get("record_hash"),
-                    generation: row.get("current_generation_number"),
-                    scope: row.get("state"),
-                    raw_bytes: 0,
-                    shared: false,
-                },
-            );
-        }
-        if share_preparation {
-            break;
-        }
-    }
-    if frontier
-        .iter()
-        .any(|id| !attempted.contains(id) && !nodes.contains_key(id))
-    {
-        return Err(error::ErrorConflict(
-            "metadata ancestry exceeds the supported depth",
+    let limit = (MAX_METADATA_PLAN_EXPANDED_NODES + 1) as i64;
+    let rows = query_cached(
+        transaction,
+        IDENTITY_QUERY,
+        &[&body.node_ids, &user_id, &limit, &!share_preparation],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    if rows.len() > MAX_METADATA_PLAN_EXPANDED_NODES {
+        return Err(error::ErrorPayloadTooLarge(
+            "metadata plan ancestry exceeds the bounded batch limit",
         ));
+    }
+    for row in rows {
+        let id: String = row.get("id");
+        nodes.insert(
+            id.clone(),
+            Identity {
+                id,
+                parent_id: row.get("parent_id"),
+                version: row.get("record_version"),
+                hash: row.get("record_hash"),
+                generation: row.get("current_generation_number"),
+                scope: row.get("state"),
+                raw_bytes: 0,
+                shared: false,
+            },
+        );
     }
     if share_preparation && nodes.len() != body.node_ids.len() {
         return Err(conflict());
@@ -414,17 +397,6 @@ pub(super) async fn load_transaction_page(
         .await
         .map_err(error::ErrorInternalServerError)?
     };
-    let wrapper_rows = if selected_owned.is_empty() {
-        Vec::new()
-    } else {
-        query_cached(
-            transaction,
-            OWNED_METADATA_WRAPPERS_QUERY,
-            &[&selected_owned],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?
-    };
     let selected_shared: Vec<_> = selected
         .iter()
         .filter(|id| id.shared)
@@ -449,7 +421,6 @@ pub(super) async fn load_transaction_page(
     }
     Ok(Page {
         owned_rows,
-        wrapper_rows,
         shared_rows,
         order: selected.iter().map(|node| node.id.clone()).collect(),
         continuation: (end < ordered.len()).then_some(end),
@@ -457,20 +428,50 @@ pub(super) async fn load_transaction_page(
     })
 }
 
-// Built once so every page reuses the same SQL text and its cached prepared statement.
-static SHARED_IDENTITY_BATCH_QUERY: LazyLock<String> = LazyLock::new(|| {
-    let query = SHARED_IDENTITY_QUERY.replace("$1", "requested.node_id");
+// Siblings share the same visible parent path. Build it once per parent,
+// then run the original grant selection (including a grant on the requested
+// node itself), recipient/epoch checks and snapshot locks for EACH node.
+fn shared_batch_query(single: &str) -> String {
+    let (_, authorization) = single
+        .split_once("), authorized")
+        .expect("shared snapshot starts with the ancestors CTE");
+    let authorization = authorization.replace("$1", "requested.node_id");
     format!(
-        "SELECT snapshot.* FROM unnest($1::text[]) WITH ORDINALITY AS requested(node_id,ordinal) CROSS JOIN LATERAL ({query}) snapshot ORDER BY requested.ordinal"
+        r#"
+        WITH RECURSIVE requested AS MATERIALIZED (
+            SELECT f.id AS node_id, f.parent_id, input.ordinal
+            FROM unnest($1::text[]) WITH ORDINALITY AS input(id, ordinal)
+            JOIN visible_files f ON f.id = input.id
+            WHERE f.state = 'active' AND f.e2ee_state = 'encrypted'
+        ), paths AS (
+            SELECT f.id AS origin, f.id, f.parent_id, ARRAY[f.id]::text[] AS visited, 1 AS depth
+            FROM (SELECT DISTINCT parent_id FROM requested WHERE parent_id IS NOT NULL) roots
+            JOIN visible_files f ON f.id = roots.parent_id
+            WHERE f.state = 'active' AND f.e2ee_state = 'encrypted'
+            UNION ALL
+            SELECT p.origin, f.id, f.parent_id, p.visited || f.id, p.depth + 1
+            FROM paths p JOIN visible_files f ON f.id = p.parent_id
+            WHERE p.depth < 100 AND NOT f.id = ANY(p.visited)
+              AND f.state = 'active' AND f.e2ee_state = 'encrypted'
+        ), parent_paths AS MATERIALIZED (
+            SELECT origin, array_agg(id) AS ids FROM paths GROUP BY origin
+        )
+        SELECT requested.node_id AS requested_node_id, snapshot.*
+        FROM requested LEFT JOIN parent_paths path ON path.origin = requested.parent_id
+        CROSS JOIN LATERAL (
+            WITH ancestors AS (
+                SELECT requested.node_id AS id UNION SELECT unnest(path.ids)
+            ), authorized{authorization}
+        ) snapshot ORDER BY requested.ordinal
+    "#
     )
-});
+}
 
-pub(super) static SHARED_PAYLOAD_BATCH_QUERY: LazyLock<String> = LazyLock::new(|| {
-    let query = SHARED_DOWNLOAD_SNAPSHOT_QUERY.replace("$1", "requested.node_id");
-    format!(
-        "SELECT requested.node_id AS requested_node_id, snapshot.* FROM unnest($1::text[]) WITH ORDINALITY AS requested(node_id,ordinal) CROSS JOIN LATERAL ({query}) snapshot ORDER BY requested.ordinal"
-    )
-});
+static SHARED_IDENTITY_BATCH_QUERY: LazyLock<String> =
+    LazyLock::new(|| shared_batch_query(SHARED_IDENTITY_QUERY));
+
+pub(super) static SHARED_PAYLOAD_BATCH_QUERY: LazyLock<String> =
+    LazyLock::new(|| shared_batch_query(SHARED_DOWNLOAD_SNAPSHOT_QUERY));
 
 struct CappedWriter {
     bytes: Vec<u8>,

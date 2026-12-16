@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use serde::Serialize;
 
 use super::super::upload_reservations::is_reservation_contention;
@@ -35,14 +36,13 @@ use crate::vault_wire::{self, InlineUpload, MAX_INLINE_UPLOAD_BYTES};
 
 /// Record framing on top of the ciphertext a batch may carry.
 const INLINE_BATCH_BODY_LIMIT: usize = 9 * 1024 * 1024;
-/// Uploads of one request between reservation and publication, which is also
-/// how many storage writes it runs at once. Each holds one of the owner's
-/// pending-upload slots and one of their queued storage operations (16 by
-/// default), so three concurrent requests stay within both limits and leave
-/// room for the owner's client-driven uploads.
-const INLINE_UPLOAD_WINDOW: usize = 4;
+/// Amortize both transactions across a larger window. The owner's locked
+/// ledger still admits each file individually, including partial windows.
+/// Bound the rolling PUTs separately to leave queue space for other requests.
+const INLINE_UPLOAD_WINDOW: usize = 16;
+const INLINE_PUT_CONCURRENCY: usize = 8;
 const _: () = assert!(
-    3 * INLINE_UPLOAD_WINDOW as i64 <= super::super::upload_reservations::MAX_PENDING_UPLOADS - 4
+    INLINE_UPLOAD_WINDOW as i64 <= super::super::upload_reservations::MAX_PENDING_UPLOADS - 4
 );
 const _: () = assert!(MAX_INLINE_UPLOAD_BYTES as u64 <= crate::e2ee::UPLOAD_PART_BYTES);
 /// How long a request waits, without reserving anything, for a pending-upload
@@ -77,7 +77,7 @@ pub async fn publish_inline_uploads(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     if !is_binary_publication(&request) {
         return Err(error::ErrorUnsupportedMediaType(
             "inline uploads require the vault binary publication format",
@@ -162,6 +162,11 @@ async fn publish_candidates(
     // window's pending slots for the next round.
     let mut retry_delays = RESERVATION_RETRY_DELAYS_MS.into_iter();
     while !waiting.is_empty() {
+        // The request already owns bounded upload admission. Let one window
+        // per owner reserve at a time instead of repeatedly losing the last
+        // slots to a sibling request. Return to the FIFO after each window.
+        state.db.release_request_connection().await;
+        let permit = state.inline_windows.acquire(&user.id).await;
         let round = waiting
             .drain(..waiting.len().min(INLINE_UPLOAD_WINDOW))
             .collect::<Vec<_>>();
@@ -169,6 +174,7 @@ async fn publish_candidates(
         if !staged.is_empty() {
             retry_delays = RESERVATION_RETRY_DELAYS_MS.into_iter();
         } else if !contended.is_empty() {
+            drop(permit);
             // The owner's other uploads hold every slot; they turn over
             // within a publication, so a short wait replaces a round trip to
             // the client. A longer one means they are not ours.
@@ -289,9 +295,14 @@ async fn store_and_publish_round(
     if staged.is_empty() {
         return;
     }
-    // A round is at most one window, so its storage writes all run at once.
-    let stored = futures_util::future::join_all(staged.into_iter().map(
-        |(index, candidate, upload)| async move {
+    // Refill each available slot immediately, then restore reservation order
+    // for publication, conflicts and the response.
+    let concurrency = state
+        .config
+        .storage_operation_per_user
+        .min(INLINE_PUT_CONCURRENCY);
+    let mut stored = futures_util::stream::iter(staged)
+        .map(|(index, candidate, upload)| async move {
             let InlineCandidate {
                 decoded,
                 content,
@@ -300,9 +311,11 @@ async fn store_and_publish_round(
             } = candidate;
             let stored = store_inline_object(state, user, &upload, content, &checksum_sha256).await;
             (index, decoded, upload, stored)
-        },
-    ))
-    .await;
+        })
+        .buffer_unordered(concurrency)
+        .collect::<Vec<_>>()
+        .await;
+    stored.sort_unstable_by_key(|item| item.0);
     let mut failed = Vec::new();
     let mut publishable = Vec::with_capacity(stored.len());
     for (index, decoded, upload, stored) in stored {
@@ -620,7 +633,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("/// Writes one staged file's ciphertext"))
             .map(|(round, _)| round)
             .unwrap();
-        assert!(round.contains("join_all("));
+        assert!(round.contains("buffer_unordered(concurrency)"));
         assert_eq!(round.matches("publish_inline_batch(").count(), 1);
         // Authentication and admission precede the body, CPU work stays off
         // the Actix workers, and each publication revalidates the session.

@@ -517,7 +517,7 @@ pub async fn create_share_link(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     state.db.release_request_connection().await;
     let _mutation_permit = state
         .upload_control_limiter
@@ -669,7 +669,7 @@ pub async fn list_share_links(
     query: web::Query<OwnedShareLinksQuery>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let Some(root_node_id) = query
         .root_node_id
         .as_deref()
@@ -719,7 +719,7 @@ pub async fn update_share_link(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let body =
         parse_json_body::<UpdateShareLinkRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
     let share_id = path.into_inner();
@@ -764,7 +764,7 @@ pub async fn revoke_share_link(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let share_id = path.into_inner();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client

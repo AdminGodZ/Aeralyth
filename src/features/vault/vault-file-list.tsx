@@ -47,8 +47,12 @@ import {
   copyFileToClipboard,
   copyKindOf,
 } from "@/features/vault/copy-to-clipboard";
-import { downloadEncryptedFile } from "@/features/vault/encrypted-download";
 import {
+  downloadEncryptedFile,
+  safeDownloadName,
+} from "@/features/vault/encrypted-download";
+import {
+  cachedPreviewForDownload,
   canPreview,
   MAX_PREVIEW_LOOKAHEAD_BYTES,
   type PreviewKind,
@@ -97,6 +101,7 @@ import { useVault, VAULT_LOCKING_EVENT } from "@/features/vault/vault-provider";
 import { renameVaultNode } from "@/features/vault/vault-rename";
 import { isAbortError } from "@/lib/abort";
 import type { FileEntry, FileSort, FileSortDirection } from "@/lib/api";
+import { triggerBlobDownload } from "@/lib/browser-download";
 import { formatBytes } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -451,6 +456,7 @@ function useVaultFileListController({
       if (entry.e2eeState !== "encrypted") {
         return {
           ...entry,
+          updatedMs: sort === "updated" ? Date.parse(entry.updatedAt) : 0,
           resolved: true,
           metadataStatus: "ready" as const,
           mimeType: null,
@@ -488,6 +494,7 @@ function useVaultFileListController({
 
       return {
         ...entry,
+        updatedMs: sort === "updated" ? Date.parse(entry.updatedAt) : 0,
         name: presentation.name ?? "",
         kind:
           currentMetadata?.status === "ready"
@@ -534,8 +541,7 @@ function useVaultFileListController({
           left.resolved && right.resolved
             ? left.sizeBytes - right.sizeBytes
             : left.id.localeCompare(right.id);
-      if (sort === "updated")
-        comparison = Date.parse(left.updatedAt) - Date.parse(right.updatedAt);
+      if (sort === "updated") comparison = left.updatedMs - right.updatedMs;
       if (comparison === 0) comparison = left.id.localeCompare(right.id);
       return direction === "asc" ? comparison : -comparison;
     });
@@ -1166,6 +1172,12 @@ function useVaultFileListController({
     try {
       const plan = await getVaultDownloadPlan(entry.id, controller.signal);
       const manifest = await vault.openNode(entry.id, plan, controller.signal);
+      controller.signal.throwIfAborted();
+      const preview = cachedPreviewForDownload(entry, plan);
+      if (preview && preview.size === manifest.plaintextBytes) {
+        triggerBlobDownload(preview, safeDownloadName(manifest.name));
+        return;
+      }
       let lastPercentage = -1;
       await downloadEncryptedFile({
         plan,
@@ -1642,12 +1654,6 @@ function VaultFileListView({
             onRestore={() => void onRestore([entry])}
             onDeletePermanently={() => void onDeletePermanently([entry])}
             onFavorite={() => void onFavorite(entry)}
-            onPrefetchFolder={() =>
-              void vault.prefetchFolderMetadata(
-                entry.id,
-                sectionKey === "shared" ? "shared" : "files",
-              )
-            }
             onSelectedChange={(selected) =>
               onEntrySelectedChange(entry.id, selected)
             }
@@ -1821,7 +1827,6 @@ function VaultFileRow({
   onRestore,
   onDeletePermanently,
   onFavorite,
-  onPrefetchFolder,
   onSelectedChange,
   onShare,
   onRename,
@@ -1844,7 +1849,6 @@ function VaultFileRow({
   onRestore(): void;
   onDeletePermanently(): void;
   onFavorite(): void;
-  onPrefetchFolder(): void;
   onSelectedChange(selected: boolean): void;
   onShare(): void;
   /** Present for items the current user can rename. */
@@ -1950,17 +1954,14 @@ function VaultFileRow({
         />
       </span>
       {isFolder && !isTrash && entry.resolved ? (
-        // Resting on a folder fetches its page and decrypts its names, so
-        // the click that follows renders from memory.
+        // The intent-prefetched page already carries its metadata plans.
+        // A second listing here would compete with the click itself.
         <IntentLink
           href={{
             pathname: sectionKey === "shared" ? "/shared" : "/files",
             query: { folder: entry.id },
           }}
           className="flex min-w-0 items-center gap-3"
-          onPointerEnter={onPrefetchFolder}
-          onPointerDown={onPrefetchFolder}
-          onFocus={onPrefetchFolder}
           onClick={markVaultFolderClick}
         >
           <Icon className="size-5 shrink-0 text-primary" aria-hidden="true" />

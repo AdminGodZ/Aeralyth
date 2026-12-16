@@ -8,14 +8,18 @@ export type OpenedEncryptedEntry = {
   plan: VaultDownloadPlan;
 };
 
-type PrefetchEntry = { id: string; e2eeState: string };
+type PrefetchEntry = {
+  id: string;
+  e2eeState: string;
+  entryType?: "file" | "folder";
+};
 
 /**
  * Keeps the next few encrypted archive entries ready while the ZIP writer
  * consumes the current one. Download plans are independent requests, so up to
  * `lookahead` of them run concurrently. Opening a node can need its parent's
- * keys, so opens stay chained in the given parent-first order and only overlap
- * with archive output, never with each other. Plans carry short-lived download
+ * keys. Folders form an ordered chain, and sibling files can open together
+ * after their preceding folders. Plans carry short-lived download
  * URLs, which is why the window stays small instead of covering the archive.
  */
 export function prefetchEncryptedEntries<T extends PrefetchEntry>(
@@ -49,7 +53,7 @@ export function prefetchEncryptedEntries<T extends PrefetchEntry>(
         manifest: await openNode(entry.id, await plan, signal),
         plan: await plan,
       }));
-      openChain = result;
+      if (entry.entryType !== "file") openChain = result;
       // Failures surface when the entry is consumed; a prefetched entry that
       // is never reached (cancellation, an earlier failure) must not report
       // an unhandled rejection.

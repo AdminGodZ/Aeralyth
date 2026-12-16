@@ -19,6 +19,36 @@ function deferred(): {
 }
 
 describe("SessionOperationQueue", () => {
+  it("bounds overlapping chunks and waits for every result before finalization", async () => {
+    const queue = new SessionOperationQueue();
+    const gates = Array.from({ length: 4 }, deferred);
+    const starts: number[] = [];
+    let finalized = false;
+    const chunks = gates.map((gate, index) =>
+      queue.runChunk("file", async () => {
+        starts.push(index);
+        await gate.promise;
+        return index;
+      }),
+    );
+    const finish = queue.run("file", async () => {
+      finalized = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(starts).toEqual([0, 1, 2]);
+    gates[2].resolve();
+    await chunks[2];
+    gates[3].resolve();
+    await chunks[3];
+    expect(starts).toEqual([0, 1, 2, 3]);
+    expect(finalized).toBe(false);
+    gates[1].resolve();
+    await chunks[1];
+    expect(finalized).toBe(false);
+    gates[0].resolve();
+    await finish;
+    expect(finalized).toBe(true);
+  });
   it("serializes one session in request order while another session proceeds", async () => {
     const queue = new SessionOperationQueue();
     const firstGate = deferred();

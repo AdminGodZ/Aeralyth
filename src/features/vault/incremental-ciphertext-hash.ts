@@ -1,32 +1,26 @@
-import sodium from "libsodium-wrappers-sumo";
-
-import { wipe } from "@/features/vault/protocol";
-
-const CIPHERTEXT_LEAF_DOMAIN = 0;
+const PREFIX_BYTES = 9;
+// WebCrypto snapshots its input at invocation. Only the synchronous assembly
+// needs scratch space, even with several concurrent digests in this worker.
+let scratch = new Uint8Array(0);
 
 export function incrementalCiphertextLeafHash(
   chunkIndex: number,
   ciphertext: Uint8Array,
-): Uint8Array {
+): Promise<Uint8Array> {
   if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
     throw new Error("Invalid ciphertext chunk index.");
   }
-
-  const prefix = new Uint8Array(9);
-  prefix[0] = CIPHERTEXT_LEAF_DOMAIN;
-  new DataView(prefix.buffer).setBigUint64(1, BigInt(chunkIndex), false);
-  const state = sodium.crypto_hash_sha256_init();
-  let finalized = false;
+  const length = PREFIX_BYTES + ciphertext.length;
+  if (length > scratch.length) scratch = new Uint8Array(length);
+  const input = scratch.subarray(0, length);
+  input[0] = 0;
+  new DataView(input.buffer).setBigUint64(1, BigInt(chunkIndex), false);
+  input.set(ciphertext, PREFIX_BYTES);
   try {
-    sodium.crypto_hash_sha256_update(state, prefix);
-    sodium.crypto_hash_sha256_update(state, ciphertext);
-    const digest = sodium.crypto_hash_sha256_final(state);
-    finalized = true;
-    return digest;
+    return crypto.subtle
+      .digest("SHA-256", input)
+      .then((bytes) => new Uint8Array(bytes));
   } finally {
-    if (!finalized) {
-      wipe(sodium.crypto_hash_sha256_final(state));
-    }
-    wipe(prefix);
+    input.fill(0);
   }
 }

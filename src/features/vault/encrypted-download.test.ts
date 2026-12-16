@@ -538,8 +538,9 @@ describe("encrypted download buffering", () => {
     expect(client.abortDecryption).not.toHaveBeenCalled();
   });
 
-  it("overlaps one ordered decryption with a slow sink without growing the pipeline", async () => {
-    const cipherBytes = 3 * (VAULT_CRYPTO_CHUNK_BYTES + 16);
+  it("overlaps bounded decryption with a slow sink without growing the pipeline", async () => {
+    vi.stubGlobal("navigator", { hardwareConcurrency: 8 });
+    const cipherBytes = 6 * (VAULT_CRYPTO_CHUNK_BYTES + 16);
     const sinkGate = Promise.withResolvers<void>();
     const writes: number[] = [];
     const writable = {
@@ -575,19 +576,19 @@ describe("encrypted download buffering", () => {
       finalizeDecryption: vi.fn(async () => undefined),
     };
     const download = downloadEncryptedFile({
-      plan: { ...testPlan(cipherBytes), chunkCount: 3 },
+      plan: { ...testPlan(cipherBytes), chunkCount: 6 },
       manifest,
       client: client as unknown as VaultCryptoClient,
     });
     await vi.waitFor(() =>
-      expect(client.decryptChunk).toHaveBeenCalledTimes(2),
+      expect(client.decryptChunk).toHaveBeenCalledTimes(4),
     );
     expect(writes).toEqual([0]);
-    expect(client.decryptChunk).toHaveBeenCalledTimes(2);
+    expect(client.decryptChunk).toHaveBeenCalledTimes(4);
     sinkGate.resolve();
     await download;
-    expect(writes).toEqual([0, 1, 2]);
-    expect(maxActiveDecryptions).toBe(1);
+    expect(writes).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(maxActiveDecryptions).toBeLessThanOrEqual(3);
     expect(client.finalizeDecryption).toHaveBeenCalledOnce();
     expect(writable.close).toHaveBeenCalledOnce();
   });
@@ -690,7 +691,8 @@ describe("encrypted download buffering", () => {
   });
 
   it("aborts partial disk output and wipes abandoned plaintext after a sink failure", async () => {
-    const bytes = 3 * (VAULT_CRYPTO_CHUNK_BYTES + 16);
+    vi.stubGlobal("navigator", { hardwareConcurrency: 8 });
+    const bytes = 6 * (VAULT_CRYPTO_CHUNK_BYTES + 16);
     const gate = Promise.withResolvers<void>();
     const writable = {
       write: vi.fn(async () => {
@@ -720,17 +722,17 @@ describe("encrypted download buffering", () => {
     };
     const failure = expect(
       downloadEncryptedFile({
-        plan: { ...testPlan(bytes), chunkCount: 3 },
+        plan: { ...testPlan(bytes), chunkCount: 6 },
         manifest,
         client: client as unknown as VaultCryptoClient,
       }),
     ).rejects.toThrow("disk full");
     await vi.waitFor(() =>
-      expect(client.decryptChunk).toHaveBeenCalledTimes(2),
+      expect(client.decryptChunk).toHaveBeenCalledTimes(4),
     );
     gate.resolve();
     await failure;
-    expect(plaintexts).toHaveLength(2);
+    expect(plaintexts).toHaveLength(4);
     expect(plaintexts.every((value) => value[0] === 0)).toBe(true);
     expect(writable.close).not.toHaveBeenCalled();
     expect(writable.abort).toHaveBeenCalledOnce();

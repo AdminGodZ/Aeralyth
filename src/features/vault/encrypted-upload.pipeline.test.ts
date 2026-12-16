@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeInlineEncryption } from "@/features/vault/fake-inline-encryption";
 
 import {
   createFakeXhr,
@@ -745,18 +746,22 @@ describe("encrypted upload scheduling", () => {
         contentLength: 8,
       })),
     }));
+    const siblingStarted = Promise.withResolvers<void>();
     const activeBodies: Uint8Array[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url, init) => {
-        if (String(url).endsWith("part-1"))
+        if (String(url).endsWith("part-1")) {
+          await siblingStarted.promise;
           return new Response(null, { status: 400 });
+        }
         const body = new Uint8Array(
           init.body.buffer,
           init.body.byteOffset,
           init.body.byteLength,
         );
         activeBodies.push(body);
+        siblingStarted.resolve();
         return new Promise<Response>((_resolve, reject) => {
           const abort = () => {
             expect(body.every((byte) => byte === 7)).toBe(true);
@@ -791,14 +796,14 @@ describe("encrypted upload scheduling", () => {
       uploadId: "upload-streamed",
       nodeId: "node-streamed",
       mode: "multipart",
-      partSizeBytes: 200,
+      partSizeBytes: 250,
     });
     vaultApi.getVaultPartUrls.mockImplementation(
       async (_csrf, _upload, parts) => ({
         parts: parts.map(({ partNumber }: { partNumber: number }) => ({
           partNumber,
           url: `https://storage.invalid/part-${partNumber}`,
-          contentLength: 200,
+          contentLength: partNumber === 1 ? 250 : 150,
         })),
       }),
     );
@@ -819,19 +824,31 @@ describe("encrypted upload scheduling", () => {
       onFileComplete: () => undefined,
     });
     await vi.waitFor(() => expect(xhr.requests).toHaveLength(2));
-    const [first, second] = xhr.requests;
-    expect(first.requestHeaders).toEqual({
-      "Content-Type": "application/octet-stream",
-      "x-amz-checksum-sha256": expect.any(String),
-    });
+    // Checksums finish independently, so either signed PUT can start first.
+    const requestForPart = (partNumber: number) => {
+      const request = xhr.requests.find(
+        ({ url }) => url === `https://storage.invalid/part-${partNumber}`,
+      );
+      if (!request) throw new Error(`Missing PUT for part ${partNumber}`);
+      expect(request.requestHeaders).toEqual({
+        "Content-Type": "application/octet-stream",
+        "x-amz-checksum-sha256": expect.any(String),
+      });
+      return request;
+    };
+    const first = requestForPart(1);
+    const second = requestForPart(2);
+    expect(first.body).toHaveLength(250);
+    expect(second.body).toHaveLength(150);
 
     first.progress(100);
     expect(onProgress).toHaveBeenLastCalledWith(100, 400, 0, 100);
     second.progress(50);
     expect(onProgress).toHaveBeenLastCalledWith(150, 400, 0, 150);
-    first.respond(200, { headers: { ETag: '"etag-1"' } });
-    expect(onProgress).toHaveBeenLastCalledWith(250, 400, 0, 250);
     second.respond(200, { headers: { ETag: '"etag-2"' } });
+    expect(onProgress).toHaveBeenLastCalledWith(250, 400, 0, 250);
+    expect(vaultApi.publishVaultUpload).not.toHaveBeenCalled();
+    first.respond(200, { headers: { ETag: '"etag-1"' } });
     await upload;
 
     expect(onProgress).toHaveBeenLastCalledWith(400, 400, 0, 400);
@@ -839,8 +856,16 @@ describe("encrypted upload scheduling", () => {
       "csrf",
       "upload-streamed",
       [
-        expect.objectContaining({ partNumber: 1, etag: '"etag-1"' }),
-        expect.objectContaining({ partNumber: 2, etag: '"etag-2"' }),
+        expect.objectContaining({
+          partNumber: 1,
+          etag: '"etag-1"',
+          checksumSha256: first.requestHeaders["x-amz-checksum-sha256"],
+        }),
+        expect.objectContaining({
+          partNumber: 2,
+          etag: '"etag-2"',
+          checksumSha256: second.requestHeaders["x-amz-checksum-sha256"],
+        }),
       ],
       emptyRecord,
       expect.any(AbortSignal),
@@ -936,6 +961,7 @@ function createCryptoClient(
 ): VaultCryptoClient {
   const lengths = new Map<string, number>();
   return {
+    encryptInline: fakeInlineEncryption,
     async startEncryption(input: VaultEncryptionInput) {
       const length = ciphertextLength(input.name);
       const sessionId = `session-${input.name}`;

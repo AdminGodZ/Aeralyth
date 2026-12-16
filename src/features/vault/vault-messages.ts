@@ -19,6 +19,12 @@ export type VaultWorkerRequest =
   | { id: number; type: "preflight" }
   | {
       id: number;
+      type: "encryptInline";
+      input: VaultEncryptionInput;
+      plaintext: ArrayBuffer;
+    }
+  | {
+      id: number;
       type: "deriveAuthCredential";
       username: string;
       password: string;
@@ -407,6 +413,14 @@ export type VaultWorkerResult =
   | { type: "cancelMetadataOperation" }
   | { type: "startEncryption"; result: VaultEncryptionStart }
   | { type: "encryptChunk"; result: VaultEncryptedChunk }
+  | {
+      type: "encryptInline";
+      result: {
+        sessionId: string;
+        complete: VaultEncryptionComplete;
+        ciphertext: ArrayBuffer;
+      };
+    }
   | { type: "finalizeEncryption"; result: VaultEncryptionComplete }
   | { type: "abortEncryption" }
   | { type: "createShareDirectory"; result: VaultShareDirectoryResult }

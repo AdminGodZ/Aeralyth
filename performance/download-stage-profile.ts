@@ -188,6 +188,7 @@ export async function runDownloadProfiles(
             ) {
               if (index !== decrypted)
                 throw new Error("Out-of-order crypto session");
+              decrypted += 1;
               queuedCipher -= 1;
               activeCipher += 1;
               activeDecryptions += 1;
@@ -205,7 +206,6 @@ export async function runDownloadProfiles(
               activeCipher -= 1;
               activeDecryptions -= 1;
               pendingPlain += 1;
-              decrypted += 1;
               sample();
               return { plaintext, plaintextBytes: plaintext.byteLength };
             },
@@ -225,13 +225,13 @@ export async function runDownloadProfiles(
           if (
             !closed ||
             !finalized ||
-            maxActiveDecryptions !== 1 ||
+            maxActiveDecryptions > (implementation === "serial" ? 1 : 3) ||
             maxQueuedCipher > 1 ||
             maxModeledStageBytes >
               (implementation === "serial"
-                ? chunkBytes + VAULT_CRYPTO_CHUNK_BYTES
-                : 2 * chunkBytes + 2 * VAULT_CRYPTO_CHUNK_BYTES) ||
-            maxPendingPlain > (implementation === "serial" ? 1 : 2)
+                ? 2 * chunkBytes + 2 * VAULT_CRYPTO_CHUNK_BYTES
+                : 4 * chunkBytes) ||
+            maxPendingPlain > (implementation === "serial" ? 2 : 4)
           )
             throw new Error("Pipeline acceptance failed");
           runs.push({
@@ -299,7 +299,7 @@ export async function runDownloadProfiles(
     cancellation,
     limitations: [
       "Synthetic network and sink delays; no external provider or physical disk is used.",
-      "The actual current and HEAD download functions are executed. The injected crypto client uses real AES-GCM authentication and validates all complete output SHA-256 digests; it does not exercise the vault bootstrap/signature or worker-message protocol.",
+      "The current and baseline download functions use the same network reader. The baseline serializes decryption while overlapping network and sink I/O. The injected crypto client uses real AES-GCM authentication and validates all complete output SHA-256 digests; it does not exercise the vault bootstrap/signature or worker-message protocol.",
       "Modeled stage bytes count logical queued/active ciphertext and pending plaintext chunks. They exclude ExactStreamReader transient input/output copies, the fixed encrypted fixture, crypto/browser internals, RSS, and garbage collector residency; this is not measured heap or total allocation.",
       "Cancellation, resume, malformed-range, ETag, generation and final-integrity failures are covered by the separate encrypted-download/resumable-download functional suites.",
     ],

@@ -1,3 +1,4 @@
+import { ChunkPipeline } from "@/features/vault/chunk-pipeline";
 import {
   ciphertextChunkLength,
   VAULT_CRYPTO_CHUNK_BYTES,
@@ -93,6 +94,7 @@ export async function downloadEncryptedFile({
       await streamDownload({
         worker,
         stream: readEncryptedFileStream({
+          immediate: true,
           plan,
           manifest,
           client,
@@ -277,12 +279,14 @@ export async function readEncryptedFilePrefix({
 }
 
 export function readEncryptedFileStream({
+  immediate = false,
   plan,
   manifest,
   client,
   signal,
   onProgress,
 }: {
+  immediate?: boolean;
   plan: VaultDownloadPlan;
   manifest: VaultManifest;
   client: VaultCryptoClient;
@@ -316,7 +320,7 @@ export function readEncryptedFileStream({
           client,
           signal: operation.signal,
           onProgress,
-          firstChunkTaken: firstChunkTaken.promise,
+          firstChunkTaken: immediate ? undefined : firstChunkTaken.promise,
           async write(plaintext) {
             if (operation.signal.aborted) {
               throw abortReason(operation.signal);
@@ -394,21 +398,36 @@ async function decryptEncryptedFile({
   const startedPromise = client.startDecryption(plan);
   const responsePromise = metrics.measure("network", () => network.open());
   let sessionId: string | null = null;
-  let lookahead: Promise<Uint8Array<ArrayBuffer>> | null = null;
+
   let pendingWrite: Promise<void> | null = null;
   let unconsumedPlaintext: ArrayBuffer | null = null;
   let received = 0;
 
-  const read = (index: number) => {
-    const reading = metrics.measure("network", () =>
-      network.readChunk(
-        ciphertextChunkLength(plan.ciphertextLength, plan.chunkCount, index),
-      ),
-    );
-    // Reads and writes can fail before the ordered consumer awaits them.
-    void reading.catch(() => undefined);
-    return reading;
-  };
+  const chunks = new ChunkPipeline(
+    selectedChunks,
+    async (index) =>
+      (
+        await metrics.measure("network", () =>
+          network.readChunk(
+            ciphertextChunkLength(
+              plan.ciphertextLength,
+              plan.chunkCount,
+              index,
+            ),
+          ),
+        )
+      ).buffer,
+    (index, ciphertext) => {
+      signal?.throwIfAborted();
+      if (!sessionId) throw new Error("Missing decryption session.");
+      const activeId = sessionId;
+      return metrics.measure("decrypt", () =>
+        client.decryptChunk(activeId, index, ciphertext),
+      );
+    },
+    (decrypted) => new Uint8Array(decrypted.plaintext).fill(0),
+    firstChunkTaken ? 1 : undefined,
+  );
 
   try {
     let started: VaultDecryptionStart;
@@ -426,21 +445,13 @@ async function decryptEncryptedFile({
       throw error;
     }
     sessionId = started.sessionId;
-    if (selectedChunks > 0) lookahead = read(0);
-
     for (let index = 0; index < selectedChunks; index += 1) {
-      const ciphertext = await lookahead;
-      lookahead = null;
-      if (!ciphertext) throw new Error("The encrypted download is incomplete.");
-      const ciphertextBytes = ciphertext.length;
-      // Exactly one read runs ahead. The worker remains strictly sequential;
-      // it may decrypt the next chunk while the preceding sink write settles.
-      if (index + 1 < selectedChunks && (index > 0 || !firstChunkTaken)) {
-        lookahead = read(index + 1);
-      }
-      const decrypted = await metrics.measure("decrypt", () =>
-        client.decryptChunk(sessionId as string, index, ciphertext.buffer),
+      const ciphertextBytes = ciphertextChunkLength(
+        plan.ciphertextLength,
+        plan.chunkCount,
+        index,
       );
+      const decrypted = await chunks.take();
       unconsumedPlaintext = decrypted.plaintext;
       await pendingWrite;
       signal?.throwIfAborted();
@@ -461,7 +472,6 @@ async function decryptEncryptedFile({
       if (index === 0 && firstChunkTaken && selectedChunks > 1) {
         await firstChunkTaken;
         signal?.throwIfAborted();
-        lookahead = read(1);
       }
     }
     await pendingWrite;
@@ -487,8 +497,7 @@ async function decryptEncryptedFile({
     throw error;
   } finally {
     await network.cancel();
-    const abandoned = await lookahead?.catch(() => null);
-    abandoned?.fill(0);
+    await chunks.close();
     if (unconsumedPlaintext) new Uint8Array(unconsumedPlaintext).fill(0);
     await pendingWrite?.catch(() => undefined);
     if (!providedMetrics)
@@ -549,7 +558,7 @@ async function createOriginPrivateDownload(): Promise<OriginPrivateDownload | nu
   }
 }
 
-function safeDownloadName(name: string): string {
+export function safeDownloadName(name: string): string {
   const forbidden = new Set(["\\", "/", ":", "*", "?", '"', "<", ">", "|"]);
   const safe = Array.from(name, (character) =>
     character.charCodeAt(0) < 32 || forbidden.has(character) ? "_" : character,

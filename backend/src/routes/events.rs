@@ -18,20 +18,21 @@ use crate::state::{AppState, LoadShedError};
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const STREAM_LIFETIME: Duration = Duration::from_secs(25 * 60);
 const COALESCE_WINDOW: Duration = Duration::from_millis(75);
-const REPLAY_QUERY: &str = "
-    SELECT state.head, state.floor,
-      COALESCE((SELECT json_agg(batch)::text FROM (
-        SELECT scope, folder_ids AS \"folderIds\" FROM realtime_events
+const REPLAY_QUERY: &str = r#"
+    SELECT state.head, state.floor, replay.changes, replay.delivery_lag
+    FROM realtime_stream_state state
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(json_agg(json_build_object('scope', scope, 'folderIds', folder_ids)
+                               ORDER BY id)::text, '[]') AS changes,
+             COALESCE(max(EXTRACT(EPOCH FROM now() - created_at)), 0)::float8 AS delivery_lag
+      FROM (
+        SELECT id, scope, folder_ids, created_at FROM realtime_events
         WHERE user_id = $1 AND id > $2 AND id <= state.head
         ORDER BY id LIMIT 129
-      ) batch), '[]') AS changes,
-      COALESCE((SELECT max(age) FROM (
-        SELECT EXTRACT(EPOCH FROM now() - created_at)::float8 AS age FROM realtime_events
-        WHERE user_id = $1 AND id > $2 AND id <= state.head
-        ORDER BY id LIMIT 129
-      ) ages), 0)::float8 AS delivery_lag
-    FROM realtime_stream_state state WHERE singleton
-";
+      ) batch
+    ) replay
+    WHERE singleton
+"#;
 
 #[derive(Deserialize)]
 pub struct EventQuery {

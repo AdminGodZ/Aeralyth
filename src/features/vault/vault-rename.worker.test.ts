@@ -115,20 +115,21 @@ async function encryptNode(input: {
       lastModified: 1_700_000_000_000,
     },
   });
-  const ciphertext: Uint8Array[] = [];
-  for (let index = 0; index < started.chunkCount; index += 1) {
-    const chunk = plaintext.slice(
-      index * VAULT_CRYPTO_CHUNK_BYTES,
-      (index + 1) * VAULT_CRYPTO_CHUNK_BYTES,
-    );
-    const encrypted = await send<VaultEncryptedChunk>({
-      type: "encryptChunk",
-      sessionId: started.sessionId,
-      chunkIndex: index,
-      plaintext: chunk.buffer,
-    });
-    ciphertext.push(new Uint8Array(encrypted.ciphertext));
-  }
+  const ciphertext = await Promise.all(
+    Array.from({ length: started.chunkCount }, async (_, index) => {
+      const chunk = plaintext.slice(
+        index * VAULT_CRYPTO_CHUNK_BYTES,
+        (index + 1) * VAULT_CRYPTO_CHUNK_BYTES,
+      );
+      const encrypted = await send<VaultEncryptedChunk>({
+        type: "encryptChunk",
+        sessionId: started.sessionId,
+        chunkIndex: index,
+        plaintext: chunk.buffer,
+      });
+      return new Uint8Array(encrypted.ciphertext);
+    }),
+  );
   const complete = await send<VaultEncryptionComplete>({
     type: "finalizeEncryption",
     sessionId: started.sessionId,
@@ -183,18 +184,20 @@ async function decryptAll(
     type: "startDecryption",
     plan,
   });
-  const parts: Uint8Array[] = [];
-  for (const [index, chunk] of ciphertext.entries()) {
-    const decrypted = await send<VaultDecryptedChunk>({
-      type: "decryptChunk",
-      sessionId: started.sessionId,
-      chunkIndex: index,
-      ciphertext: chunk.slice().buffer,
-    });
-    parts.push(
-      new Uint8Array(decrypted.plaintext).slice(0, decrypted.plaintextBytes),
-    );
-  }
+  const parts = await Promise.all(
+    ciphertext.map(async (chunk, index) => {
+      const decrypted = await send<VaultDecryptedChunk>({
+        type: "decryptChunk",
+        sessionId: started.sessionId,
+        chunkIndex: index,
+        ciphertext: chunk.slice().buffer,
+      });
+      return new Uint8Array(decrypted.plaintext).slice(
+        0,
+        decrypted.plaintextBytes,
+      );
+    }),
+  );
   await send({ type: "finalizeDecryption", sessionId: started.sessionId });
   return {
     name: started.manifest.name,
@@ -206,6 +209,34 @@ async function relock(): Promise<void> {
   await send({ type: "lock" });
   await send({ type: "unlock", password: PASSWORD, material });
 }
+
+describe("concurrent vault chunks", () => {
+  it("authenticates out-of-order completions and reopens the same verified plan", async () => {
+    const plaintext = new Uint8Array(3 * VAULT_CRYPTO_CHUNK_BYTES + 17);
+    for (let i = 0; i < 4; ++i) plaintext[i * VAULT_CRYPTO_CHUNK_BYTES] = i + 1;
+    const file = await encryptNode({
+      parentId: null,
+      entryType: "file",
+      name: "several.bin",
+      plaintext,
+    });
+    const plan = await planFor(file.complete, "file", file.complete.record);
+    for (let attempt = 0; attempt < 2; ++attempt) {
+      const result = await decryptAll(plan, file.ciphertext);
+      expect(Buffer.from(result.bytes).equals(Buffer.from(plaintext))).toBe(
+        true,
+      );
+    }
+    await expect(
+      send({
+        type: "startDecryption",
+        plan: { ...plan, bootstrapSignature: toBase64Url(new Uint8Array(64)) },
+      }),
+    ).rejects.toThrow();
+    file.ciphertext[1][0] ^= 1;
+    await expect(decryptAll(plan, file.ciphertext)).rejects.toThrow();
+  });
+});
 
 describe("replacing an encrypted file from another session", () => {
   it("reveals the new metadata and content with the previous key cached", async () => {

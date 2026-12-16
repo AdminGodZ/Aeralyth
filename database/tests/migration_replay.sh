@@ -2,8 +2,10 @@
 set -euo pipefail
 
 test_database="aeralyth_migration_replay_${$}"
+current_database="${test_database}_current"
 
 cleanup() {
+  docker compose exec -T postgres dropdb -U aeralyth --if-exists "${current_database}" >/dev/null
   docker compose exec -T postgres dropdb -U aeralyth --if-exists "${test_database}" >/dev/null
 }
 
@@ -90,6 +92,22 @@ replay_state=$(docker compose exec -T postgres psql \
 
 if [[ "${replay_state}" != "0|2" ]]; then
   echo "migration replay changed application rows or lost ledger state: ${replay_state}" >&2
+  exit 1
+fi
+
+# The local runner must respect the retirement of the two pre-ledger
+# repository migrations even when the entire chain is applied again.
+docker compose exec -T postgres createdb -U aeralyth "${current_database}"
+bash database/tests/apply_current_schema.sh "${current_database}"
+bash database/tests/apply_current_schema.sh "${current_database}"
+retired=$(docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 \
+  -U aeralyth -d "${current_database}" -c "
+    SELECT to_regclass('public.repositories') IS NULL
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '044-remove-repositories')
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '046-vault-write-paths');
+  ")
+if [[ "${retired}" != t ]]; then
+  echo "current-schema replay recreated repositories or missed a migration" >&2
   exit 1
 fi
 

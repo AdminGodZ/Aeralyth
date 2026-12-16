@@ -786,7 +786,7 @@ pub async fn download(
     state.db.release_request_connection().await;
 
     if let Some(download_url) = state
-        .storage_operations
+        .url_signing
         .run(
             &file.owner_id,
             state

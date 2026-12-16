@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readEncryptedFileBlob } from "@/features/vault/encrypted-download";
 import {
+  cachedPreviewForDownload,
   clearPreviewCache,
   type PreviewTarget,
   type PreviewVault,
@@ -60,7 +61,8 @@ beforeEach(() => {
   planOf.mockReset();
   readBlob.mockReset();
   planOf.mockImplementation(
-    async (nodeId) => ({ nodeId }) as unknown as VaultDownloadPlan,
+    async (nodeId) =>
+      ({ nodeId, recordHash: "hash-1" }) as unknown as VaultDownloadPlan,
   );
   readBlob.mockImplementation(async () => new Blob(["contents"]));
 });
@@ -72,6 +74,17 @@ describe("readPreview", () => {
 
     expect(await first.blob.text()).toBe("contents");
     expect(second).toBe(first);
+    const fresh = {
+      nodeId: "fil_a",
+      recordHash: "hash-1",
+    } as VaultDownloadPlan;
+    expect(cachedPreviewForDownload(target("fil_a"), fresh)).toBe(first.blob);
+    expect(
+      cachedPreviewForDownload(target("fil_a"), {
+        ...fresh,
+        recordHash: "replaced",
+      }),
+    ).toBeUndefined();
     expect(planOf).toHaveBeenCalledTimes(1);
     expect(readBlob).toHaveBeenCalledTimes(1);
   });

@@ -206,7 +206,6 @@ type StoredVaultResumeSession = {
 
 type MetadataOperation = {
   cancelled: boolean;
-  nodeIds: Set<string>;
 };
 
 type SerializedManifest = Omit<VaultManifest, "generationId"> & {
@@ -229,6 +228,11 @@ const nodeKeys = new BoundedLruCache<string, CachedNodeKey>(
 );
 const nodeOpenFlights = new Map<string, Promise<OpenedPlan>>();
 const metadataMemoryCache = new Map<string, VaultCachedMetadataResult>();
+// Only exact, verified download plans are reused. Large plans bypass the
+// cache so envelope/proof data cannot crowd out the metadata budget.
+const verifiedDownloads = new BoundedLruCache<string, OpenedPlan>(8);
+const shareEpochKeys = new BoundedLruCache<string, Promise<CryptoKey>>(16);
+const metadataRevision = new Map<string, string>();
 const metadataMemorySizes = new Map<string, number>();
 let metadataMemoryBytes = 0;
 let metadataCacheKey: CryptoKey | null = null;
@@ -402,13 +406,59 @@ async function dispatch(
           result: await startEncryption(request.input),
         },
       };
+    case "encryptInline": {
+      // This session is entirely worker-local. The caller receives the ID
+      // only after publication material is complete, for failed-upload cleanup.
+      const plaintext = new Uint8Array(request.plaintext);
+      let started: VaultEncryptionStart | undefined;
+      let ciphertext: ArrayBuffer | undefined;
+      try {
+        if (
+          request.input.entryType !== "file" ||
+          plaintext.length !== request.input.plaintextBytes ||
+          plaintext.length > VAULT_CRYPTO_CHUNK_BYTES
+        )
+          throw new Error("Invalid inline upload.");
+        started = await startEncryption(request.input);
+        if (started.chunkCount !== 1)
+          throw new Error("Invalid inline chunk count.");
+        const { sessionId } = started;
+        ciphertext = (await encryptChunk(sessionId, 0, plaintext)).ciphertext;
+        const complete = await finalizeEncryption(sessionId);
+        const { record } = complete;
+        return {
+          result: {
+            type: "encryptInline",
+            result: { sessionId, complete, ciphertext },
+          },
+          transfer: [
+            ciphertext,
+            ...transferableBuffers([
+              record.bootstrapCbor,
+              record.bootstrapSignature,
+              record.encryptedManifest,
+              ...record.wrappers,
+            ]),
+          ],
+        };
+      } catch (error) {
+        if (started && encryptionSessions.has(started.sessionId))
+          abortEncryption(started.sessionId, started.nodeId);
+        if (ciphertext) wipe(new Uint8Array(ciphertext));
+        throw error;
+      } finally {
+        wipe(plaintext);
+      }
+    }
     case "encryptChunk": {
-      const encrypted = await sessionOperations.run(request.sessionId, () =>
-        encryptChunk(
-          request.sessionId,
-          request.chunkIndex,
-          new Uint8Array(request.plaintext),
-        ),
+      const encrypted = await sessionOperations.runChunk(
+        request.sessionId,
+        () =>
+          encryptChunk(
+            request.sessionId,
+            request.chunkIndex,
+            new Uint8Array(request.plaintext),
+          ),
       );
       return {
         result: { type: "encryptChunk", result: encrypted },
@@ -476,12 +526,14 @@ async function dispatch(
         },
       };
     case "decryptChunk": {
-      const decrypted = await sessionOperations.run(request.sessionId, () =>
-        decryptChunk(
-          request.sessionId,
-          request.chunkIndex,
-          new Uint8Array(request.ciphertext),
-        ),
+      const decrypted = await sessionOperations.runChunk(
+        request.sessionId,
+        () =>
+          decryptChunk(
+            request.sessionId,
+            request.chunkIndex,
+            new Uint8Array(request.ciphertext),
+          ),
       );
       return {
         result: { type: "decryptChunk", result: decrypted },
@@ -969,19 +1021,28 @@ async function extendVaultResumeSession(
   }
   const activeRoot = requireRootKey();
   const activeIdentity = requireIdentity();
-  const stored = await readVaultResumeSession(sessionId);
-  if (
-    !stored ||
-    !isStoredVaultResumeSession(stored) ||
-    stored.identityFingerprint !== toBase64Url(activeIdentity.fingerprint)
-  ) {
-    throw new Error("The vault resume session is unavailable.");
-  }
-  await writeVaultResumeSession({
-    ...stored,
-    expiresAt,
-    rootKey: activeRoot,
-  });
+  const database = await openMetadataDatabase();
+  const transaction = database.transaction(
+    VAULT_RESUME_SESSION_STORE,
+    "readwrite",
+  );
+  const store = transaction.objectStore(VAULT_RESUME_SESSION_STORE);
+  const request = store.get(sessionId);
+  let updated = false;
+  request.onsuccess = () => {
+    const stored: unknown = request.result;
+    if (
+      activeRoot !== rootKey ||
+      activeResumeSessionId !== sessionId ||
+      !isStoredVaultResumeSession(stored) ||
+      stored.identityFingerprint !== toBase64Url(activeIdentity.fingerprint)
+    )
+      return;
+    store.put({ ...stored, expiresAt, rootKey: activeRoot });
+    updated = true;
+  };
+  await transactionComplete(transaction);
+  if (!updated) throw new Error("The vault resume session is unavailable.");
 }
 
 async function recoverVault(
@@ -1227,6 +1288,9 @@ function lockVault(): void {
   activeResumeSessionId = null;
   nodeKeys.clear();
   nodeOpenFlights.clear();
+  verifiedDownloads.clear();
+  shareEpochKeys.clear();
+  metadataRevision.clear();
   shareContextCache.clear();
   for (const operation of metadataOperations.values()) {
     operation.cancelled = true;
@@ -1496,6 +1560,9 @@ async function encryptChunk(
     chunkIndex,
     plaintextLength: expectedPaddedLength,
   });
+  // Never reuse a reserved nonce, even if WebCrypto later fails.
+  session.encryptedChunks += 1;
+  session.consumedPlaintext += plaintext.length;
   try {
     const ciphertext = new Uint8Array(
       await crypto.subtle.encrypt(
@@ -1511,16 +1578,14 @@ async function encryptChunk(
     );
     try {
       assertEncryptionSessionActive(sessionId, session);
-      const leaf = incrementalCiphertextLeafHash(chunkIndex, ciphertext);
+      const leaf = await incrementalCiphertextLeafHash(chunkIndex, ciphertext);
       try {
         assertEncryptionSessionActive(sessionId, session);
-        session.leaves.push(leaf);
+        session.leaves[chunkIndex] = leaf;
       } catch (error) {
         wipe(leaf);
         throw error;
       }
-      session.encryptedChunks += 1;
-      session.consumedPlaintext += plaintext.length;
       return {
         ciphertext: ciphertext.buffer,
         ciphertextBytes: ciphertext.length,
@@ -1529,6 +1594,10 @@ async function encryptChunk(
       wipe(ciphertext);
       throw error;
     }
+  } catch (error) {
+    if (encryptionSessions.get(sessionId) === session)
+      abortEncryption(sessionId, session.nodeId);
+    throw error;
   } finally {
     wipe(plaintext, padded, aad);
   }
@@ -1856,7 +1925,6 @@ async function openMetadataPlans(
   }
   const operation: MetadataOperation = {
     cancelled: false,
-    nodeIds: new Set(plans.map((plan) => plan.nodeId)),
   };
   metadataOperations.set(operationId, operation);
 
@@ -1902,7 +1970,6 @@ async function openMetadataPlans(
         }
       }, 1_000);
     }
-    if (operation.cancelled) evictMetadataOperation(operation);
   }
 }
 
@@ -1930,11 +1997,33 @@ async function openMetadataPlanSet(
 ): Promise<VaultMetadataOpenResult[]> {
   if (plans.length === 0) return [];
   const results = new Array<VaultMetadataOpenResult>(plans.length);
-  let pending = plans.map((plan, index) => ({ plan, index }));
-
+  // The wrapper is only a scheduling hint. Every plan still goes through
+  // signature, commitment, parent and manifest authentication below.
+  let pending = plans.map((plan, index) => {
+    let parent: string | null = null;
+    if (!plan.share && !plan.link && !getCachedNodeKey(plan)) {
+      try {
+        parent =
+          plan.wrappers
+            .map((bytes) => decodeWrapper(fromBase64Url(bytes)))
+            .find((wrapper) => wrapper.kind === 2)?.parentNodeId ?? null;
+      } catch {
+        // Report malformed wrappers through the normal verification path.
+      }
+    }
+    return { plan, index, parent };
+  });
   while (pending.length > 0) {
+    const remaining = new Set(pending.map((item) => item.plan.nodeId));
+    let ready = pending.filter(
+      ({ parent }) => !parent || !remaining.has(parent),
+    );
+    // Cycles cannot unlock each other. Verify once to produce per-node errors.
+    if (!ready.length) ready = pending;
+    const batch = new Set(ready);
+    pending = pending.filter((item) => !batch.has(item));
     const round = await mapWithConcurrency(
-      pending,
+      ready,
       concurrency,
       async ({ plan, index }) => {
         assertMetadataOperationActive(operation, sessionGeneration);
@@ -1951,7 +2040,6 @@ async function openMetadataPlanSet(
               recordHash: plan.recordHash,
               manifest,
             } satisfies VaultMetadataOpenResult,
-            parentRequired: false,
           };
         } catch (failure) {
           assertMetadataOperationActive(operation, sessionGeneration);
@@ -1965,29 +2053,12 @@ async function openMetadataPlanSet(
               error: normalized.message,
               ...(normalized.code ? { code: normalized.code } : {}),
             } satisfies VaultMetadataOpenResult,
-            parentRequired: normalized.code === "PARENT_KEY_REQUIRED",
           };
         }
       },
     );
     assertMetadataOperationActive(operation, sessionGeneration);
-    const madeProgress = round.some(({ result }) => result.status === "ready");
-    const retry: typeof pending = [];
-    for (let offset = 0; offset < round.length; offset += 1) {
-      const outcome = round[offset];
-      if (outcome.parentRequired && madeProgress) {
-        retry.push(pending[offset]);
-      } else {
-        results[outcome.index] = outcome.result;
-      }
-    }
-    if (retry.length === pending.length) {
-      for (let offset = 0; offset < round.length; offset += 1) {
-        results[round[offset].index] = round[offset].result;
-      }
-      break;
-    }
-    pending = retry;
+    for (const outcome of round) results[outcome.index] = outcome.result;
   }
 
   return results;
@@ -2010,16 +2081,8 @@ function cancelMetadataOperation(operationId: number): void {
   const operation = metadataOperations.get(operationId);
   if (!operation) return;
   operation.cancelled = true;
-  evictMetadataOperation(operation);
-}
-
-function evictMetadataOperation(operation: MetadataOperation): void {
-  for (const nodeId of operation.nodeIds) {
-    for (const key of metadataMemoryCache.keys()) {
-      if (key.startsWith(`${nodeId}:`)) evictMetadata(key);
-    }
-    nodeKeys.deleteIfUnpinned(nodeId);
-  }
+  // Verified results belong to the unlocked session. An older navigation
+  // must never evict another operation's keys for the same nodes.
 }
 
 function readyMetadataResults(
@@ -2032,12 +2095,9 @@ function readyMetadataResults(
 
 function rememberMetadata(result: VaultCachedMetadataResult): void {
   const key = metadataCacheEntryKey(result.nodeId, result.recordHash);
-  for (const existingKey of metadataMemoryCache.keys()) {
-    if (existingKey !== key && existingKey.startsWith(`${result.nodeId}:`)) {
-      evictMetadata(existingKey);
-    }
-  }
-  evictMetadata(key);
+  const previous = metadataRevision.get(result.nodeId);
+  if (previous) evictMetadata(previous);
+  metadataRevision.set(result.nodeId, key);
   metadataMemoryCache.set(key, result);
   const bytes = estimateMetadataBytes(result);
   metadataMemorySizes.set(key, bytes);
@@ -2047,7 +2107,7 @@ function rememberMetadata(result: VaultCachedMetadataResult): void {
 
 function trimCombinedMetadataCaches(): void {
   while (
-    combinedMetadataEntryCount() > MAX_METADATA_MEMORY_ENTRIES ||
+    metadataMemoryCache.size > MAX_METADATA_MEMORY_ENTRIES ||
     metadataMemoryBytes + nodeKeys.size * NODE_KEY_ACCOUNTED_BYTES >
       MAX_METADATA_MEMORY_BYTES
   ) {
@@ -2056,7 +2116,6 @@ function trimCombinedMetadataCaches(): void {
       const nodeId = metadataNodeId(oldest);
       if (nodeKeys.isPinned(nodeId)) continue;
       evictMetadata(oldest);
-      nodeKeys.deleteIfUnpinned(nodeId);
       evicted = true;
       break;
     }
@@ -2068,13 +2127,6 @@ function trimCombinedMetadataCaches(): void {
     }
     if (!evicted) break;
   }
-}
-
-function combinedMetadataEntryCount(): number {
-  const nodeIds = new Set(nodeKeys.keys());
-  for (const key of metadataMemoryCache.keys())
-    nodeIds.add(metadataNodeId(key));
-  return nodeIds.size;
 }
 
 // Replacements keep the node ID but use a fresh key. Renames and moves keep
@@ -2104,6 +2156,7 @@ function metadataNodeId(key: string): string {
 }
 
 function evictMetadata(key: string): void {
+  metadataRevision.delete(metadataNodeId(key));
   metadataMemoryCache.delete(key);
   const bytes = metadataMemorySizes.get(key);
   if (bytes !== undefined) {
@@ -2467,8 +2520,10 @@ function isStoredVaultResumeSession(
     rootKey.extractable === false &&
     rootKey.algorithm?.name === "HKDF" &&
     Array.isArray(rootKey.usages) &&
-    rootKey.usages.length === 1 &&
-    rootKey.usages[0] === "deriveBits"
+    rootKey.usages.includes("deriveBits") &&
+    rootKey.usages.every(
+      (usage) => usage === "deriveBits" || usage === "deriveKey",
+    )
   );
 }
 
@@ -2563,8 +2618,11 @@ async function startDecryption(
     nodeId: plan.nodeId,
     contentKey,
     generationNumber: plan.generationNumber,
-    generationId: opened.manifest.generationId,
-    manifest: opened.manifest,
+    generationId: opened.manifest.generationId.slice(),
+    manifest: {
+      ...opened.manifest,
+      generationId: opened.manifest.generationId.slice(),
+    },
     ciphertextLength: plan.ciphertextLength,
     chunkCount: plan.chunkCount,
     decryptedChunks: 0,
@@ -2611,13 +2669,13 @@ async function decryptChunk(
   });
   let leaf: Uint8Array | null = null;
   let padded: Uint8Array<ArrayBuffer> | null = null;
+  session.decryptedChunks += 1;
   try {
-    leaf = incrementalCiphertextLeafHash(chunkIndex, ciphertext);
-    assertDecryptionSessionActive(sessionId, session);
-    session.leaves.push(leaf);
-    leaf = null;
-    padded = new Uint8Array(
-      await crypto.subtle.decrypt(
+    // Wait for both operations even on failure, so the finally block also
+    // wipes a successful decrypt whose sibling digest failed.
+    const [digest, cleartext] = await Promise.allSettled([
+      incrementalCiphertextLeafHash(chunkIndex, ciphertext),
+      crypto.subtle.decrypt(
         {
           name: "AES-GCM",
           iv: asBufferSource(chunkNonce(chunkIndex)),
@@ -2627,8 +2685,16 @@ async function decryptChunk(
         session.contentKey,
         asBufferSource(ciphertext),
       ),
-    );
+    ]);
+    if (digest.status === "fulfilled") leaf = digest.value;
+    if (cleartext.status === "fulfilled")
+      padded = new Uint8Array(cleartext.value);
+    if (digest.status === "rejected") throw digest.reason;
+    if (cleartext.status === "rejected") throw cleartext.reason;
+    if (!leaf || !padded) throw new Error("Missing chunk material.");
     assertDecryptionSessionActive(sessionId, session);
+    session.leaves[chunkIndex] = leaf;
+    leaf = null;
     const offset = chunkIndex * VAULT_CRYPTO_CHUNK_BYTES;
     const usefulLength = Math.max(
       0,
@@ -2637,7 +2703,6 @@ async function decryptChunk(
     const plaintext =
       usefulLength === padded.length ? padded : padded.slice(0, usefulLength);
     if (plaintext === padded) padded = null;
-    session.decryptedChunks += 1;
     return { plaintext: plaintext.buffer, plaintextBytes: plaintext.length };
   } catch (error) {
     abortDecryption(sessionId);
@@ -2689,7 +2754,15 @@ function abortDecryption(sessionId: string): void {
 function openAndVerifyPlanSingleFlight(
   plan: VaultMetadataPlan,
 ): Promise<OpenedPlan> {
-  const key = planFlightKey(plan);
+  requirePlanSession(plan);
+  // Include every field, including signer, wrappers, proofs and link scope.
+  // A matching node revision alone cannot authorize a different plan.
+  const key = JSON.stringify(plan);
+  const reusable =
+    isDownloadPlan(plan) && plan.entryType === "file" && key.length <= 65536;
+  const verified = reusable && verifiedDownloads.get(key);
+  if (verified) return Promise.resolve(verified);
+  const generation = vaultSessionGeneration;
   const existing = nodeOpenFlights.get(key);
   if (existing) return existing;
   const operation = openAndVerifyPlan(plan);
@@ -2697,15 +2770,12 @@ function openAndVerifyPlanSingleFlight(
   const clearFlight = () => {
     if (nodeOpenFlights.get(key) === operation) nodeOpenFlights.delete(key);
   };
-  void operation.then(clearFlight, clearFlight);
+  void operation.then((opened) => {
+    if (reusable && generation === vaultSessionGeneration)
+      verifiedDownloads.set(key, opened);
+    clearFlight();
+  }, clearFlight);
   return operation;
-}
-
-function planFlightKey(plan: VaultMetadataPlan): string {
-  const authorization =
-    plan.share?.authorizationVersion ??
-    (plan.link ? `link:${plan.link.shareId}:${plan.link.epoch}` : "owner");
-  return `${metadataCacheEntryKey(plan.nodeId, plan.recordHash)}:${authorization}`;
 }
 
 function isDownloadPlan(plan: VaultMetadataPlan): plan is VaultDownloadPlan {
@@ -2871,8 +2941,6 @@ async function openAndVerifyPlan(
         };
         assertActive();
         assertVaultSession(sessionGeneration);
-        nodeKeys.set(plan.nodeId, nodeKey);
-        trimCombinedMetadataCaches();
       } finally {
         wipe(raw);
       }
@@ -2948,6 +3016,10 @@ async function openAndVerifyPlan(
   );
   assertActive();
   assertVaultSession(sessionGeneration);
+  if (nodeKey && !getCachedNodeKey(plan)) {
+    nodeKeys.set(plan.nodeId, nodeKey);
+    trimCombinedMetadataCaches();
+  }
   return { manifest, nodeKey, contentKey };
 }
 
@@ -3807,40 +3879,63 @@ async function openSharedKeys(
       );
     }
   }
-  const [recipientPrivate, senderPublic] = await Promise.all([
-    hpkeSuite.kem.importKey(
-      "raw",
-      toArrayBuffer(activeIdentity.x25519PrivateKey),
-      false,
-    ),
-    hpkeSuite.kem.importKey("raw", toArrayBuffer(senderX25519), true),
+  // Scope, signature and per-node proofs have all been verified. Coalesce
+  // only the expensive HPKE decapsulation of the exact same envelope.
+  if (activeIdentity !== identity)
+    throw vaultError("VAULT_LOCKED", "Unlock the vault first.");
+  const epochId = JSON.stringify([
+    share.authorizationVersion,
+    share.envelopeHash,
+    share.senderX25519PublicKey,
+    share.senderEd25519PublicKey,
   ]);
-  const info = hpkeInfo(
-    envelope.shareId,
-    envelope.epoch,
-    envelope.nodeId,
-    envelope.envelopeId,
-  );
-  const aad = encodeRecordAad(
-    `share-envelope-${envelope.shareId}-${envelope.epoch}`,
-    toBase64Url(envelope.envelopeId),
-    envelope.recordVersion,
-  );
-  const recipient = await hpkeSuite.createRecipientContext({
-    recipientKey: recipientPrivate,
-    senderPublicKey: senderPublic,
-    enc: asBufferSource(envelope.encapsulatedKey),
-    info: asBufferSource(info),
-  });
-  const epochMaterial = new Uint8Array(
-    await recipient.open(
-      asBufferSource(envelope.ciphertext),
-      asBufferSource(aad),
-    ),
-  );
-  if (epochMaterial.length !== 32)
-    throw new Error("The share epoch key is invalid.");
-  const epochKey = await importHkdf(epochMaterial);
+  let opening = shareEpochKeys.get(epochId);
+  if (!opening) {
+    opening = (async () => {
+      const [recipientPrivate, senderPublic] = await Promise.all([
+        hpkeSuite.kem.importKey(
+          "raw",
+          toArrayBuffer(activeIdentity.x25519PrivateKey),
+          false,
+        ),
+        hpkeSuite.kem.importKey("raw", toArrayBuffer(senderX25519), true),
+      ]);
+      const info = hpkeInfo(
+        envelope.shareId,
+        envelope.epoch,
+        envelope.nodeId,
+        envelope.envelopeId,
+      );
+      const aad = encodeRecordAad(
+        `share-envelope-${envelope.shareId}-${envelope.epoch}`,
+        toBase64Url(envelope.envelopeId),
+        envelope.recordVersion,
+      );
+      const recipient = await hpkeSuite.createRecipientContext({
+        recipientKey: recipientPrivate,
+        senderPublicKey: senderPublic,
+        enc: asBufferSource(envelope.encapsulatedKey),
+        info: asBufferSource(info),
+      });
+      const epochMaterial = new Uint8Array(
+        await recipient.open(
+          asBufferSource(envelope.ciphertext),
+          asBufferSource(aad),
+        ),
+      );
+      try {
+        if (epochMaterial.length !== 32)
+          throw new Error("The share epoch key is invalid.");
+        return await importHkdf(epochMaterial);
+      } finally {
+        wipe(info, aad, epochMaterial);
+      }
+    })();
+    shareEpochKeys.set(epochId, opening);
+    const pending = opening;
+    void opening.catch(() => shareEpochKeys.deleteIfUnpinned(epochId, pending));
+  }
+  const epochKey = await opening;
   const metadataWrapper = wrappers.find(
     (wrapper) =>
       wrapper.kind === 4 &&
@@ -3883,9 +3978,6 @@ async function openSharedKeys(
       envelopeHash,
       authorizationVersion,
       directoryCbor,
-      info,
-      aad,
-      epochMaterial,
       metadataRaw,
       generationRaw,
     );
@@ -4203,7 +4295,7 @@ async function importHkdf(material: Uint8Array): Promise<CryptoKey> {
     asBufferSource(material),
     "HKDF",
     false,
-    ["deriveBits"],
+    ["deriveBits", "deriveKey"],
   );
 }
 
@@ -4212,6 +4304,21 @@ async function deriveAesKey(
   salt: Uint8Array,
   info: string,
 ): Promise<CryptoKey> {
+  if (base.usages.includes("deriveKey")) {
+    return crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: asBufferSource(salt),
+        info: asBufferSource(utf8(info)),
+      },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+  }
+  // Older persisted roots were imported for deriveBits only.
   const material = await deriveKeyMaterial(base, salt, info);
   try {
     return await importAesKey(material);

@@ -12,6 +12,7 @@ import {
   ExactStreamReader,
   FixedSizeBufferAssembler,
 } from "@/features/vault/buffered-bytes";
+import { ChunkPipeline } from "@/features/vault/chunk-pipeline";
 import { publishEncryptedFolderTree } from "@/features/vault/encrypted-folder-upload";
 import {
   InlineUploadLane,
@@ -39,6 +40,7 @@ import {
   getVaultPartUrl,
   getVaultPartUrls,
   initVaultUpload,
+  publishVaultFoldersBatch,
   publishVaultUpload,
   VAULT_UPLOAD_CONTROL_REQUESTS,
   type VaultCompletedPart,
@@ -165,6 +167,7 @@ export async function uploadEncryptedSelections({
     if (!operation.signal.aborted) operation.abort(error);
   };
   const inlineLane = new InlineUploadLane({
+    singleFile: selections.length === 1,
     csrfToken,
     signal: operation.signal,
     // Folder batches and client-driven files need brief control requests of
@@ -488,43 +491,38 @@ async function uploadInlineEntry({
   onChunk(bytes: number): void;
 }): Promise<void> {
   const replacementVersion = getEncryptedReplacementVersion(replacement);
-  const started = await client.startEncryption({
-    ...(replacementVersion
-      ? {
-          nodeId: replacementVersion.nodeId,
-          generationNumber: replacementVersion.generationNumber + 1,
-          recordVersion: replacementVersion.recordVersion + 1,
-          previousRecordHash: replacementVersion.recordHash,
-        }
-      : {}),
-    parentId,
-    entryType: "file",
-    name,
-    mimeType: file.type || null,
-    plaintextBytes: file.size,
-    lastModified: file.lastModified,
-  });
+  const plaintext = await file.slice(0, file.size).arrayBuffer();
+  let prepared: Awaited<ReturnType<VaultCryptoClient["encryptInline"]>>;
   try {
-    if (started.ciphertextLength > VAULT_INLINE_UPLOAD_MAX_BYTES) {
-      throw new InlineUploadsUnavailableError();
-    }
     assertNotAborted(signal);
-    const content = await encryptSingleObject({
-      file,
-      started,
-      client,
-      signal,
-    });
-    let completed: Awaited<ReturnType<VaultCryptoClient["finalizeEncryption"]>>;
-    try {
-      completed = await client.finalizeEncryption(started.sessionId);
-    } catch (error) {
-      content.fill(0);
-      throw error;
-    }
+    prepared = await client.encryptInline(
+      {
+        ...(replacementVersion
+          ? {
+              nodeId: replacementVersion.nodeId,
+              generationNumber: replacementVersion.generationNumber + 1,
+              recordVersion: replacementVersion.recordVersion + 1,
+              previousRecordHash: replacementVersion.recordHash,
+            }
+          : {}),
+        parentId,
+        entryType: "file",
+        name,
+        mimeType: file.type || null,
+        plaintextBytes: file.size,
+        lastModified: file.lastModified,
+      },
+      plaintext,
+    );
+  } finally {
+    if (plaintext.byteLength) new Uint8Array(plaintext).fill(0);
+  }
+  const { sessionId, complete: completed, ciphertext } = prepared;
+  const content = new Uint8Array(ciphertext);
+  try {
     const published = await lane.submit({
       parentId,
-      chunkCount: started.chunkCount,
+      chunkCount: completed.chunkCount,
       record: completed.record,
       content,
     });
@@ -548,9 +546,11 @@ async function uploadInlineEntry({
     });
   } catch (error) {
     await client
-      .abortEncryption(started.sessionId, started.nodeId)
+      .abortEncryption(sessionId, completed.nodeId)
       .catch(() => undefined);
     throw error;
+  } finally {
+    content.fill(0);
   }
 }
 
@@ -646,7 +646,37 @@ async function uploadEncryptedEntry({
   let singleContent: { bytes: Uint8Array; checksum: string } | null = null;
   let plan: VaultUploadPlan;
   try {
-    if (file && singleObject) {
+    if (!file) {
+      const complete = await client.finalizeEncryption(started.sessionId);
+      assertNotAborted(signal);
+      const { folders } = await publishVaultFoldersBatch(
+        csrfToken,
+        [complete.record],
+        signal,
+      );
+      const [published] = folders;
+      if (
+        folders.length !== 1 ||
+        published.nodeId !== complete.nodeId ||
+        published.recordVersion !== complete.recordVersion ||
+        published.generationNumber !== complete.generationNumber ||
+        published.generationId !== complete.generationId
+      ) {
+        throw new Error(
+          "The encrypted folder publication response is invalid.",
+        );
+      }
+      syncPublishedShares({
+        published,
+        csrfToken,
+        client,
+        shareSyncBatchId,
+        parentId,
+        entryType: "folder",
+      });
+      return { nodeId: complete.nodeId };
+    }
+    if (singleObject) {
       releaseSingleContent = await acquireContentPermit?.(
         started.ciphertextLength,
       );
@@ -819,6 +849,29 @@ export function getEncryptedReplacementVersion(
   };
 }
 
+function fileEncryptionPipeline(
+  file: File,
+  started: Awaited<ReturnType<VaultCryptoClient["startEncryption"]>>,
+  client: VaultCryptoClient,
+  signal: AbortSignal,
+) {
+  return new ChunkPipeline(
+    started.chunkCount,
+    (index) => {
+      assertNotAborted(signal);
+      const start = index * VAULT_CRYPTO_CHUNK_BYTES;
+      return file
+        .slice(start, Math.min(file.size, start + VAULT_CRYPTO_CHUNK_BYTES))
+        .arrayBuffer();
+    },
+    (index, plaintext) => {
+      assertNotAborted(signal);
+      return client.encryptChunk(started.sessionId, index, plaintext);
+    },
+    (encrypted) => new Uint8Array(encrypted.ciphertext).fill(0),
+  );
+}
+
 async function encryptAndUploadFile({
   file,
   started,
@@ -858,20 +911,11 @@ async function encryptAndUploadFile({
   let singleContent: Uint8Array | null = null;
   let ciphertextBytes = 0;
 
+  const chunks = fileEncryptionPipeline(file, started, client, signal);
   try {
     for (let chunkIndex = 0; chunkIndex < started.chunkCount; chunkIndex += 1) {
       assertNotAborted(signal);
-      const sourceStart = chunkIndex * VAULT_CRYPTO_CHUNK_BYTES;
-      const sourceEnd = Math.min(
-        file.size,
-        sourceStart + VAULT_CRYPTO_CHUNK_BYTES,
-      );
-      const plaintext = await file.slice(sourceStart, sourceEnd).arrayBuffer();
-      const encrypted = await client.encryptChunk(
-        started.sessionId,
-        chunkIndex,
-        plaintext,
-      );
+      const encrypted = await chunks.take();
       const ciphertext = new Uint8Array(encrypted.ciphertext);
       ciphertextBytes += ciphertext.byteLength;
       const ready = assembler.append(ciphertext);
@@ -920,7 +964,7 @@ async function encryptAndUploadFile({
     return await multipart.finish();
   } finally {
     pipelineAbort.abort();
-    await multipart.stop();
+    await Promise.all([multipart.stop(), chunks.close()]);
     assembler.clear();
     singleContent?.fill(0);
     pipelineAbort.dispose();
@@ -1172,7 +1216,7 @@ function createPartPresigner(
     assertNotAborted(signal);
     return new Promise((resolve, reject) => {
       pending.push({ partNumber, checksumSha256, resolve, reject });
-      if (pending.length === VAULT_PRESIGN_BATCH_SIZE) {
+      if (partNumber === 1 || pending.length === VAULT_PRESIGN_BATCH_SIZE) {
         void flush();
       } else if (timer === undefined) {
         signal.addEventListener("abort", abort, { once: true });
@@ -1210,37 +1254,34 @@ async function encryptSingleObject({
   client: VaultCryptoClient;
   signal: AbortSignal;
 }): Promise<Uint8Array> {
-  const content = new Uint8Array(started.ciphertextLength);
+  const content =
+    started.chunkCount === 1 ? null : new Uint8Array(started.ciphertextLength);
   let offset = 0;
+  const chunks = fileEncryptionPipeline(file, started, client, signal);
   try {
     for (let chunkIndex = 0; chunkIndex < started.chunkCount; chunkIndex += 1) {
       assertNotAborted(signal);
-      const sourceStart = chunkIndex * VAULT_CRYPTO_CHUNK_BYTES;
-      const sourceEnd = Math.min(
-        file.size,
-        sourceStart + VAULT_CRYPTO_CHUNK_BYTES,
-      );
-      const plaintext = await file.slice(sourceStart, sourceEnd).arrayBuffer();
-      const encrypted = await client.encryptChunk(
-        started.sessionId,
-        chunkIndex,
-        plaintext,
-      );
+      const encrypted = await chunks.take();
       const ciphertext = new Uint8Array(encrypted.ciphertext);
-      if (offset + ciphertext.byteLength > content.byteLength) {
+      if (!content && ciphertext.byteLength === started.ciphertextLength)
+        return ciphertext;
+      if (!content || offset + ciphertext.byteLength > content.byteLength) {
+        ciphertext.fill(0);
         throw new Error("The encrypted upload length is inconsistent.");
       }
       content.set(ciphertext, offset);
       offset += ciphertext.byteLength;
       ciphertext.fill(0);
     }
-    if (offset !== started.ciphertextLength) {
+    if (!content || offset !== started.ciphertextLength) {
       throw new Error("The encrypted upload length is inconsistent.");
     }
     return content;
   } catch (error) {
-    content.fill(0);
+    content?.fill(0);
     throw error;
+  } finally {
+    await chunks.close();
   }
 }
 

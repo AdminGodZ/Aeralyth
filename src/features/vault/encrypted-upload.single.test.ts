@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeInlineEncryption } from "@/features/vault/fake-inline-encryption";
 
 import { createFetchBackedXhr } from "@/features/vault/fake-storage-xhr";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
@@ -164,6 +165,7 @@ function runUpload() {
 
 function createCryptoClient(): VaultCryptoClient {
   return {
+    encryptInline: fakeInlineEncryption,
     async startEncryption(input: VaultEncryptionInput) {
       return {
         sessionId: `session-${input.name}`,
