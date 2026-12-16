@@ -2,6 +2,7 @@
 
 import {
   ArrowRight,
+  CircleAlert,
   KeyRound,
   LoaderCircle,
   LockKeyhole,
@@ -15,7 +16,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -33,6 +33,7 @@ import {
   type AccountLoginResult,
   enrollOnePassword,
   getAccountAuthInfo,
+  INVALID_CREDENTIALS_MESSAGE,
   loginAccount,
 } from "@/features/auth/auth-api";
 import type { VaultUnlockMaterial } from "@/features/vault/protocol";
@@ -66,16 +67,20 @@ type PendingNavigation = {
 
 export function OnePasswordLoginForm({
   backendUnavailable,
+  initialInvalidCredentials,
   initialUsername,
   nextPath,
 }: {
   backendUnavailable: boolean;
+  initialInvalidCredentials: boolean;
   initialUsername?: string;
   nextPath?: string;
 }) {
   const clientRef = useRef<VaultCryptoClient | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    initialInvalidCredentials ? INVALID_CREDENTIALS_MESSAGE : null,
+  );
   const [pendingMigration, setPendingMigration] =
     useState<PendingMigration | null>(null);
   const [migrationMode, setMigrationMode] = useState<"password" | "recovery">(
@@ -282,15 +287,31 @@ export function OnePasswordLoginForm({
     });
   }
 
+  const signInError = pendingMigration ? null : error;
+
   return (
     <>
-      {error && !pendingMigration ? (
-        <Alert variant="destructive" className="mb-5">
-          <AlertTitle>Sign in failed</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      ) : null}
-      <form className="space-y-5" onSubmit={submit}>
+      <div className="px-7 pt-10 pb-6 text-center sm:px-9">
+        <h2 className="text-3xl font-semibold tracking-tight">Welcome back</h2>
+        <p className="mt-2 text-sm text-muted-foreground">
+          {!signInError && "Sign in to your account"}
+          <span
+            id="login-error"
+            role="alert"
+            className="flex items-center justify-center gap-1.5 text-destructive"
+          >
+            {signInError && (
+              <>
+                <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
+                <span className="text-balance wrap-anywhere">
+                  {signInError}
+                </span>
+              </>
+            )}
+          </span>
+        </p>
+      </div>
+      <form className="space-y-5 px-7 pb-9 sm:px-9" onSubmit={submit}>
         <div className="space-y-2">
           <Label htmlFor="username" className="text-foreground">
             Username
@@ -306,6 +327,8 @@ export function OnePasswordLoginForm({
               type="text"
               autoComplete="username"
               defaultValue={initialUsername}
+              aria-describedby={signInError ? "login-error" : undefined}
+              onChange={() => setError(null)}
               placeholder="john.doe"
               required
               disabled={busy || backendUnavailable}
@@ -329,6 +352,8 @@ export function OnePasswordLoginForm({
               name="password"
               type="password"
               autoComplete="current-password"
+              aria-describedby={signInError ? "login-error" : undefined}
+              onChange={() => setError(null)}
               placeholder="Enter your password..."
               required
               disabled={busy || backendUnavailable}
