@@ -5,7 +5,6 @@ import { redirect } from "next/navigation";
 import { LedMatrixBackground } from "@/components/led-matrix-background";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { popupSurfaceClassName } from "@/components/ui/popup-surface";
-import { LoginCard } from "@/features/auth/login-card";
 import { OnePasswordLoginForm } from "@/features/auth/one-password-login-form";
 import { getAuthState } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -100,15 +99,13 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
             </p>
           </div>
 
-          <div className="w-full max-w-md justify-self-center lg:flex lg:justify-self-end">
-            <LoginCard>
-              <OnePasswordLoginForm
-                backendUnavailable={backendUnavailable}
-                initialInvalidCredentials={invalidCredentials}
-                initialUsername={username}
-                nextPath={nextPath ?? undefined}
-              />
-            </LoginCard>
+          <div className="login-card max-w-md justify-self-center lg:justify-self-end">
+            <OnePasswordLoginForm
+              backendUnavailable={backendUnavailable}
+              initialInvalidCredentials={invalidCredentials}
+              initialUsername={username}
+              nextPath={nextPath ?? undefined}
+            />
           </div>
         </section>
       </div>
