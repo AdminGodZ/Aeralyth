@@ -262,13 +262,11 @@ describe("vault lock lifecycle", () => {
     );
 
     expect(source).toContain("const MAX_NODE_KEY_ENTRIES = 8_192");
-    expect(source).toContain(
-      "new BoundedLruCache<string, CryptoKey>(MAX_NODE_KEY_ENTRIES)",
+    expect(source).toMatch(
+      /const nodeKeys = new BoundedLruCache<string, \w+>\(\s*MAX_NODE_KEY_ENTRIES,?\s*\)/u,
     );
     expect(source).toContain("pinNodeKey(input.parentId)");
     expect(source).toContain("pinNodeKey(ownerWrapper.parentNodeId)");
-    expect(source).not.toContain(
-      "const nodeKeys = new Map<string, CryptoKey>()",
-    );
+    expect(source).not.toContain("const nodeKeys = new Map");
   });
 });

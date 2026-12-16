@@ -16,6 +16,7 @@ import type {
   VaultEncryptedChunk,
   VaultEncryptionComplete,
   VaultEncryptionStart,
+  VaultMetadataOpenResult,
   VaultOpenPlanResult,
   VaultRenameResult,
   VaultSetupResult,
@@ -52,7 +53,14 @@ function send<Result>(request: Record<string, unknown>): Promise<Result> {
         reject(new WorkerFailure(message.error, message.code));
         return;
       }
-      resolve((message.result as { result?: Result }).result as Result);
+      const result = message.result;
+      resolve(
+        ("results" in result
+          ? result.results
+          : "result" in result
+            ? result.result
+            : undefined) as Result,
+      );
     });
     workerScope.onmessage?.({ data: { ...request, id } });
   });
@@ -87,11 +95,18 @@ async function encryptNode(input: {
   name: string;
   plaintext?: Uint8Array;
   mimeType?: string;
+  replaces?: VaultDownloadPlan;
 }): Promise<{ complete: VaultEncryptionComplete; ciphertext: Uint8Array[] }> {
   const plaintext = input.plaintext ?? new Uint8Array();
   const started = await send<VaultEncryptionStart>({
     type: "startEncryption",
     input: {
+      ...(input.replaces && {
+        nodeId: input.replaces.nodeId,
+        generationNumber: input.replaces.generationNumber + 1,
+        recordVersion: input.replaces.recordVersion + 1,
+        previousRecordHash: input.replaces.recordHash,
+      }),
       parentId: input.parentId,
       entryType: input.entryType,
       name: input.name,
@@ -191,6 +206,58 @@ async function relock(): Promise<void> {
   await send({ type: "lock" });
   await send({ type: "unlock", password: PASSWORD, material });
 }
+
+describe("replacing an encrypted file from another session", () => {
+  it("reveals the new metadata and content with the previous key cached", async () => {
+    const file = {
+      parentId: null,
+      entryType: "file",
+      name: "notes.txt",
+    } as const;
+    const original = await encryptNode({
+      ...file,
+      plaintext: new TextEncoder().encode("first"),
+    });
+    const first = await planFor(
+      original.complete,
+      "file",
+      original.complete.record,
+    );
+    const bytes = new TextEncoder().encode("updated by MCP");
+    const replacement = await encryptNode({
+      ...file,
+      replaces: first,
+      plaintext: bytes,
+    });
+    const second = await planFor(
+      replacement.complete,
+      "file",
+      replacement.complete.record,
+    );
+
+    // Start the reader with neither writer key. Its first listing warms the
+    // cache, then a realtime refresh delivers the replacement without a lock.
+    await relock();
+    for (const plan of [first, second]) {
+      const results = await send<VaultMetadataOpenResult[]>({
+        type: "openMetadataPlans",
+        plans: [plan],
+        concurrency: 1,
+        priorityCount: 1,
+      });
+      expect(results).toMatchObject([
+        {
+          status: "ready",
+          recordHash: plan.recordHash,
+          manifest: { name: file.name },
+        },
+      ]);
+    }
+    expect((await decryptAll(second, replacement.ciphertext)).bytes).toEqual(
+      bytes,
+    );
+  }, 60_000);
+});
 
 describe("renaming an encrypted node", () => {
   it("keeps the folder key and content while the names change", async () => {
