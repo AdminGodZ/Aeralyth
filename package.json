@@ -11,8 +11,8 @@
     "db:migrate:base": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/001_auth.sql",
     "db:migrate:e2ee": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/002_e2ee.sql",
     "db:migrate:shares": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/003_share_links.sql",
-    "db:migrate:repositories": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/004_repositories.sql",
-    "db:migrate:repository-metadata": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/005_repository_metadata.sql",
+    "db:migrate:repositories": "bash database/migrate-local.sh aeralyth database/init/004_repositories.sql",
+    "db:migrate:repository-metadata": "bash database/migrate-local.sh aeralyth database/init/005_repository_metadata.sql",
     "db:migrate:performance-ledger": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/006_performance_ledger.sql",
     "db:migrate:observability": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/007_observability.sql",
     "db:migrate:folder-manifest": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/008_folder_manifest.sql",
@@ -82,6 +82,7 @@
     "db:test:migration-progress-fresh": "bash database/tests/fresh_migration_progress.sh",
     "db:test:migration-progress-bulk-fresh": "bash database/tests/fresh_migration_progress_bulk.sh",
     "db:test:tree-operation-fences": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth < database/tests/tree_operation_fences.sql",
+    "db:test:vault-write-paths": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth < database/tests/vault_write_paths.sql",
     "db:test:realtime-background-audiences": "bash database/tests/realtime_changes.sh",
     "db:test:realtime-pruning": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth < database/tests/realtime_pruning.sql",
     "db:test:indexed-trash-expiry": "bash database/tests/indexed_trash_expiry.sh",
@@ -102,6 +103,7 @@
     "db:migrate:inline-tree-operation-visibility": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/043_inline_tree_operation_visibility.sql",
     "db:migrate:remove-repositories": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/044_remove_repositories.sql",
     "db:migrate:vault-share-links": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/045_vault_share_links.sql",
+    "db:migrate:vault-write-paths": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/046_vault_write_paths.sql",
     "db:test:quiet-maintenance-notifications": "python3 database/tests/quiet_maintenance_notifications.py"
   },
   "dependencies": {

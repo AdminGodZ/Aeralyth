@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -466,11 +465,6 @@ try {
       null,
       2,
     )}\n`,
-  );
-  execFileSync(
-    path.join(root, "node_modules/.bin/biome"),
-    ["format", "--write", output],
-    { stdio: "ignore" },
   );
   console.info(`Saved ${output}`);
 } finally {

@@ -280,6 +280,22 @@ function previewCacheKey(target: PreviewTarget): string | null {
     : null;
 }
 
+// The caller has obtained and verified a fresh authorized plan. Only full,
+// Merkle-verified reads enter this cache. Prefix previews never do.
+export function cachedPreviewForDownload(
+  target: PreviewTarget,
+  plan: VaultDownloadPlan,
+): Blob | undefined {
+  const key = previewCacheKey(target);
+  if (
+    !key ||
+    plan.nodeId !== target.id ||
+    plan.recordHash !== target.vaultRecordHash
+  )
+    return;
+  return previewCache.get(key)?.blob;
+}
+
 function rememberPreview(key: string, read: PreviewRead): void {
   if (read.blob.size > PREVIEW_CACHE_MAX_ENTRY_BYTES) return;
   const previous = previewCache.get(key);
@@ -347,7 +363,12 @@ function startPreviewFlight(
           for (const listener of flight.listeners) listener(value);
         },
       });
-      if (epoch === previewEpoch) rememberPreview(key, read);
+      if (
+        epoch === previewEpoch &&
+        plan.nodeId === target.id &&
+        plan.recordHash === target.vaultRecordHash
+      )
+        rememberPreview(key, read);
       return read;
     } finally {
       // The plan served its read; a later one starts from a fresh plan.

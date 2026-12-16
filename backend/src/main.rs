@@ -147,6 +147,7 @@ async fn main() -> std::io::Result<()> {
         storage,
         bucket_usage: bucket_usage::BucketUsageCache::new(maintenance_db.clone()),
         realtime: realtime_hub.clone(),
+        inline_windows: MutationLimiter::new(config.upload_control_concurrency, 1),
         upload_control_limiter: MutationLimiter::new(
             config.upload_control_concurrency,
             config.upload_control_per_user,
@@ -154,6 +155,12 @@ async fn main() -> std::io::Result<()> {
         recursive_operation_limiter,
         interactive_operation_limiter,
         storage_operations: AsyncOperationService::new(
+            config.storage_operation_concurrency,
+            config.storage_operation_per_user,
+            config.storage_operation_queue_capacity,
+            config.storage_operation_per_user_queue_capacity,
+        ),
+        url_signing: AsyncOperationService::new(
             config.storage_operation_concurrency,
             config.storage_operation_per_user,
             config.storage_operation_queue_capacity,

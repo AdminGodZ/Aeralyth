@@ -67,6 +67,36 @@ describe("prefetchEncryptedEntries", () => {
     expect(getPlan).toHaveBeenCalledTimes(4);
   });
 
+  it("opens sibling files together after their parent has finished", async () => {
+    const parent = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<void>();
+    const started: string[] = [];
+    const take = prefetchEncryptedEntries(
+      [
+        { id: "parent", entryType: "folder", e2eeState: "encrypted" },
+        { id: "first", entryType: "file", e2eeState: "encrypted" },
+        { id: "second", entryType: "file", e2eeState: "encrypted" },
+      ],
+      {
+        getPlan: async (id) => plan(id),
+        openNode: async (id) => {
+          started.push(id);
+          if (id === "parent") await parent.promise;
+          if (id === "first") await first.promise;
+          return manifest(id);
+        },
+      },
+    );
+    const results = [take(0), take(1), take(2)];
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).toEqual(["parent"]);
+    parent.resolve();
+    await results[2];
+    expect(started).toEqual(["parent", "first", "second"]);
+    first.resolve();
+    await Promise.all(results);
+  });
+
   it("does not report unhandled rejections for entries never consumed", async () => {
     const unhandled = vi.fn();
     process.on("unhandledRejection", unhandled);

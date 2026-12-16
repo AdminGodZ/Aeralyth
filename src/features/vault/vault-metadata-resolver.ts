@@ -78,10 +78,13 @@ export class VaultMetadataResolver {
   >();
   private readonly cacheAccounting = new Map<
     string,
-    { bytes: number; touched: number }
+    { bytes: number; nodeId: string }
   >();
   private cacheBytes = 0;
-  private cacheClock = 0;
+  private readonly revisions = {
+    metadata: new Map<string, string>(),
+    plan: new Map<string, string>(),
+  };
   private validationFlight = 0;
   private folderRevision = 0;
 
@@ -114,7 +117,8 @@ export class VaultMetadataResolver {
     this.folderReferences.clear();
     this.cacheAccounting.clear();
     this.cacheBytes = 0;
-    this.cacheClock = 0;
+    this.revisions.metadata.clear();
+    this.revisions.plan.clear();
   }
 
   remember(result: VaultCachedMetadataResult): void {
@@ -192,13 +196,19 @@ export class VaultMetadataResolver {
       }
     }
 
+    // Freshly embedded plans can go straight to verification without
+    // opening IndexedDB. Keep the persistent path for uncovered revisions.
+    const delivered = new Map(
+      options.plans?.map((plan) => [plan.nodeId, plan]),
+    );
+    const uncovered = persistentCandidates.filter((reference) => {
+      const plan = delivered.get(reference.nodeId);
+      return !plan || !metadataPlanMatchesReference(plan, reference);
+    });
     const persistentHits =
-      persistentCandidates.length === 0 || options.requireServerValidation
+      uncovered.length === 0 || options.requireServerValidation
         ? []
-        : await context.client.getCachedMetadata(
-            persistentCandidates,
-            options.signal,
-          );
+        : await context.client.getCachedMetadata(uncovered, options.signal);
     this.assertSession(session);
     for (const cached of persistentHits) {
       this.remember(cached);
@@ -782,32 +792,33 @@ export class VaultMetadataResolver {
     bytes: number,
   ): void {
     const key = revisionKey(value.nodeId, value.recordHash);
-    for (const existingKey of cache.keys()) {
-      if (existingKey !== key && existingKey.startsWith(`${value.nodeId}:`)) {
-        this.evictCacheValue(kind, existingKey);
-      }
-    }
-    this.evictCacheValue(kind, key);
+    const previous = this.revisions[kind].get(value.nodeId);
+    if (previous) this.evictCacheValue(kind, previous);
+    this.revisions[kind].set(value.nodeId, key);
     cache.set(key, value);
     const accountingKey = cacheAccountingKey(kind, key);
-    this.cacheClock += 1;
     this.cacheAccounting.set(accountingKey, {
       bytes,
-      touched: this.cacheClock,
+      nodeId: value.nodeId,
     });
     this.cacheBytes += bytes;
     this.trimCaches();
   }
 
   private touchCache(kind: "metadata" | "plan", key: string): void {
-    const accounting = this.cacheAccounting.get(cacheAccountingKey(kind, key));
-    if (accounting) accounting.touched = this.cacheClock += 1;
+    const id = cacheAccountingKey(kind, key);
+    const accounting = this.cacheAccounting.get(id);
+    if (accounting) {
+      this.cacheAccounting.delete(id);
+      this.cacheAccounting.set(id, accounting);
+    }
   }
 
   private evictCacheValue(kind: "metadata" | "plan", key: string): void {
     const accountingKey = cacheAccountingKey(kind, key);
     const accounting = this.cacheAccounting.get(accountingKey);
     if (accounting) {
+      this.revisions[kind].delete(accounting.nodeId);
       this.cacheBytes -= accounting.bytes;
       this.cacheAccounting.delete(accountingKey);
     }
@@ -819,14 +830,7 @@ export class VaultMetadataResolver {
       this.cacheAccounting.size > METADATA_MEMORY_CACHE_LIMIT ||
       this.cacheBytes > METADATA_MEMORY_CACHE_BYTES
     ) {
-      let oldestKey: string | undefined;
-      let oldestTouch = Number.POSITIVE_INFINITY;
-      for (const [key, value] of this.cacheAccounting) {
-        if (value.touched < oldestTouch) {
-          oldestTouch = value.touched;
-          oldestKey = key;
-        }
-      }
+      const oldestKey = this.cacheAccounting.keys().next().value;
       if (!oldestKey) break;
       const separator = oldestKey.indexOf(":");
       const kind = oldestKey.slice(0, separator) as "metadata" | "plan";

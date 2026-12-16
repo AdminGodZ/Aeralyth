@@ -11,7 +11,7 @@ import { build } from "esbuild";
 // Crypto and authenticated API/storage I/O use explicitly controlled adapters.
 // No account data, credentials, browser, or live storage service are involved.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const baselineRef = "fe9556cf9f011297e16500f18cdf04b991b35635";
+const baselineRef = "ea8e1e2fd07033fed438a527ba471422d3d8132b";
 const partBytes = 32 * 1024 * 1024;
 const cryptoBytes = 4 * 1024 * 1024;
 const maximumCiphertextBytes = 2_415_919_104;
@@ -326,6 +326,12 @@ async function profile(module, variant, scenario) {
     });
   };
   const client = {
+    async encryptInline(input, bytes) {
+      const { sessionId } = await this.startEncryption(input);
+      const { ciphertext } = await this.encryptChunk(sessionId, 0, bytes);
+      const complete = await this.finalizeEncryption(sessionId);
+      return { sessionId, complete, ciphertext };
+    },
     async startEncryption(input) {
       const file = byId.get(input.name);
       return {
@@ -524,15 +530,12 @@ try {
   const maximumCurrent = results.find(
     (row) => row.scenario === "maximum-supported" && row.variant === "current",
   );
-  assert.equal(maximumBaseline.fifthPartStartedBeforeFirstPartEnded, false);
+  assert.equal(maximumBaseline.fifthPartStartedBeforeFirstPartEnded, true);
   assert.equal(maximumCurrent.fifthPartStartedBeforeFirstPartEnded, true);
   for (const result of results.filter(
     (row) => row.scenario === "mixed-two-core",
   )) {
-    assert.equal(
-      result.files[1].completeMs < result.files[0].completeMs,
-      result.variant === "current",
-    );
+    assert.equal(result.files[1].completeMs < result.files[0].completeMs, true);
   }
   const output = process.env.AERALYTH_UPLOAD_PROFILE_OUTPUT
     ? path.resolve(process.env.AERALYTH_UPLOAD_PROFILE_OUTPUT)
@@ -586,11 +589,6 @@ try {
       null,
       2,
     )}\n`,
-  );
-  execFileSync(
-    path.join(root, "node_modules/.bin/biome"),
-    ["format", "--write", output],
-    { stdio: "ignore" },
   );
   console.info(`Saved ${output}`);
 } finally {

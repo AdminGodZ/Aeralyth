@@ -19,7 +19,14 @@
 //     node performance/page-load.mjs
 
 import { randomBytes } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,6 +108,24 @@ for (let index = 1; index <= runs; index++) {
   );
 }
 
+// Opt in so the short CI gate keeps its historical fixture and budgets.
+const checkDownloads = env.AERALYTH_PAGE_LOAD_DOWNLOADS === "1";
+const dense = env.AERALYTH_PAGE_LOAD_DENSE === "1" || checkDownloads;
+if (dense) {
+  const deep = path.join(root, "level-2", "level-3", "level-4", "level-5");
+  await mkdir(deep, { recursive: true });
+  await Promise.all(
+    Array.from({ length: 50 }, (_, i) =>
+      writeFile(path.join(deep, `dense-${i}.txt`), "x".repeat(8192)),
+    ),
+  );
+  for (let i = 0; i < 10; i++) {
+    const folder = path.join(root, `sweep-${i}`);
+    await mkdir(folder);
+    await writeFile(path.join(folder, "sample.txt"), "fixture");
+  }
+}
+
 const browser = await chromium.launch({ headless: true });
 /** The page a step is driving, kept for diagnostics when a step fails. */
 let currentPage = null;
@@ -121,7 +146,15 @@ if (failure) throw failure;
 const measured = Object.fromEntries(
   Object.entries(samples).map(([name, values]) => [name, summarize(values)]),
 );
-const result = evaluateBudgets(measured, budgetFile.budgets);
+// Extra dense samples are exploratory and reported separately until CI
+// has enough measurements to establish a stable budget.
+const {
+  "dense-folder-navigation": denseFolder,
+  "breadcrumb-navigation": breadcrumb,
+  ...gated
+} = measured;
+if (dense) console.log("Dense folder medians", { denseFolder, breadcrumb });
+const result = evaluateBudgets(gated, budgetFile.budgets);
 const summary = markdownSummary(result, network);
 console.log(summary);
 if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, summary);
@@ -218,6 +251,12 @@ async function newContext() {
     bypassCSP: true,
   });
   context.requests = trackRequests(context);
+  if (checkDownloads) {
+    // Exercise the transferable service-worker stream in headless Chromium.
+    await context.addInitScript(() => {
+      Object.defineProperty(window, "showSaveFilePicker", { value: undefined });
+    });
+  }
   // Every document records when the last click happened, on the page clock
   // and as an absolute time that survives a full page load in this tab.
   await context.addInitScript(() => {
@@ -508,6 +547,7 @@ async function measureColdSignIn(firstRun) {
 
     // The in-session steps need one sample per run, not one per context.
     if (firstRun) await measureInSession(page);
+    if (dense) await measureDenseFolder(page);
   } catch (error) {
     await describeFailure(currentPage).catch((diagnostic) =>
       console.error(`No failure diagnostics: ${diagnostic.message}`),
@@ -555,6 +595,26 @@ async function measureInSession(page) {
             .then((handle) => handle.jsonValue()),
       ),
     );
+    if (checkDownloads && index === 1) {
+      let objects = 0;
+      const countObject = (request) => {
+        if (new URL(request.url()).searchParams.has("X-Amz-Signature"))
+          objects++;
+      };
+      page.on("request", countObject);
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: STEP_TIMEOUT_MS }),
+        page
+          .getByRole("button", { name: `Download ${note}`, exact: true })
+          .click(),
+      ]);
+      const path = await download.path();
+      page.off("request", countObject);
+      if (!path || !(await readFile(path, "utf8")).includes(marker))
+        throw new Error("Incorrect preview download.");
+      if (objects) throw new Error("A verified preview was downloaded twice.");
+      console.log("Preview download verified with no additional storage GET.");
+    }
     await page.keyboard.press("Escape");
     await page.getByRole("dialog").waitFor({ state: "hidden" });
     await page.context().requests.quiet(page);
@@ -631,5 +691,105 @@ async function measureInSession(page) {
         ready,
       ),
     );
+  }
+}
+
+// No hover dwell before these clicks. Measure the frame where all 50 names
+// have decrypted, including the effect of canceling the previous listing.
+async function measureDenseFolder(page) {
+  const requests = page.context().requests;
+  const link = (name) => page.getByRole("link", { name, exact: true });
+  await page.goto("/files", { waitUntil: "commit" });
+  await listingReady(page, { expect: FOLDER_NAME });
+  await link(FOLDER_NAME).evaluate((a) => a.click());
+  await listingReady(page, { expect: "sweep-9" });
+  await requests.quiet(page);
+  const sweepAt = performance.now();
+  await page.getByRole("link", { name: /^sweep-\d$/u }).evaluateAll((links) => {
+    if (links.length !== 10) throw new Error("Missing sweep targets");
+    for (const target of links) {
+      for (const type of ["pointerover", "pointerout"])
+        target.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            pointerType: "mouse",
+            relatedTarget: null,
+          }),
+        );
+    }
+  });
+  await requests.quiet(page);
+  const listings = (at) =>
+    requests
+      .since(at)
+      .filter(({ url }) =>
+        ["/api/files", "/files"].includes(new URL(url).pathname),
+      ).length;
+  console.log(
+    `Ten-folder pointer sweep requested ${listings(sweepAt)} listings`,
+  );
+  for (const depth of [2, 3, 4]) {
+    await link(`level-${depth}`).evaluate((a) => a.click());
+    await listingReady(page, { expect: `level-${depth + 1}` });
+  }
+  const started = await link("level-5").evaluate((a) => {
+    const now = performance.now();
+    a.click();
+    return now;
+  });
+  const ready = await listingReady(page, { expect: "Preview dense-49.txt" });
+  if ((await page.locator('[data-metadata-status="ready"]').count()) !== 50)
+    throw new Error("Expected 50 decrypted rows");
+  record("dense-folder-navigation", ready - started);
+  await requests.quiet(page);
+  const backAt = performance.now();
+  const clickAt = await link("level-4").evaluate((a) => {
+    const now = performance.now();
+    a.click();
+    return now;
+  });
+  record(
+    "breadcrumb-navigation",
+    (await listingReady(page, { expect: "level-5" })) - clickAt,
+  );
+  console.log(`Breadcrumb requested ${listings(backAt)} listings`);
+  if (checkDownloads) {
+    await page
+      .getByRole("button", { name: "Actions for level-5", exact: true })
+      .click();
+    const start = performance.now();
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: STEP_TIMEOUT_MS }),
+      page.getByRole("menuitem", { name: "Download ZIP", exact: true }).click(),
+    ]);
+    const firstByte = performance.now() - start;
+    const path = await download.path();
+    if (!path) throw new Error("ZIP download failed");
+    const elapsed = performance.now() - start;
+    const { ZipReader, BlobReader, TextWriter } = await import(
+      "@zip.js/zip.js"
+    );
+    const archive = new ZipReader(
+      new BlobReader(new Blob([await readFile(path)])),
+      { useWebWorkers: false },
+    );
+    try {
+      const files = (await archive.getEntries()).filter(
+        (entry) => !entry.directory,
+      );
+      if (files.length !== 50) throw new Error("Incomplete ZIP.");
+      for (const file of files) {
+        const text = await file.getData(new TextWriter(), {
+          checkSignature: true,
+        });
+        if (text !== "x".repeat(8192))
+          throw new Error("Wrong ZIP entry content.");
+      }
+      console.log(
+        `50 verified ZIP files, download event at ${Math.round(firstByte)} ms, completed in ${Math.round(elapsed)} ms`,
+      );
+    } finally {
+      await archive.close();
+    }
   }
 }

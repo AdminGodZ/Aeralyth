@@ -16,12 +16,12 @@ describe("incremental ciphertext leaf hashing", () => {
     await sodium.ready;
   });
 
-  it("matches the protocol vector without constructing an aggregate input", async () => {
+  it("matches the protocol vector with a reusable prefix buffer", async () => {
     const ciphertext = randomBytes(VAULT_CRYPTO_CHUNK_BYTES + 16);
     const snapshot = Uint8Array.from(ciphertext);
     const expected = await ciphertextLeafHash(7, ciphertext);
 
-    const actual = incrementalCiphertextLeafHash(7, ciphertext);
+    const actual = await incrementalCiphertextLeafHash(7, ciphertext);
 
     expect(actual).toEqual(expected);
     expect(ciphertext).toEqual(snapshot);

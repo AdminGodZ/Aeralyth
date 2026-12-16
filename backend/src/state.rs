@@ -27,9 +27,12 @@ pub struct AppState {
     pub bucket_usage: crate::bucket_usage::BucketUsageCache,
     pub realtime: crate::realtime::RealtimeHub,
     pub upload_control_limiter: MutationLimiter,
+    pub inline_windows: MutationLimiter,
     pub recursive_operation_limiter: QueuedMutationLimiter,
     pub interactive_operation_limiter: QueuedMutationLimiter,
     pub storage_operations: AsyncOperationService,
+    // Signing is bounded separately so provider latency cannot starve it.
+    pub url_signing: AsyncOperationService,
     pub vault_validation: VaultValidationService,
     pub interactive_validation: VaultValidationService,
 }
@@ -639,10 +642,12 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
         storage,
         bucket_usage: crate::bucket_usage::BucketUsageCache::new(maintenance),
         realtime: crate::realtime::RealtimeHub::new(),
+        inline_windows: MutationLimiter::new(1, 1),
         upload_control_limiter: MutationLimiter::new(8, 4),
         recursive_operation_limiter,
         interactive_operation_limiter,
         storage_operations: AsyncOperationService::new(1, 1, 4, 2),
+        url_signing: AsyncOperationService::new(1, 1, 4, 2),
         vault_validation: VaultValidationService::new(1, 1, 4, 2),
         interactive_validation: VaultValidationService::new(1, 1, 4, 2),
     })

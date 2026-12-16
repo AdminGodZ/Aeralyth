@@ -12,6 +12,7 @@ import {
   triggerBlobDownload,
 } from "@/features/archive/browser-archive";
 import { archiveCompressionLevel } from "@/features/archive/compression-policy";
+import { openDirectZip, pickArchiveFile } from "@/features/archive/direct-zip";
 import type { OpenedEncryptedEntry } from "@/features/archive/encrypted-entry-prefetch";
 import { createAnimationFrameProgressCoalescer } from "@/features/uploads/progress-coalescer";
 import type {
@@ -75,7 +76,20 @@ export async function downloadFolderArchive({
   const reportProgress = (value: FolderArchiveProgress, immediate = false) =>
     progress?.publish(value, immediate);
   reportProgress({ label: "Reading folder tree…", percentage: null }, true);
-  const archiveManifest = await requestFolderArchiveManifest(folder.id, signal);
+  if (folder.e2eeState === "encrypted" && vault.state !== "unlocked") {
+    vault.requestUnlock();
+    throw new Error("Unlock the vault, then choose Download ZIP again.");
+  }
+  const [archiveManifest, rootManifest, handle] = await Promise.all([
+    requestFolderArchiveManifest(folder.id, signal),
+    folder.e2eeState === "encrypted" && vault.client
+      ? getVaultDownloadPlan(folder.id, signal).then((plan) =>
+          vault.openNode(folder.id, plan, signal),
+        )
+      : null,
+    pickArchiveFile(`${normalizeArchiveSegment(folder.name)}.zip`),
+  ]);
+  throwIfAborted(signal, ABORT_MESSAGE);
   const encryptedEntries = archiveManifest.entries.filter(
     (entry) => entry.e2eeState === "encrypted",
   );
@@ -105,10 +119,8 @@ export async function downloadFolderArchive({
 
   if (folder.e2eeState === "encrypted") {
     throwIfAborted(signal, ABORT_MESSAGE);
-    const rootPlan = await getVaultDownloadPlan(folder.id, signal);
-    const rootManifest = await vault.openNode(folder.id, rootPlan, signal);
     throwIfAborted(signal, ABORT_MESSAGE);
-    if (rootManifest.entryType !== "folder") {
+    if (rootManifest?.entryType !== "folder") {
       throw new Error("The encrypted folder metadata is inconsistent.");
     }
     rootName = rootManifest.name;
@@ -123,9 +135,11 @@ export async function downloadFolderArchive({
   const archiveRoot = normalizeArchiveSegment(rootName);
   const claimedPaths = new Set<string>();
   claimArchivePath(claimedPaths, archiveRoot);
-  const destination = await createStreamingZipDestination({
-    totalSourceBytes: archiveManifest.totalBytes,
-  });
+  const destination =
+    (await openDirectZip(`${archiveRoot}.zip`, handle, signal)) ??
+    (await createStreamingZipDestination({
+      totalSourceBytes: archiveManifest.totalBytes,
+    }));
   // Parent keys can be required to open children, so entries are opened in
   // the bounded parent-first order returned by the server, and file content
   // is requested a few entries ahead of the one currently being archived.
@@ -206,10 +220,14 @@ export async function downloadFolderArchive({
       // sequentially while each source remains backpressured.
       // react-doctor-disable-next-line react-doctor/async-await-in-loop
       await destination.zipWriter.add(path, content ?? undefined, {
-        level: archiveCompressionLevel({
-          path,
-          mimeType: encrypted?.manifest.mimeType ?? entry.mimeType,
-        }),
+        level:
+          entry.sizeBytes <= 64 * 1024
+            ? 0
+            : archiveCompressionLevel({
+                mode: "speed",
+                path,
+                mimeType: encrypted?.manifest.mimeType ?? entry.mimeType,
+              }),
         lastModDate: new Date(parseArchiveTimestamp(entry.updatedAt)),
         signal,
         onprogress(processedBytes) {
@@ -235,17 +253,18 @@ export async function downloadFolderArchive({
 
     await archiveEntries.close();
     throwIfAborted(signal, ABORT_MESSAGE);
-    const archive = await destination.close();
-    throwIfAborted(signal, ABORT_MESSAGE);
     if (needsVault && !vault.isUnlocked()) {
       throw new DOMException(
         "The vault locked before the ZIP download completed.",
         "AbortError",
       );
     }
-    triggerBlobDownload(archive, `${archiveRoot}.zip`, () =>
-      destination.release(),
-    );
+    const archive = await destination.close();
+    throwIfAborted(signal, ABORT_MESSAGE);
+    if (archive)
+      triggerBlobDownload(archive, `${archiveRoot}.zip`, () =>
+        destination.release(),
+      );
     reportProgress({ label: "ZIP download ready", percentage: 100 }, true);
   } catch (error) {
     await archiveEntries.close(error);

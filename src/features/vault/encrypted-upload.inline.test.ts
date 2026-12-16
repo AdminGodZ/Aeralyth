@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeInlineEncryption } from "@/features/vault/fake-inline-encryption";
 
 import { createFetchBackedXhr } from "@/features/vault/fake-storage-xhr";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
@@ -366,6 +367,7 @@ function createCryptoClient(
 ): VaultCryptoClient {
   const lengths = new Map<string, number>();
   return {
+    encryptInline: fakeInlineEncryption,
     async startEncryption(input: VaultEncryptionInput) {
       const length = ciphertextLength(input.plaintextBytes);
       lengths.set(`session-${input.name}`, length);

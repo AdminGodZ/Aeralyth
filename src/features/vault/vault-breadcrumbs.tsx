@@ -182,9 +182,14 @@ export function VaultBreadcrumbs({
     vault.state,
   ]);
 
-  const query = sort
-    ? { sort, ...(direction ? { direction } : {}) }
-    : undefined;
+  const defaultOrder =
+    basePath === "/files"
+      ? sort === "name" && (!direction || direction === "asc")
+      : sort === "updated" && (!direction || direction === "desc");
+  const query =
+    sort && !defaultOrder
+      ? { sort, ...(direction ? { direction } : {}) }
+      : undefined;
 
   return (
     <nav className="flex min-w-0 items-center gap-1" aria-label="Folder path">

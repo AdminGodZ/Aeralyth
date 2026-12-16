@@ -117,8 +117,12 @@ describe("vault lock lifecycle", () => {
 
     expect(client).toContain('type: "cancelMetadataOperation"');
     expect(source).toContain("assertMetadataOperationActive(");
-    expect(source).toContain("evictMetadataOperation(operation)");
-    expect(source).toContain("combinedMetadataEntryCount()");
+    expect(source).not.toContain("evictMetadataOperation(operation)");
+    expect(source).toContain("verifiedDownloads.clear()");
+    expect(source).toContain("shareEpochKeys.clear()");
+    expect(source).toContain(
+      "metadataMemoryCache.size > MAX_METADATA_MEMORY_ENTRIES",
+    );
     expect(source).toContain(
       "metadataMemoryBytes + nodeKeys.size * NODE_KEY_ACCOUNTED_BYTES",
     );
@@ -248,7 +252,10 @@ describe("vault lock lifecycle", () => {
     expect(startDecryption).toContain("assertVaultSession(sessionGeneration)");
     expect(
       decryptChunk?.match(/assertDecryptionSessionActive/g)?.length,
-    ).toBeGreaterThanOrEqual(3);
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      decryptChunk?.lastIndexOf("assertDecryptionSessionActive"),
+    ).toBeGreaterThan(decryptChunk?.indexOf("await Promise.allSettled") ?? 0);
     expect(decryptChunk).toContain("isCryptoLifecycleError(error)");
     expect(finalizeDecryption).toContain(
       "assertDecryptionSessionActive(sessionId, session)",

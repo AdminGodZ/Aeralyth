@@ -23,7 +23,7 @@ const scratch = await mkdtemp(
 );
 const baselineRef =
   process.env.AERALYTH_DOWNLOAD_BASELINE_REF ??
-  "fe9556cf9f011297e16500f18cdf04b991b35635";
+  "ea8e1e2fd07033fed438a527ba471422d3d8132b";
 const baselineRevision = execFileSync(
   "git",
   ["rev-parse", `${baselineRef}^{commit}`],
@@ -36,6 +36,7 @@ const baseline = execFileSync(
 );
 const sourceFiles = [
   "src/features/vault/encrypted-download.ts",
+  "src/features/vault/chunk-pipeline.ts",
   "src/features/vault/resumable-download.ts",
   "src/features/vault/buffered-bytes.ts",
   "performance/download-stage-profile.ts",

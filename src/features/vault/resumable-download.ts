@@ -196,26 +196,48 @@ export class ResumableDownload {
       }
       this.etag = etag;
       const raw = response.body.getReader();
+      // One watchdog per response. Only an outstanding network read has
+      // a deadline: a full sink, archive lookahead or slow crypto is idle.
+      let deadline = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const checkProgress = () => {
+        timer = undefined;
+        if (!deadline) return;
+        const remaining = deadline - performance.now();
+        if (remaining > 0) timer = setTimeout(checkProgress, remaining);
+        else
+          request.abort(new RecoverableDownloadError("The download stalled."));
+      };
+      const stop = () => {
+        clearTimeout(timer);
+        void raw.cancel(request.signal.reason).catch(() => undefined);
+      };
+      request.signal.addEventListener("abort", stop, { once: true });
       this.reader = new ExactStreamReader({
-        read: () =>
-          waitForProgress(
-            async () => {
-              while (true) {
-                const result = await raw.read();
-                if (result.done) return result;
-                if (result.value.byteLength === 0) continue;
-                this.onBytes?.(result.value.byteLength);
-                return result;
-              }
-            },
-            request.signal,
-            () =>
-              request.abort(
-                new RecoverableDownloadError("The download stalled."),
-              ),
-          ),
+        read: async () => {
+          request.signal.throwIfAborted();
+          deadline = performance.now() + DOWNLOAD_STALL_TIMEOUT_MS;
+          timer ??= setTimeout(checkProgress, DOWNLOAD_STALL_TIMEOUT_MS);
+          try {
+            while (true) {
+              const result = await raw.read();
+              request.signal.throwIfAborted();
+              if (result.done) return result;
+              if (result.value.byteLength === 0) continue;
+              this.onBytes?.(result.value.byteLength);
+              return result;
+            }
+          } catch (error) {
+            request.signal.throwIfAborted();
+            throw error;
+          } finally {
+            deadline = 0;
+          }
+        },
         cancel: async () => {
           this.operation.signal.removeEventListener("abort", abort);
+          request.signal.removeEventListener("abort", stop);
+          clearTimeout(timer);
           await raw.cancel().catch(() => undefined);
         },
       });

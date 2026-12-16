@@ -121,7 +121,7 @@ type VaultContextValue = {
 
 export { VAULT_LOCKING_EVENT };
 
-const VAULT_RESUME_PERSIST_INTERVAL_MS = 1_000;
+const VAULT_RESUME_PERSIST_INTERVAL_MS = 15_000;
 
 const VaultContext = createContext<VaultContextValue | null>(null);
 
@@ -356,8 +356,16 @@ function useVaultProviderController({
       if (lockTimerRef.current === timer) lockTimerRef.current = null;
       timer = null;
     };
+    const checkDeadline = () => {
+      const remaining = lockDeadlineRef.current - Date.now();
+      if (remaining <= 0) {
+        void lock();
+        return;
+      }
+      timer = setTimeout(checkDeadline, remaining);
+      lockTimerRef.current = timer;
+    };
     const scheduleLock = (resetExpiredDeadline = false) => {
-      clearTimer();
       if (state !== "unlocked") return;
       const now = Date.now();
       if (
@@ -372,6 +380,13 @@ function useVaultProviderController({
 
       const expiresAt = vaultAutoLockDeadline(activeAutoLockMinutes, now);
       lockDeadlineRef.current = expiresAt;
+      if (
+        !resetExpiredDeadline &&
+        (expiresAt === 0 ||
+          Math.abs(expiresAt - persistedResumeExpirationRef.current) <
+            VAULT_RESUME_PERSIST_INTERVAL_MS)
+      )
+        return;
       const resumeSessionId = resumeSessionIdRef.current;
       const storage = vaultSessionStorage(activeAutoLockMinutes);
       if (resumeSessionId && storage) {
@@ -404,14 +419,7 @@ function useVaultProviderController({
         }
       }
 
-      if (activeAutoLockMinutes === 0) return;
-      timer = setTimeout(
-        () => {
-          void lock();
-        },
-        Math.max(0, expiresAt - Date.now()),
-      );
-      lockTimerRef.current = timer;
+      if (activeAutoLockMinutes !== 0 && !timer) checkDeadline();
     };
     const activity = () => scheduleLock();
     window.addEventListener("pointerdown", activity, { passive: true });
@@ -420,9 +428,7 @@ function useVaultProviderController({
     return () => {
       window.removeEventListener("pointerdown", activity);
       window.removeEventListener("keydown", activity);
-      if (timer) clearTimeout(timer);
-      if (lockTimerRef.current === timer) lockTimerRef.current = null;
-      timer = null;
+      clearTimer();
     };
   }, [activeAutoLockMinutes, enabled, lock, state]);
 
