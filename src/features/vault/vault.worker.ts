@@ -168,9 +168,14 @@ type DecryptionSession = {
   expectedMerkleRoot: Uint8Array;
 };
 
+type CachedNodeKey = {
+  generationId: string;
+  key: CryptoKey;
+};
+
 type OpenedPlan = {
   manifest: VaultManifest;
-  nodeKey: CryptoKey | null;
+  nodeKey: CachedNodeKey | null;
   contentKey: CryptoKey | null;
 };
 
@@ -219,7 +224,9 @@ let linkSession: {
 } | null = null;
 let vaultSessionGeneration = 0;
 const MAX_NODE_KEY_ENTRIES = 8_192;
-const nodeKeys = new BoundedLruCache<string, CryptoKey>(MAX_NODE_KEY_ENTRIES);
+const nodeKeys = new BoundedLruCache<string, CachedNodeKey>(
+  MAX_NODE_KEY_ENTRIES,
+);
 const nodeOpenFlights = new Map<string, Promise<OpenedPlan>>();
 const metadataMemoryCache = new Map<string, VaultCachedMetadataResult>();
 const metadataMemorySizes = new Map<string, number>();
@@ -242,7 +249,7 @@ const MAX_METADATA_DECRYPTION_CONCURRENCY = 4;
 const MAX_SHARE_PREPARATION_CONCURRENCY = 4;
 const MAX_METADATA_MEMORY_ENTRIES = 1_024;
 const MAX_METADATA_MEMORY_BYTES = 16 * 1024 * 1024;
-const NODE_KEY_ACCOUNTED_BYTES = 32;
+const NODE_KEY_ACCOUNTED_BYTES = 32 + 22 * 2; // Key and base64url generation ID.
 const METADATA_CACHE_DATABASE = "aeralyth-vault-metadata-v1";
 const METADATA_CACHE_DATABASE_VERSION = 3;
 const METADATA_CACHE_STORE = "metadata";
@@ -1615,7 +1622,10 @@ async function finalizeEncryption(
       },
     };
     assertEncryptionSessionActive(sessionId, session);
-    nodeKeys.set(session.nodeId, session.nodeKey);
+    nodeKeys.set(session.nodeId, {
+      generationId: complete.generationId,
+      key: session.nodeKey,
+    });
     encryptionSessions.delete(sessionId);
     completed = true;
     return complete;
@@ -1639,7 +1649,7 @@ function abortEncryption(sessionId: string, nodeId: string): void {
     throw new Error("The encryption session does not match the node.");
   }
   encryptionSessions.delete(sessionId);
-  if (!session || nodeKeys.get(nodeId) === session.nodeKey) {
+  if (!session || nodeKeys.get(nodeId)?.key === session.nodeKey) {
     nodeKeys.delete(nodeId);
   }
   if (session) {
@@ -1658,7 +1668,7 @@ async function createShareDirectory(
 ): Promise<VaultShareDirectoryResult> {
   const sessionGeneration = vaultSessionGeneration;
   const activeIdentity = requireIdentity();
-  const nodeKey = nodeKeys.get(input.nodeId);
+  const nodeKey = getCachedNodeKey(input)?.key;
   if (!nodeKey) {
     throw vaultError(
       "NODE_KEY_REQUIRED",
@@ -2067,11 +2077,20 @@ function combinedMetadataEntryCount(): number {
   return nodeIds.size;
 }
 
+// Replacements keep the node ID but use a fresh key. Renames and moves keep
+// the generation, so they can still reuse the key across record versions.
+function getCachedNodeKey(
+  node: Pick<VaultMetadataPlan, "nodeId" | "generationId">,
+): CachedNodeKey | null {
+  const cached = nodeKeys.get(node.nodeId);
+  return cached?.generationId === node.generationId ? cached : null;
+}
+
 function pinNodeKey(nodeId: string) {
   const lease = nodeKeys.pin(nodeId);
   if (!lease) return null;
   return {
-    value: lease.value,
+    value: lease.value.key,
     release() {
       lease.release();
       trimCombinedMetadataCaches();
@@ -2529,7 +2548,7 @@ async function startDecryption(
     opened.contentKey ??
     (opened.nodeKey
       ? await deriveAesKey(
-          opened.nodeKey,
+          opened.nodeKey.key,
           opened.manifest.generationId,
           `aeralyth/content/v1/${plan.nodeId}/${plan.generationNumber}`,
         )
@@ -2774,7 +2793,7 @@ async function openAndVerifyPlan(
     wrapperHashes,
   };
 
-  let nodeKey: CryptoKey | null = null;
+  let nodeKey: CachedNodeKey | null = null;
   let manifestKey: CryptoKey | null = null;
   let contentKey: CryptoKey | null = null;
   if (plan.link) {
@@ -2809,7 +2828,7 @@ async function openAndVerifyPlan(
         );
       }
     }
-    nodeKey = nodeKeys.get(plan.nodeId) ?? null;
+    nodeKey = getCachedNodeKey(plan);
   }
   if (ownerPlan && !nodeKey) {
     const ownerWrapper = wrappers.find(
@@ -2846,7 +2865,10 @@ async function openAndVerifyPlan(
       try {
         if (raw.length !== 32)
           throw new Error("The node key has an invalid length.");
-        nodeKey = await importHkdf(raw);
+        nodeKey = {
+          generationId: plan.generationId,
+          key: await importHkdf(raw),
+        };
         assertActive();
         assertVaultSession(sessionGeneration);
         nodeKeys.set(plan.nodeId, nodeKey);
@@ -2861,7 +2883,7 @@ async function openAndVerifyPlan(
   if (ownerPlan) {
     if (!nodeKey) throw new Error("The owner node key is unavailable.");
     manifestKey = await deriveAesKey(
-      nodeKey,
+      nodeKey.key,
       bootstrap.generationId,
       `aeralyth/manifest/v1/${plan.nodeId}/${plan.recordVersion}`,
     );
@@ -3389,7 +3411,7 @@ async function createSubtreeShareWrappers(
           node.recordVersion,
           node.generationNumber,
           generationId,
-          nodeKey,
+          nodeKey.key,
           context,
           kind,
         ),
@@ -3913,7 +3935,7 @@ async function reviseOwnerRecord(
   const sessionGeneration = vaultSessionGeneration;
   const activeIdentity = requireIdentity();
   const opened = await openAndVerifyPlanSingleFlight(plan);
-  const nodeKey = opened.nodeKey ?? nodeKeys.get(plan.nodeId) ?? null;
+  const nodeKey = opened.nodeKey?.key;
   if (!nodeKey) throw new Error("The owner node key is unavailable.");
   assertVaultSession(sessionGeneration);
 
