@@ -86,7 +86,7 @@ apply_chain() {
     printf 'Applying %s\n' "${migration##*/}"
     case "${migration##*/}" in
       004_repositories.sql|005_repository_metadata.sql)
-        bash scripts/legacy-repository-migration.sh "${migration}" \
+        bash database/init/legacy-repository-migration.bash "${migration}" \
           docker exec -i "${test_container}" psql -X -q -v ON_ERROR_STOP=1 -U aeralyth -d "${test_database}" ;;
       *) psql_test < "${migration}" ;;
     esac

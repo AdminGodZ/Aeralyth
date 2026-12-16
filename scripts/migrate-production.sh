@@ -21,7 +21,7 @@ for migration in "${migrations[@]}"; do
   echo "Applying $(basename -- "${migration}")"
   case "${migration##*/}" in
     004_repositories.sql|005_repository_metadata.sql)
-      PGOPTIONS="${migration_pgoptions}" bash "${project_root}/scripts/legacy-repository-migration.sh" "${migration}" \
+      PGOPTIONS="${migration_pgoptions}" bash "${project_root}/database/init/legacy-repository-migration.bash" "${migration}" \
         psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 ;;
     *)
       PGOPTIONS="${migration_pgoptions}" \
