@@ -4,6 +4,7 @@ Start the service and set COMPOSE_FILE, COMPOSE_PROJECT_NAME,
 AERALYTH_TEST_CONTAINER and AERALYTH_TEST_DATABASE_PORT first. The script verifies
 that Compose resolves to the audit container before any test can write data.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -14,6 +15,49 @@ import time
 
 root = Path(__file__).resolve().parents[2]
 os.chdir(root)
+# Historical tests must finish before upgrading the shared database past 027.
+baseline = [
+    "performance-ledger", "performance-ledger-concurrency", "performance-ledger-fresh", "migration-replay",
+    "folder-manifest", "folder-manifest-fresh", "upload-completion-fresh", "session-counter-performance-fresh",
+    "vault-query-performance-fresh", "migration-identity-performance-fresh", "navigation-hot-paths-fresh",
+    "collection-hierarchy-performance-fresh", "admin-search-identifier-performance-fresh", "bounded-tree-operations-fresh",
+    "production-preflight-fresh", "realtime", "flexible-settings",
+]
+
+# Only move tests that own their database. Keep shared-database tests in order
+# on core, including future package entries. Only tree needs the Rust toolchain.
+shards = {
+    "indexes": {
+        "session-counter-performance-fresh", "vault-query-performance-fresh",
+        "migration-identity-performance-fresh",
+    },
+    "tree": {
+        "navigation-hot-paths-fresh", "collection-hierarchy-performance-fresh",
+        "bounded-tree-operations-fresh",
+    },
+    "progress": {"migration-progress-fresh", "migration-progress-bulk-fresh"},
+}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--shard", choices=["core", *shards])
+parser.add_argument("--retry-failed", action="store_true")
+args = parser.parse_args()
+
+scripts = json.loads(Path("package.json").read_text())["scripts"]
+entries = [name.removeprefix("db:test:") for name in scripts if name.startswith("db:test:")]
+assigned = [suffix for group in shards.values() for suffix in group]
+if len(set(assigned)) != len(assigned) or not set(baseline + assigned) <= set(entries):
+    raise SystemExit("Stale or duplicate database test assignment")
+shards["core"] = set(entries) - set(assigned)
+selected = shards[args.shard] if args.shard else set(entries)
+# These names currently launch the same script on a fresh database. If the
+# commands diverge or acquire lifecycle hooks, run both independently.
+realtime = ["db:test:realtime", "db:test:realtime-background-audiences"]
+if (all(scripts.get(name) == "bash database/tests/realtime_changes.sh" for name in realtime)
+        and not any(hook + name in scripts for name in realtime for hook in ("pre", "post"))
+        and {"realtime", "realtime-background-audiences"} <= selected):
+    print("db:test:realtime also covers db:test:realtime-background-audiences", flush=True)
+    selected.remove("realtime-background-audiences")
+
 container = os.environ.get("AERALYTH_TEST_CONTAINER", "")
 project = os.environ.get("COMPOSE_PROJECT_NAME", "")
 if not (container.startswith("aeralyth-audit-") and project.startswith("aeralyth-audit-") and os.environ.get("COMPOSE_FILE")):
@@ -30,6 +74,8 @@ os.environ["PG_CONTAINER"] = container
 os.environ["AERALYTH_TEST_DATABASE_PORT"] = bindings[0]["HostPort"]
 
 output = root / "performance/results/database-audit-2026-09-12"
+if args.shard:
+    output = output / args.shard
 output.mkdir(parents=True, exist_ok=True)
 results_path = output / "suite-results.json"
 results = []
@@ -53,27 +99,38 @@ def record(name, command, log_name=None):
     return result.returncode
 
 
-if "--retry-failed" in sys.argv:
+def migrate(log_name, paths, database="aeralyth"):
+    with (output / log_name).open("a" if args.retry_failed else "w") as log:
+        subprocess.run(["bash", "database/migrate-local.sh", database, *paths],
+                       stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+if args.retry_failed:
     previous = json.loads(results_path.read_text())
     if previous["container"] != container or previous["project"] != project:
         raise SystemExit("Retry history belongs to a different test environment")
+
+# Use the same snapshot for fresh databases, the shared baseline and retries.
+subprocess.run(["docker", "cp", "database/init/.", container+":/docker-entrypoint-initdb.d/"], check=True)
+migrations = sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql"))
+manifest = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in migrations}
+
+if args.retry_failed:
     started = previous["startedAtUnix"]
     results.extend(previous["results"])
-    # Retry fixtures must see the corrected source, not the first run's copy.
-    subprocess.run(["docker", "cp", "database/init/.", container+":/docker-entrypoint-initdb.d/"], check=True)
-    manifest = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql"))}
     (output / f"migration-source-retry-{len(results)}.json").write_text(json.dumps(manifest, indent=2)+"\n")
     # Direct SQL entries also need fresh current functions when an unpublished
     # migration changed. Replaying its ledger entry would preserve stale code.
     with (output / f"retry-init-{len(results)}.log").open("w") as log:
         subprocess.run(["docker", "exec", container, "dropdb", "-U", "aeralyth", "--if-exists", "--force", "aeralyth"], stdout=log, stderr=subprocess.STDOUT, check=True)
         subprocess.run(["docker", "exec", container, "createdb", "-U", "aeralyth", "aeralyth"], stdout=log, stderr=subprocess.STDOUT, check=True)
-        for path in sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql")):
-            subprocess.run(["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "aeralyth", "-d", "aeralyth", "-f", "/docker-entrypoint-initdb.d/"+path.name], stdout=log, stderr=subprocess.STDOUT, check=True)
+    migrate(f"retry-init-{len(results)}.log", migrations)
     latest = {row["name"]: row for row in results}
-    scripts = json.loads(Path("package.json").read_text())["scripts"]
-    for name in scripts:
-        if name.startswith("db:test:") and (name not in latest or latest[name]["exitCode"]):
+    for suffix in entries:
+        if suffix not in selected:
+            continue
+        name = "db:test:" + suffix
+        if name not in latest or latest[name]["exitCode"]:
             attempt = sum(item["name"] == name for item in results)
             record(name, ["npm", "run", name], name.replace(":", "-")+f".retry-{attempt}.log")
     latest = {row["name"]: row for row in results}
@@ -86,39 +143,37 @@ if "--retry-failed" in sys.argv:
     sys.exit(bool(failures))
 
 
-# Scripts reference the conventional in-container migration path. Copy a coherent
-# source snapshot after PostgreSQL has initialized, rather than auto-running it.
-subprocess.run(["docker", "cp", "database/init/.", container+":/docker-entrypoint-initdb.d/"], check=True)
-manifest = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql"))}
+def run_entries(suffixes):
+    for suffix in suffixes:
+        if suffix in selected:
+            name = "db:test:" + suffix
+            record(name, ["npm", "run", name])
+
+
 (output / "migration-source-sha256.json").write_text(json.dumps(manifest, indent=2)+"\n")
-with (output / "baseline-init.log").open("w") as log:
-    for path in sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql")):
-        if path.name >= "028_":
-            break
-        subprocess.run(["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "aeralyth", "-d", "aeralyth", "-f", "/docker-entrypoint-initdb.d/"+path.name], stdout=log, stderr=subprocess.STDOUT, check=True)
-
-original = [
-    "performance-ledger", "performance-ledger-concurrency", "performance-ledger-fresh", "migration-replay",
-    "folder-manifest", "folder-manifest-fresh", "upload-completion-fresh", "session-counter-performance-fresh",
-    "vault-query-performance-fresh", "migration-identity-performance-fresh", "navigation-hot-paths-fresh",
-    "collection-hierarchy-performance-fresh", "admin-search-identifier-performance-fresh", "bounded-tree-operations-fresh",
-    "production-preflight-fresh", "realtime", "flexible-settings",
-]
-for suffix in original:
-    record("db:test:"+suffix, ["npm", "run", "db:test:"+suffix])
-
-# New direct SQL entries use the current schema on the same disposable service.
-with (output / "current-init.log").open("w") as log:
-    for path in sorted(Path("database/init").glob("[0-9][0-9][0-9]_*.sql")):
-        subprocess.run(["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "aeralyth", "-d", "aeralyth", "-f", "/docker-entrypoint-initdb.d/"+path.name], stdout=log, stderr=subprocess.STDOUT, check=True)
-
-scripts = json.loads(Path("package.json").read_text())["scripts"]
-for name in scripts:
-    if name.startswith("db:test:") and name.removeprefix("db:test:") not in original:
-        record(name, ["npm", "run", name])
+baseline_paths = [path for path in migrations if path.name < "028_"]
+if args.shard == "progress":
+    # Clone a fresh 001-027 snapshot, never the shared database (which may
+    # already have been upgraded by another local run). Each test performs
+    # its own backfill, replay or full-chain upgrade in its private clone.
+    template = f"aeralyth_audit_progress_template_{os.getpid()}"
+    subprocess.run(["docker", "exec", container, "createdb", "-U", "aeralyth", template], check=True)
+    try:
+        migrate("baseline-init.log", baseline_paths, template)
+        os.environ["MIGRATION_TEST_TEMPLATE"] = template
+        run_entries(entries)
+    finally:
+        subprocess.run(["docker", "exec", container, "dropdb", "-U", "aeralyth", template], check=True)
+else:
+    if args.shard in (None, "core"):
+        migrate("baseline-init.log", baseline_paths)
+    run_entries(baseline)
+    if args.shard in (None, "core"):
+        migrate("current-init.log", migrations)
+    run_entries(s for s in entries if s not in baseline)
 
 failed = [row["name"] for row in results if row["exitCode"]]
-print(f"{len(results)-len(failed)}/{len(results)} package database entries passed", flush=True)
+print(f"{len(results)-len(failed)}/{len(results)} database tests passed", flush=True)
 if failed:
     print("Failures: "+", ".join(failed), flush=True)
 sys.exit(bool(failed))

@@ -16,7 +16,21 @@ describe("Railway production deployment", () => {
     expect(dockerfile).toContain("USER aeralyth");
 
     const cacheMounts = dockerfile.match(/--mount=type=cache,[^\s\\]+/g) ?? [];
-    expect(cacheMounts).toHaveLength(4);
+    expect(cacheMounts).toHaveLength(2);
+    expect(dockerfile).toContain("target=/root/.npm");
+    expect(dockerfile).toContain("target=/workspace/.next/cache");
+    expect(dockerfile).not.toContain("COPY . .");
+    expect(dockerfile).toContain("COPY deployment/worker-assets");
+    expect(dockerfile).toContain("COPY deployment/api-routing.ts");
+    // The Rust dependency layer must be exportable and never supply a
+    // placeholder executable when source timestamps predate the cache.
+    const backend = dockerfile
+      .split("AS backend-build")[1]
+      .split("FROM caddy")[0];
+    expect(backend).not.toContain("--mount=type=cache");
+    expect(backend).toMatch(
+      /cargo build --release --locked.*cargo clean --release --package aeralyth-api.*COPY backend\/src.*cargo build --release --frozen/s,
+    );
     const railwayCachePrefix = "s/be1490eb-fe3f-4375-9927-54973fbfdd67-";
     const cacheIds = cacheMounts.map((mount) => {
       const options = Object.fromEntries(
@@ -263,16 +277,31 @@ describe("Railway production deployment", () => {
     // the production image (performance/page-load-budgets.json).
     expect(workflow).toContain("node performance/page-load.mjs");
     expect(workflow).toContain("performance/page-load-budget.node-test.mjs");
-    expect(workflow).toContain("python3 database/tests/run_audit_suite.py");
+    expect(workflow).toContain(
+      "python3 database/tests/run_audit_suite.py --shard",
+    );
+    expect(workflow).toContain("shard: [core, indexes, progress, tree]");
+    expect(workflow).toContain("fail-fast: false");
+    expect(workflow).toContain("needs: database-audit");
+    expect(workflow).toContain('needs.database-audit.result }}" = success');
+    expect(workflow.match(/npm run db:migrate\b/g)).toHaveLength(2);
     expect(read("database/tests/run_audit_suite.py")).toContain(
       '"production-preflight-fresh"',
     );
     expect(workflow).toContain("-e AERALYTH_ENV=production");
     expect(workflow).toContain("-e AERALYTH_ENV=Production");
-    expect(workflow).toContain(
+    expect(
+      workflow.match(/uses: \.\/\.github\/actions\/ci-services/g),
+    ).toHaveLength(2);
+    const services = read(".github/actions/ci-services/action.yml");
+    expect(services).toContain(
+      "hashFiles('.github/fixtures/minio.Dockerfile')",
+    );
+    expect(services).toContain('docker load --input "$archive"');
+    expect(services).toContain(
       "docker build --tag aeralyth-ci-minio --file .github/fixtures/minio.Dockerfile .github/fixtures",
     );
-    expect(workflow).toContain("            aeralyth-ci-minio \\");
+    expect(services).toContain("          aeralyth-ci-minio \\");
     expect(workflow).toContain("-e AERALYTH_STORAGE_BACKEND=s3");
     expect(workflow).toContain("-e AERALYTH_E2EE_MODE=migrate");
     expect(workflow).toContain("-e AERALYTH_COOKIE_SECURE=true");

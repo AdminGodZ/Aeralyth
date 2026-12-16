@@ -8,7 +8,4 @@ case "${test_database}" in
   aeralyth_*) ;;
   *) echo 'Current-schema contract setup requires a dedicated test database' >&2; exit 1 ;;
 esac
-for migration in database/init/[0-9][0-9][0-9]_*.sql; do
-  docker compose exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U aeralyth \
-    -d "${test_database}" -f "/docker-entrypoint-initdb.d/$(basename "${migration}")" >/dev/null
-done
+bash database/migrate-local.sh "${test_database}" >/dev/null

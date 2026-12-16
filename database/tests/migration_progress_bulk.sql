@@ -15,13 +15,18 @@ SELECT owner_id, owner_id, 'not-a-login-hash', 'user', 'active' FROM progress_bu
 INSERT INTO files (id, owner_id, original_name, storage_name, size_bytes, entry_type)
 SELECT prefix || '000000', owner_id, 'root', prefix || '000000', 0, 'folder'
 FROM progress_bulk_accounts;
+-- Inside this transaction autoanalyze cannot see the new rows. Refresh the
+-- parent lookup plan after the first batch instead of scanning a growing table
+-- once per child. Keep all write guards and progress triggers active.
 SELECT format($query$
   INSERT INTO files (id, owner_id, parent_id, original_name, storage_name, size_bytes, entry_type)
   SELECT %L || lpad(n::text, 6, '0'), %L, %L || '000000', 'tiny-' || n,
     %L || n, 1, 'file' FROM generate_series(%s, %s) AS n
-$query$, prefix, owner_id, prefix, prefix, first_node, LEAST(first_node + 999, nodes - 1))
+$query$, prefix, owner_id, prefix, prefix, first_node, LEAST(first_node + 999, nodes - 1)),
+  CASE WHEN first_node = 1 THEN 'ANALYZE files' END
 FROM progress_bulk_accounts CROSS JOIN LATERAL generate_series(1, nodes - 1, 1000) AS first_node
 ORDER BY nodes, first_node \gexec
+ANALYZE files;
 
 CREATE TEMP TABLE progress_bulk_writes (owner_id TEXT);
 CREATE FUNCTION pg_temp.capture_progress_bulk_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -66,6 +71,7 @@ $query$, owner_id, prefix || lpad(first_node::text, 6, '0'),
   prefix || lpad(LEAST(first_node + 999, nodes - 1)::text, 6, '0'))
 FROM progress_bulk_accounts CROSS JOIN LATERAL generate_series(0, nodes - 1, 1000) AS first_node
 ORDER BY nodes, first_node \gexec
+ANALYZE vault_migrations;
 TRUNCATE progress_bulk_writes;
 
 \echo '5,000-row pending-to-failed retry transitions keep the same incomplete contribution'
