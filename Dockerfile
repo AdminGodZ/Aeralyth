@@ -5,17 +5,27 @@ WORKDIR /workspace
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/root/.npm,target=/root/.npm \
     npm ci --no-audit --no-fund
-COPY . .
+COPY next.config.ts tsconfig.json postcss.config.mjs components.json ./
+COPY deployment/api-routing.ts ./deployment/
+COPY deployment/worker-assets ./deployment/worker-assets
+COPY scripts/worker-asset-store.mjs scripts/write-zip-assets.mjs scripts/write-worker-assets.mjs scripts/precompress-static.mjs ./scripts/
+COPY public ./public
+COPY src ./src
 RUN --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/workspace/.next/cache,target=/workspace/.next/cache \
     npm run build && node scripts/precompress-static.mjs
 
 FROM rust:1.98-bookworm AS backend-build
 WORKDIR /workspace/backend
 COPY backend/Cargo.toml backend/Cargo.lock ./
-COPY backend/src ./src
-RUN --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/usr/local/cargo/registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=s/be1490eb-fe3f-4375-9927-54973fbfdd67-/workspace/backend/target,target=/workspace/backend/target \
+# BuildKit exports ordinary layers to the remote cache, but not cache mounts.
+# Keep the registry and compiled dependencies together. Remove the placeholder
+# and its fingerprints even if the checked-out sources have older timestamps.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked && \
+    cargo clean --release --package aeralyth-api && \
+    rm src/main.rs && test ! -e target/release/aeralyth-api
+COPY backend/src ./src
+RUN --network=none cargo build --release --frozen && \
     cp target/release/aeralyth-api /tmp/aeralyth-api
 
 FROM caddy:2.11.9-alpine AS caddy-binary

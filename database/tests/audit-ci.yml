@@ -1,0 +1,7 @@
+# Only disposable audit databases use RAM-backed storage. Leave the planner
+# and WAL settings alone. Each shard has its own runner.
+services:
+  postgres:
+    mem_limit: 4g
+    tmpfs:
+      - /var/lib/postgresql:size=3g

@@ -1,0 +1,51 @@
+name: CI services
+description: Install Node dependencies and start PostgreSQL and pinned MinIO
+runs:
+  using: composite
+  steps:
+    - name: Restore the pinned MinIO image
+      id: minio
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/aeralyth-ci-minio.tar
+        key: minio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/fixtures/minio.Dockerfile') }}
+    - name: Prepare PostgreSQL, Node dependencies and MinIO in parallel
+      shell: bash
+      run: |
+        docker compose up -d --wait postgres &
+        postgres_pid=$!
+        npm ci --prefer-offline &
+        npm_pid=$!
+
+        archive="$RUNNER_TEMP/aeralyth-ci-minio.tar"
+        if [[ "${{ steps.minio.outputs.cache-hit }}" != true ]] ||
+           ! docker load --input "$archive" ||
+           ! docker image inspect aeralyth-ci-minio >/dev/null; then
+          docker build --tag aeralyth-ci-minio --file .github/fixtures/minio.Dockerfile .github/fixtures
+          docker save --output "$archive" aeralyth-ci-minio
+        fi
+        wait "$postgres_pid"
+        wait "$npm_pid"
+    - name: Start isolated S3-compatible storage
+      shell: bash
+      run: |
+        echo '127.0.0.1 aeralyth-s3-smoke' | sudo tee --append /etc/hosts
+        docker run --detach --name aeralyth-s3-smoke \
+          --network aeralyth_default \
+          --publish 127.0.0.1:9000:9000 \
+          -e MINIO_ROOT_USER=aeralyth-ci-access \
+          -e MINIO_ROOT_PASSWORD=aeralyth-ci-secret-key-000000000 \
+          aeralyth-ci-minio \
+          server /data --address :9000 --console-address :9001
+        for _ in $(seq 1 60); do
+          if docker exec aeralyth-s3-smoke mc alias set \
+            local http://127.0.0.1:9000 \
+            aeralyth-ci-access aeralyth-ci-secret-key-000000000 \
+            >/dev/null 2>&1
+          then
+            break
+          fi
+          sleep 1
+        done
+        docker exec aeralyth-s3-smoke mc ready local
+        docker exec aeralyth-s3-smoke mc mb --ignore-existing local/aeralyth-ci
