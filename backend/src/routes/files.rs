@@ -1405,7 +1405,7 @@ pub async fn presign_upload_content(
         .as_deref()
         .unwrap_or("application/octet-stream");
     let url = state
-        .storage_operations
+        .url_signing
         .run(
             &actor.owner_id,
             state.storage.presign_single_upload(
@@ -1472,7 +1472,7 @@ pub async fn presign_upload_part(
         .as_deref()
         .ok_or_else(|| error::ErrorInternalServerError("multipart upload id missing"))?;
     let url = state
-        .storage_operations
+        .url_signing
         .run(
             &actor.owner_id,
             state.storage.presign_upload_part(
@@ -1555,7 +1555,7 @@ pub async fn presign_upload_parts(
         .ok_or_else(|| error::ErrorInternalServerError("multipart upload id missing"))?;
     let urls = try_join_all(parts.iter().map(|(part_number, checksum, length)| async {
         state
-            .storage_operations
+            .url_signing
             .run(
                 &actor.owner_id,
                 state.storage.presign_upload_part(
@@ -2122,7 +2122,7 @@ pub async fn download(
     state.db.release_request_connection().await;
 
     if let Some(download_url) = state
-        .storage_operations
+        .url_signing
         .run(
             &user.id,
             state

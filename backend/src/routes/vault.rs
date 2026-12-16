@@ -7,7 +7,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, future::try_join_all};
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio_postgres::IsolationLevel;
@@ -56,7 +56,6 @@ const MAX_METADATA_PLAN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 // The estimate is conservative (16 KiB per record plus twice its raw bytes),
 // so a 100-entry owned folder still fits in one page.
 const MAX_LISTING_METADATA_PLAN_BYTES: usize = 2 * 1024 * 1024;
-const SHARED_METADATA_PLAN_CONCURRENCY: usize = 8;
 const MAX_DOWNLOAD_PLAN_REQUEST_NODES: usize = 100;
 const MAX_DOWNLOAD_PLAN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const VAULT_PUBLICATION_CONTENT_TYPE: &str = "application/vnd.aeralyth.vault-publication";
@@ -88,6 +87,9 @@ const OWNED_METADATA_PLANS_QUERY: &str = "
            records.bootstrap_cbor, records.bootstrap_signature,
            records.encrypted_manifest, records.signer_key_version,
            heads.record_version, heads.record_hash,
+           ARRAY(SELECT w.canonical_cbor FROM vault_wrappers w
+                 WHERE w.node_id = heads.node_id AND w.record_version = heads.record_version
+                 ORDER BY w.wrapper_id) AS wrapper_cbors,
            COALESCE(generations.ciphertext_length, 0)::bigint AS ciphertext_length,
            COALESCE(generations.crypto_chunk_bytes, 4194304)::integer AS crypto_chunk_bytes,
            COALESCE(generations.chunk_count, 0)::integer AS chunk_count,
@@ -122,6 +124,9 @@ const OWNED_SHARE_PREPARATION_PLANS_QUERY: &str = "
            records.bootstrap_cbor, records.bootstrap_signature,
            records.encrypted_manifest, records.signer_key_version,
            heads.record_version, heads.record_hash,
+           ARRAY(SELECT w.canonical_cbor FROM vault_wrappers w
+                 WHERE w.node_id = heads.node_id AND w.record_version = heads.record_version
+                 ORDER BY w.wrapper_id) AS wrapper_cbors,
            COALESCE(generations.ciphertext_length, 0)::bigint AS ciphertext_length,
            COALESCE(generations.crypto_chunk_bytes, 4194304)::integer AS crypto_chunk_bytes,
            COALESCE(generations.chunk_count, 0)::integer AS chunk_count,
@@ -145,16 +150,6 @@ const OWNED_SHARE_PREPARATION_PLANS_QUERY: &str = "
      AND generations.status = 'published'
     ORDER BY requested.ordinal
 ";
-const OWNED_METADATA_WRAPPERS_QUERY: &str = "
-    SELECT wrappers.node_id, wrappers.record_version,
-           array_agg(wrappers.canonical_cbor ORDER BY wrappers.wrapper_id) AS wrapper_cbors
-    FROM vault_wrappers AS wrappers
-    INNER JOIN vault_node_heads AS heads
-      ON heads.node_id = wrappers.node_id
-     AND heads.record_version = wrappers.record_version
-    WHERE wrappers.node_id = ANY($1)
-    GROUP BY wrappers.node_id, wrappers.record_version
-";
 // Single and batched download plans share these queries, so both apply the
 // same ownership and state checks before a URL is signed.
 const OWNED_DOWNLOAD_PLANS_QUERY: &str = "
@@ -164,6 +159,9 @@ const OWNED_DOWNLOAD_PLANS_QUERY: &str = "
            records.bootstrap_cbor, records.bootstrap_signature,
            records.encrypted_manifest, records.signer_key_version,
            heads.record_version, heads.record_hash,
+           ARRAY(SELECT w.canonical_cbor FROM vault_wrappers w
+                 WHERE w.node_id = heads.node_id AND w.record_version = heads.record_version
+                 ORDER BY w.wrapper_id) AS wrapper_cbors,
            identity.ed25519_public_key,
            generations.object_key, generations.ciphertext_length,
            generations.crypto_chunk_bytes, generations.chunk_count,
@@ -185,15 +183,6 @@ const OWNED_DOWNLOAD_PLANS_QUERY: &str = "
       AND files.e2ee_state = 'encrypted'
       AND files.state = 'active'
     ORDER BY requested.ordinal
-";
-const OWNED_DOWNLOAD_WRAPPERS_QUERY: &str = "
-    SELECT wrappers.node_id,
-           array_agg(wrappers.canonical_cbor ORDER BY wrappers.wrapper_id) AS wrapper_cbors
-    FROM unnest($1::text[], $2::bigint[]) AS requested(node_id, record_version)
-    INNER JOIN vault_wrappers AS wrappers
-      ON wrappers.node_id = requested.node_id
-     AND wrappers.record_version = requested.record_version
-    GROUP BY wrappers.node_id
 ";
 const SHARED_DOWNLOAD_SNAPSHOT_QUERY: &str = "
     WITH RECURSIVE ancestors AS (
@@ -1172,7 +1161,7 @@ pub async fn claim_migration(
     }
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .transaction()
@@ -1501,7 +1490,7 @@ pub async fn unlock_material(
         return Ok(HttpResponse::NotFound().body("vault is not configured"));
     };
     state.db.release_request_connection().await;
-    let response = run_publication_decode(&state, &user.id, move || {
+    let response = run_metadata_decode(&state, &user.id, move || {
         encode_json_response(&UnlockMaterialResponse {
             format_version: row.get("format_version"),
             vault_version: row.get("vault_version"),
@@ -1975,7 +1964,7 @@ pub async fn init_upload(
         .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let body =
         parse_json_body::<VaultUploadInitRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let content_checksum = body
         .checksum_sha256
         .as_deref()
@@ -2097,6 +2086,11 @@ async fn stage_vault_upload(
     } else {
         "single"
     };
+    if mode == "single" && !matches!(state.storage, crate::storage::Storage::S3 { .. }) {
+        return Err(error::ErrorBadGateway(
+            "encrypted vault uploads require S3 storage",
+        ));
+    }
     let part_size_bytes = (mode == "multipart").then_some(UPLOAD_PART_BYTES as i64);
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
@@ -2200,7 +2194,7 @@ async fn stage_vault_upload(
                   ciphertext_length, chunk_count, upload_mode,
                   part_size_bytes, reservation_bytes, status, expires_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'initializing', now() + interval '1 hour')
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $11 = 'multipart' THEN 'initializing' ELSE 'pending' END, now() + interval '1 hour')
             ",
             &[
                 &upload_id,
@@ -2226,6 +2220,28 @@ async fn stage_vault_upload(
         .map_err(error::ErrorInternalServerError)?;
     drop(client);
     state.db.release_request_connection().await;
+
+    if mode != "multipart" {
+        return Ok((
+            VaultUpload {
+                id: upload_id,
+                node_id: body.node_id.clone(),
+                parent_id,
+                entry_type: body.entry_type.clone(),
+                generation_number,
+                generation_id,
+                object_key,
+                ciphertext_length,
+                chunk_count,
+                mode: mode.to_owned(),
+                part_size_bytes,
+                multipart_upload_id: None,
+                status: "pending".to_owned(),
+                checksum_sha256: None,
+            },
+            true,
+        ));
+    }
 
     let prepared = if let Some(object_key) = object_key.as_deref() {
         match state
@@ -2375,24 +2391,23 @@ async fn sign_single_upload_content(
     upload: &VaultUpload,
     checksum: &str,
 ) -> Result<Option<UploadUrlResponse>> {
-    if !bind_single_upload_checksum(state, &user.id, &upload.id, checksum).await? {
-        return Ok(None);
-    }
     let object_key = upload
         .object_key
         .as_deref()
         .ok_or_else(|| error::ErrorInternalServerError("object key is missing"))?;
     let content_length = u64::try_from(upload.ciphertext_length)
         .map_err(|_| error::ErrorInternalServerError("ciphertext length is invalid"))?;
-    let url = state
-        .storage_operations
+    state
+        .url_signing
         .run(&user.id, async {
             crate::auth::revalidate_principal(state, request).await?;
-            if !renew_vault_upload_idle_lease(state, &user.id, &upload.id).await? {
-                return Err(error::ErrorConflict("upload lease changed"));
+            // The conditional bind opens both leases. Do it after admission
+            // so a queued request cannot revive an expired upload.
+            if !bind_single_upload_checksum(state, &user.id, &upload.id, checksum).await? {
+                return Ok(None);
             }
             state.db.release_request_connection().await;
-            state
+            let url = state
                 .storage
                 .presign_single_upload(
                     object_key,
@@ -2401,14 +2416,13 @@ async fn sign_single_upload_content(
                     content_length,
                 )
                 .await
-                .map_err(error::ErrorBadGateway)
+                .map_err(error::ErrorBadGateway)?;
+            Ok(Some(UploadUrlResponse {
+                url,
+                content_length,
+            }))
         })
-        .await??;
-
-    Ok(Some(UploadUrlResponse {
-        url,
-        content_length,
-    }))
+        .await?
 }
 
 /// Binds a pending single-object upload to the checksum its object must
@@ -2491,9 +2505,6 @@ pub async fn presign_part(
     let offset = (part_number_u64 - 1) * UPLOAD_PART_BYTES;
     let content_length = (total - offset).min(UPLOAD_PART_BYTES);
     let checksum = validate_sha256_checksum(&body.checksum_sha256)?;
-    if !renew_vault_upload_idle_lease(&state, &user.id, &upload.id).await? {
-        return Ok(HttpResponse::Conflict().finish());
-    }
     let object_key = upload
         .object_key
         .as_deref()
@@ -2503,7 +2514,7 @@ pub async fn presign_part(
         .as_deref()
         .ok_or_else(|| error::ErrorInternalServerError("multipart upload id is missing"))?;
     let url = state
-        .storage_operations
+        .url_signing
         .run(&user.id, async {
             crate::auth::revalidate_principal(&state, &request).await?;
             if !renew_vault_upload_idle_lease(&state, &user.id, &upload.id).await? {
@@ -2561,7 +2572,7 @@ pub async fn presign_parts(
     // compete with their siblings for the user's bounded storage queue.
     state.db.release_request_connection().await;
     state
-        .storage_operations
+        .url_signing
         .run(&principal.id, async {
             let principal = crate::auth::revalidate_principal(&state, &request).await?;
             require_header_csrf(&state, &request).await?;
@@ -2720,7 +2731,7 @@ pub async fn publish_folders_batch(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     if !is_binary_publication(&request) {
         return Err(error::ErrorUnsupportedMediaType(
             "folder batches require the vault binary publication format",
@@ -2865,7 +2876,7 @@ pub async fn metadata_plans(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     require_header_csrf(&state, &request).await?;
     let body =
         parse_json_body::<MetadataPlansRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
@@ -2890,14 +2901,12 @@ pub async fn metadata_plans(
     };
     let metadata_paging::Page {
         owned_rows,
-        wrapper_rows,
         shared_rows,
         order,
         continuation,
         snapshot,
     } = page;
-    let plans =
-        load_metadata_plan_payloads(&state, &user, owned_rows, wrapper_rows, shared_rows).await?;
+    let plans = load_metadata_plan_payloads(&state, &user, owned_rows, shared_rows).await?;
     let body = run_metadata_decode(&state, &user.id, move || {
         // Payload queries may group owned/shared work; restore the selected
         // parent-first identity order before the one-pass response writer.
@@ -2916,42 +2925,30 @@ async fn load_metadata_plan_payloads(
     state: &AppState,
     user: &SessionPrincipal,
     owned_rows: Vec<tokio_postgres::Row>,
-    wrapper_rows: Vec<tokio_postgres::Row>,
     shared_rows: Vec<(String, tokio_postgres::Row)>,
 ) -> Result<Vec<MetadataPlanResponse>> {
-    let mut wrappers = HashMap::with_capacity(wrapper_rows.len());
-    for row in wrapper_rows {
-        wrappers.insert(
-            (
-                row.get::<_, String>("node_id"),
-                row.get::<_, i64>("record_version"),
-            ),
-            row.get::<_, Vec<Vec<u8>>>("wrapper_cbors"),
-        );
-    }
-    let mut plans = run_metadata_decode(state, &user.id, move || {
-        Ok::<_, (u16, String)>(
-            owned_rows
-                .into_iter()
-                .map(|row| {
-                    let key = (
-                        row.get::<_, String>("id"),
-                        row.get::<_, i64>("record_version"),
-                    );
-                    owned_metadata_plan_from_row(row, wrappers.remove(&key).unwrap_or_default())
-                })
-                .collect::<Vec<_>>(),
-        )
+    let user_id = user.id.clone();
+    // The page already has row and byte limits. Run one bounded CPU job for
+    // the whole snapshot, retaining each node's own proof and scope checks.
+    run_metadata_decode(state, &user.id, move || {
+        let mut plans = Vec::with_capacity(owned_rows.len() + shared_rows.len());
+        for row in owned_rows {
+            let wrappers = row.get("wrapper_cbors");
+            plans.push(owned_metadata_plan_from_row(row, wrappers));
+        }
+        let mut verified = VerifiedEnvelopes::new();
+        for (node_id, row) in shared_rows {
+            let plan = shared_download_plan_from_row(row, &user_id, &node_id, None, &mut verified)
+                .map_err(portable_publication_error)?;
+            let response = match plan {
+                Some(plan) => SharedDownloadCpuResponse::Plan(Box::new(plan)),
+                None => SharedDownloadCpuResponse::Conflict,
+            };
+            plans.push(shared_metadata_response(response).map_err(portable_publication_error)?);
+        }
+        Ok(plans)
     })
-    .await?;
-    for chunk in shared_rows.chunks(SHARED_METADATA_PLAN_CONCURRENCY) {
-        let loaded = try_join_all(chunk.iter().map(|(node_id, row)| {
-            load_shared_metadata_plan_from_row(state, user, node_id.clone(), row.clone())
-        }))
-        .await?;
-        plans.extend(loaded);
-    }
-    Ok(plans)
+    .await
 }
 
 /// Builds the metadata-plans request a browser would send for a listing page:
@@ -2985,17 +2982,15 @@ pub(crate) async fn listing_metadata_plans(
     request: &MetadataPlansRequest,
 ) -> Option<Vec<MetadataPlanResponse>> {
     let plans: Result<Vec<MetadataPlanResponse>> = async {
-        require_configured_vault(state, user).await?;
+        require_configured_vault(user)?;
         let metadata_paging::Page {
             owned_rows,
-            wrapper_rows,
             shared_rows,
             order,
             ..
         } = metadata_paging::load_page(state, user, request, MAX_LISTING_METADATA_PLAN_BYTES)
             .await?;
-        let plans =
-            load_metadata_plan_payloads(state, user, owned_rows, wrapper_rows, shared_rows).await?;
+        let plans = load_metadata_plan_payloads(state, user, owned_rows, shared_rows).await?;
         metadata_paging::order_plans(plans, &order).map_err(publication_body_error)
     }
     .await;
@@ -3037,7 +3032,7 @@ pub async fn download_plan(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let node_id = path.into_inner();
     let mut owned =
         load_owned_download_rows(&state, &user.id, std::slice::from_ref(&node_id)).await?;
@@ -3072,7 +3067,7 @@ pub async fn download_plans(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     require_header_csrf(&state, &request).await?;
     let body =
         parse_json_body::<DownloadPlansRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
@@ -3182,6 +3177,7 @@ fn encode_download_plan_results(
     user_id: &str,
 ) -> std::result::Result<Bytes, (u16, String)> {
     let mut body = br#"{"results":["#.to_vec();
+    let mut verified = VerifiedEnvelopes::new();
     for (index, ((node_id, source), download_url)) in
         sources.into_iter().zip(download_urls).enumerate()
     {
@@ -3192,8 +3188,14 @@ fn encode_download_plan_results(
                     .map_err(portable_publication_error)
             }
             DownloadPlanSource::Shared(row) => {
-                match shared_download_plan_from_row(row, user_id, &node_id, download_url)
-                    .map_err(portable_publication_error)?
+                match shared_download_plan_from_row(
+                    row,
+                    user_id,
+                    &node_id,
+                    download_url,
+                    &mut verified,
+                )
+                .map_err(portable_publication_error)?
                 {
                     Some(plan) => Ok(Some(plan)),
                     None => Err((409, "share material is still synchronizing".to_owned())),
@@ -3255,41 +3257,16 @@ async fn load_owned_download_rows(
         .query(OWNED_DOWNLOAD_PLANS_QUERY, &[&node_ids, &owner_id])
         .await
         .map_err(crate::db::http_error)?;
-    if rows.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids = rows
-        .iter()
-        .map(|row| row.get::<_, String>("id"))
-        .collect::<Vec<_>>();
-    let record_versions = rows
-        .iter()
-        .map(|row| row.get::<_, i64>("record_version"))
-        .collect::<Vec<_>>();
-    let mut wrappers = state
-        .db
-        .query(OWNED_DOWNLOAD_WRAPPERS_QUERY, &[&ids, &record_versions])
-        .await
-        .map_err(crate::db::http_error)?
+    Ok(rows
         .into_iter()
         .map(|row| {
-            (
-                row.get::<_, String>("node_id"),
-                row.get::<_, Vec<Vec<u8>>>("wrapper_cbors"),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    Ok(ids
-        .into_iter()
-        .zip(rows)
-        .map(|(id, row)| {
-            let wrapper_cbors = wrappers.remove(&id).unwrap_or_default();
-            (id, (row, wrapper_cbors))
+            let wrappers = row.get("wrapper_cbors");
+            (row.get("id"), (row, wrappers))
         })
         .collect())
 }
 
-/// Signs every object of a request inside one storage operation. Presigning is
+/// Signs every object of a request inside one signing permit. Presigning is
 /// local work, so a batch must not take one per-user queue slot per node.
 async fn sign_download_urls(
     state: &AppState,
@@ -3301,7 +3278,7 @@ async fn sign_download_urls(
     }
     let storage = &state.storage;
     Ok(state
-        .storage_operations
+        .url_signing
         .run(user_id, async move {
             let mut urls = Vec::with_capacity(object_keys.len());
             for object_key in object_keys {
@@ -3428,7 +3405,7 @@ pub async fn share_plan(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let node_id = path.into_inner();
     validate_node_id(&node_id)?;
@@ -3465,7 +3442,7 @@ pub async fn share_contexts(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let _recursive_permit = state.acquire_interactive_operation(&user.id).await?;
     let node_id = path.into_inner();
     validate_node_id(&node_id)?;
@@ -4091,7 +4068,7 @@ pub async fn list_shares(
     query: web::Query<OwnedSharesQuery>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let root_node_id = query
         .root_node_id
         .as_deref()
@@ -4216,7 +4193,7 @@ pub async fn pending_epoch_rotation(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    require_configured_vault(&state, &user).await?;
+    require_configured_vault(&user)?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let share_id = path.into_inner();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
@@ -7393,7 +7370,13 @@ async fn prepare_shared_plan(
     let user_id = user.id.clone();
     let node_id = node_id.to_owned();
     let response = run_metadata_decode(state, &user.id, move || {
-        let prepared = shared_download_plan_from_row(row, &user_id, &node_id, download_url);
+        let prepared = shared_download_plan_from_row(
+            row,
+            &user_id,
+            &node_id,
+            download_url,
+            &mut VerifiedEnvelopes::new(),
+        );
         match prepared.map_err(portable_publication_error)? {
             Some(response) if encode_response => {
                 encode_json_response(&response).map(SharedDownloadCpuResponse::Json)
@@ -7406,6 +7389,11 @@ async fn prepare_shared_plan(
     Ok(response)
 }
 
+// Request-local only. Equality covers the entire signed message, signature
+// and verifying key. Scope and wrapper proofs are checked for every node.
+type VerifiedEnvelopes =
+    HashMap<(Bytes, Vec<u8>, Vec<u8>), (ShareEnvelopeMaterialRecord, [u8; 32])>;
+
 /// Verifies a recipient's shared-node snapshot and builds its download plan;
 /// `None` while the share material for the node is still synchronizing.
 fn shared_download_plan_from_row(
@@ -7413,6 +7401,7 @@ fn shared_download_plan_from_row(
     user_id: &str,
     node_id: &str,
     download_url: Option<String>,
+    verified: &mut VerifiedEnvelopes,
 ) -> Result<Option<DownloadPlanResponse>> {
     let SharedDownloadSnapshot {
         share_id,
@@ -7449,12 +7438,23 @@ fn shared_download_plan_from_row(
         return Ok(None);
     }
     let envelope_cbor = Bytes::from(envelope.canonical_cbor);
-    let (decoded_envelope, verified_envelope_hash) = verify_share_envelope_material(
+    let key = (
         envelope_cbor.clone(),
-        &envelope.signature,
-        &envelope.sender_ed25519_public_key,
-    )
-    .map_err(error::ErrorInternalServerError)?;
+        envelope.signature.clone(),
+        envelope.sender_ed25519_public_key.clone(),
+    );
+    let (decoded_envelope, verified_envelope_hash) = match verified.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let value = verify_share_envelope_material(
+                envelope_cbor.clone(),
+                &envelope.signature,
+                &envelope.sender_ed25519_public_key,
+            )
+            .map_err(error::ErrorInternalServerError)?;
+            entry.insert(value)
+        }
+    };
     if envelope.sender_id != owner_id
         || envelope.recipient_id != user_id
         || envelope.node_id != root_node_id
@@ -7750,15 +7750,6 @@ async fn shared_download_plan(
     }
 }
 
-async fn load_shared_metadata_plan_from_row(
-    state: &AppState,
-    user: &SessionPrincipal,
-    node_id: String,
-    row: tokio_postgres::Row,
-) -> Result<MetadataPlanResponse> {
-    shared_metadata_response(prepare_shared_plan(state, user, &node_id, row, false, false).await?)
-}
-
 fn shared_metadata_response(response: SharedDownloadCpuResponse) -> Result<MetadataPlanResponse> {
     match response {
         SharedDownloadCpuResponse::Plan(plan) => Ok((*plan).into()),
@@ -8006,13 +7997,8 @@ fn requested_parent_id(parent_id: Option<&str>) -> Result<Option<&str>> {
     Ok(Some(parent_id))
 }
 
-async fn require_configured_vault(state: &AppState, user: &SessionPrincipal) -> Result<()> {
-    let configured = state
-        .db
-        .query_opt("SELECT 1 FROM user_vaults WHERE user_id = $1", &[&user.id])
-        .await
-        .map_err(crate::db::http_error)?;
-    if configured.is_none() {
+fn require_configured_vault(user: &SessionPrincipal) -> Result<()> {
+    if !user.vault_configured {
         return Err(error::ErrorPreconditionFailed(
             "configure and unlock the encrypted vault first",
         ));
@@ -9198,7 +9184,7 @@ mod tests {
         assert!(OWNED_METADATA_PLANS_QUERY.contains("unnest($1::text[]) WITH ORDINALITY"));
         assert!(!OWNED_METADATA_PLANS_QUERY.contains("WITH RECURSIVE"));
         assert!(OWNED_METADATA_PLANS_QUERY.contains("ORDER BY requested.ordinal"));
-        assert!(OWNED_METADATA_WRAPPERS_QUERY.contains("wrappers.node_id = ANY($1)"));
+        assert!(OWNED_METADATA_PLANS_QUERY.contains("w.record_version = heads.record_version"));
         assert!(!OWNED_METADATA_PLANS_QUERY.contains("object_key"));
         assert!(OWNED_METADATA_PLANS_QUERY.contains("vault_object_generations"));
         assert!(OWNED_SHARE_PREPARATION_PLANS_QUERY.contains("files.owner_id = $2"));
@@ -9214,18 +9200,11 @@ mod tests {
         );
         assert!(handler.contains("MAX_METADATA_PLAN_REQUEST_NODES"));
         assert!(handler.contains("metadata_paging::load_page"));
-        assert!(handler.contains("SHARED_METADATA_PLAN_CONCURRENCY"));
-        assert!(handler.contains("load_shared_metadata_plan_from_row"));
+        assert!(handler.contains("run_metadata_decode("));
+        assert!(handler.contains("shared_download_plan_from_row("));
         assert!(handler.contains("metadata_paging::encode_page"));
-        let shared_metadata = source_between(
-            production,
-            "async fn load_shared_metadata_plan_from_row(",
-            "fn shared_download_snapshot_from_row(",
-        );
-        assert!(
-            shared_metadata
-                .contains("prepare_shared_plan(state, user, &node_id, row, false, false)")
-        );
+        assert!(handler.contains("let mut verified = VerifiedEnvelopes::new()"));
+        assert!(!handler.contains("sign_download_urls("));
         assert!(production.contains("MAX_METADATA_PLAN_RESPONSE_BYTES: usize = 8 * 1024 * 1024"));
     }
 
@@ -9702,7 +9681,7 @@ mod tests {
             unlock,
             &[
                 "release_request_connection",
-                "run_publication_decode",
+                "run_metadata_decode",
                 "encode_json_response",
             ],
         );
@@ -9747,10 +9726,10 @@ mod tests {
             "async fn sign_download_urls(",
             "fn owned_download_plan_from_row(",
         );
-        assert_eq!(signing.matches(".storage_operations").count(), 1);
+        assert_eq!(signing.matches(".url_signing").count(), 1);
         assert_markers_in_order(
             signing,
-            &[".storage_operations", "for object_key in", ".download_url("],
+            &[".url_signing", "for object_key in", ".download_url("],
         );
 
         let shared = source_between(
@@ -10217,17 +10196,9 @@ mod tests {
             .await
             .expect("owned download plan query should prepare");
         client
-            .prepare(OWNED_DOWNLOAD_WRAPPERS_QUERY)
-            .await
-            .expect("owned download wrapper query should prepare");
-        client
             .prepare(OWNED_SHARE_PREPARATION_PLANS_QUERY)
             .await
             .expect("owned share-preparation batch query should prepare");
-        client
-            .prepare(OWNED_METADATA_WRAPPERS_QUERY)
-            .await
-            .expect("owned metadata wrapper batch query should prepare");
         client
             .prepare(metadata_paging::SHARED_IDENTITY_QUERY)
             .await
@@ -10394,6 +10365,15 @@ mod tests {
         assert_eq!(shared_page.shared_rows.len(), 1);
         assert!(shared_page.owned_rows.is_empty());
         assert_eq!(shared_page.order, vec!["fil_perf_share_root"]);
+        // The batch path must hold the same grant locks as a single read.
+        contender
+            .batch_execute("SET lock_timeout = '100ms'")
+            .await
+            .unwrap();
+        let blocked = contender.execute(
+            "UPDATE vault_share_recipients SET status = 'revoked' WHERE share_id = 'shr_perf_snapshot'", &[],
+        ).await.expect_err("a concurrent revocation must wait for the batch snapshot");
+        assert_eq!(blocked.code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
         // A listing asks for the same identities under the same rules, so its
         // embedded plans authorize exactly what the metadata-plans route would.
         let listing_request =

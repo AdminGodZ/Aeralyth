@@ -107,29 +107,20 @@ fn unauthorized() -> HttpResponse {
 }
 
 pub const REALTIME_CURSOR_HEADER: &str = "x-aeralyth-realtime-cursor";
-const REALTIME_HEAD_QUERY: &str =
-    "SELECT COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint)";
-
-/// Stamps a dashboard snapshot response with the realtime head read before the
-/// handler runs, the same ordering bootstrap guarantees. The web server can
-/// then request bootstrap and the snapshot together instead of in sequence.
+/// Capture the head with the first authenticated read. The handler reuses
+/// the principal and still revalidates after any admission wait.
 pub async fn stamp_realtime_cursor<B: MessageBody + 'static>(
     request: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<B>, actix_web::Error> {
-    let cursor = match request.app_data::<web::Data<AppState>>() {
-        Some(state) => state
-            .db
-            .query_one(REALTIME_HEAD_QUERY, &[])
-            .await
-            .ok()
-            .map(|row| row.get::<_, i64>(0)),
-        None => None,
-    };
+    let state = request
+        .app_data::<web::Data<AppState>>()
+        .ok_or_else(|| actix_web::error::ErrorInternalServerError("missing application state"))?;
+    let cursor = crate::auth::require_principal(state, request.request())
+        .await?
+        .realtime_cursor;
     let mut response = next.call(request).await?;
-    if let Some(cursor) = cursor
-        && response.status().is_success()
-    {
+    if response.status().is_success() {
         response.headers_mut().insert(
             HeaderName::from_static(REALTIME_CURSOR_HEADER),
             HeaderValue::from(cursor),

@@ -18,7 +18,9 @@ pub const HOST_SESSION_COOKIE: &str = "__Host-aeralyth_session";
 pub const CSRF_FIELD: &str = "csrf_token";
 const SESSION_PRINCIPAL_QUERY: &str = "
     SELECT sessions.id AS session_id, sessions.csrf_token,
-           users.id, users.role, users.status
+           users.id, users.role, users.status,
+           EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured,
+           COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint) AS realtime_cursor
     FROM sessions
     INNER JOIN users ON users.id = sessions.user_id
     WHERE sessions.token_hash = $1
@@ -138,6 +140,7 @@ pub async fn revalidate_principal(
         previous.id != current.id
             || previous.session_id != current.session_id
             || previous.role != current.role
+            || previous.vault_configured != current.vault_configured
     }) {
         return Err(error::ErrorUnauthorized(
             "authentication changed; retry request",
@@ -153,6 +156,8 @@ pub struct SessionPrincipal {
     pub role: String,
     pub status: String,
     csrf_token: Option<String>,
+    pub vault_configured: bool,
+    pub realtime_cursor: i64,
 }
 
 impl SessionPrincipal {
@@ -342,6 +347,7 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
                 SELECT
                   sessions.id AS session_id,
                   sessions.csrf_token,
+                  COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint) AS realtime_cursor,
                   users.id,
                   users.username,
                   users.role,
@@ -504,6 +510,8 @@ fn session_principal_from_row(row: &tokio_postgres::Row) -> SessionPrincipal {
         role: row.get("role"),
         status: row.get("status"),
         csrf_token: row.get("csrf_token"),
+        vault_configured: row.get("vault_configured"),
+        realtime_cursor: row.get("realtime_cursor"),
     }
 }
 
@@ -572,8 +580,8 @@ mod tests {
             "theme_preference",
             "accent_color",
             "profile_image",
-            "user_vaults",
-            "vault_configured",
+            "private_ciphertext",
+            "password_root_ciphertext",
         ] {
             assert!(
                 !SESSION_PRINCIPAL_QUERY.contains(forbidden),
@@ -801,6 +809,8 @@ mod tests {
             role: "user".to_owned(),
             status: "active".to_owned(),
             csrf_token: Some("csrf-token".to_owned()),
+            vault_configured: true,
+            realtime_cursor: 0,
         };
 
         let first = cached_or_load_principal(&request, || async {
