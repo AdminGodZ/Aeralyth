@@ -272,14 +272,31 @@ if [[ "${AERALYTH_TEST_SKIP_SCALE:-0}" != 1 ]]; then
 # 100k mostly unexpired leaves, distributed over heterogeneous owner policies.
 # Capture actual plans and assert the two maintenance entry points use indexes.
 sql <<'SQL'
+BEGIN;
 INSERT INTO users (id, username, password_hash, role, trash_retention_minutes)
 SELECT 'usr_expiry_scale_' || n, 'expiry_scale_' || n, 'test-only', 'user', 60 + n
 FROM generate_series(1, 1000) n;
-INSERT INTO files (id, owner_id, original_name, storage_name, size_bytes, state, trashed_at)
-SELECT 'fil_expiry_scale_' || n, 'usr_expiry_scale_' || (1 + n % 1000),
-       'scale', 'expiry/scale/' || n, 1, 'trashed',
-       CASE WHEN n % 1000 = 0 THEN now() ELSE now() - interval '30 minutes' END
-FROM generate_series(1, 100000) n;
+-- Plan the per-row owner lookups against the populated tables. Load each
+-- owner in one statement so the real expiry trigger schedules it once.
+ANALYZE users, tree_operation_owners, user_file_counters, trash_expiry_owners;
+DO $$ DECLARE first_owner INTEGER; BEGIN
+  FOR first_owner IN 0..999 BY 100 LOOP
+    INSERT INTO files (id, owner_id, original_name, storage_name, size_bytes, state, trashed_at)
+    SELECT 'fil_expiry_scale_' || n, 'usr_expiry_scale_' || (1 + owner_offset),
+           'scale', 'expiry/scale/' || n, 1, 'trashed',
+           CASE WHEN owner_offset = 0 THEN now() ELSE now() - interval '30 minutes' END
+    FROM generate_series(first_owner, first_owner + 99) owner_offset
+    CROSS JOIN LATERAL generate_series(
+      CASE WHEN owner_offset = 0 THEN 1000 ELSE owner_offset END, 100000, 1000
+    ) n;
+    IF first_owner = 0 THEN ANALYZE files; END IF;
+  END LOOP;
+  IF (SELECT count(*) FROM files WHERE id ^@ 'fil_expiry_scale_') <> 100000
+     OR (SELECT count(*) FROM trash_expiry_owners
+         WHERE owner_id ^@ 'usr_expiry_scale_' AND next_due_at IS NOT NULL) <> 1000
+  THEN RAISE EXCEPTION 'incomplete expiry scale fixture'; END IF;
+END $$;
+COMMIT;
 UPDATE files SET trashed_at = now() WHERE owner_id = 'usr_expiry_scale_1';
 VACUUM (ANALYZE) files;
 ANALYZE users;

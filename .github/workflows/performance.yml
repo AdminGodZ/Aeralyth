@@ -44,7 +44,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --prefer-offline
       - run: npm run worker:build
       - run: node scripts/verify-worker-release.mjs
       - name: Verify generated worker manifest is current
@@ -58,11 +58,15 @@ jobs:
       - run: node scripts/verify-worker-release.mjs
 
   database-audit:
-    name: Isolated database and backend regression suite
+    name: Database regressions (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, indexes, progress, tree]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      COMPOSE_FILE: database/tests/audit-compose.yml
+      COMPOSE_FILE: database/tests/audit-compose.yml:database/tests/audit-ci.yml
       COMPOSE_PROJECT_NAME: aeralyth-audit-ci
       AERALYTH_TEST_CONTAINER: aeralyth-audit-db-suite-20260912
       AERALYTH_TEST_DATABASE_PORT: "55434"
@@ -75,28 +79,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+      # npm only dispatches shell, psql and Python commands. The three
+      # database tests that invoke cargo all run on the tree runner.
       - uses: dtolnay/rust-toolchain@1.98.0
+        if: matrix.shard == 'tree'
       - uses: Swatinem/rust-cache@v2
+        if: matrix.shard == 'tree'
         with:
           workspaces: backend
-      - run: npm ci
       - name: Start the separate audit PostgreSQL service
         run: docker compose up -d --wait postgres
-      - name: Run every package database regression
-        run: python3 database/tests/run_audit_suite.py
+      - name: Run package database regressions
+        run: python3 database/tests/run_audit_suite.py --shard "${{ matrix.shard }}"
       - name: Initialize a fresh current-schema database for backend regressions
+        if: matrix.shard == 'tree'
         run: |
           mkdir -p performance/results/database-audit-2026-09-12
           {
             docker compose exec -T postgres createdb -U aeralyth aeralyth_audit_backend
-            for migration in database/init/[0-9][0-9][0-9]_*.sql; do
-              docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 \
-                -U aeralyth -d aeralyth_audit_backend \
-                -f "/docker-entrypoint-initdb.d/$(basename "$migration")"
-            done
+            bash database/tests/apply_current_schema.sh aeralyth_audit_backend
           } > performance/results/database-audit-2026-09-12/backend-init.log 2>&1
       - name: Run backend unit and PostgreSQL integration regressions
+        if: matrix.shard == 'tree'
         env:
           DATABASE_URL: postgres://aeralyth:aeralyth@127.0.0.1:55434/aeralyth_audit_backend
         run: |
@@ -110,7 +114,7 @@ jobs:
             --skip measure_provider_bulk_and_browse_admission_contention \
             2>&1 | tee performance/results/database-audit-2026-09-12/backend-tests.log
       - name: Measure admission contention on the isolated runner
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: matrix.shard == 'tree' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
           DATABASE_URL: postgres://aeralyth:aeralyth@127.0.0.1:55434/aeralyth_audit_backend
           AERALYTH_ADMISSION_REPORT_DIR: ${{ github.workspace }}/performance/results/database-audit-2026-09-12/admission-contention
@@ -124,12 +128,23 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: database-audit-${{ github.sha }}
+          name: database-audit-${{ matrix.shard }}-${{ github.sha }}
           path: performance/results/database-audit-2026-09-12/
           if-no-files-found: warn
       - name: Stop and remove only the isolated audit database
         if: always()
         run: docker compose down --volumes --remove-orphans
+
+  # Retain the existing check name for branch protection. A failed or
+  # cancelled shard must never turn into a successful skipped check.
+  database-gate:
+    name: Isolated database and backend regression suite
+    needs: database-audit
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.database-audit.result }}" = success
 
   backend-and-database:
     name: Backend, migrations, and latency regressions
@@ -170,37 +185,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - run: npm ci
       - run: cargo fmt --manifest-path backend/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings
-      - run: docker compose up -d --wait postgres
+      - uses: ./.github/actions/ci-services
       - run: npm run db:migrate
       - name: Verify every migration replays safely
         run: npm run db:migrate
-      - name: Build pinned MinIO test fixture
-        run: docker build --tag aeralyth-ci-minio --file .github/fixtures/minio.Dockerfile .github/fixtures
-      - name: Start isolated S3-compatible storage
+      - name: Configure the release API for S3
         run: |
-          echo '127.0.0.1 aeralyth-s3-smoke' | sudo tee --append /etc/hosts
-          docker run --detach --name aeralyth-s3-smoke \
-            --network aeralyth_default \
-            --publish 127.0.0.1:9000:9000 \
-            -e MINIO_ROOT_USER=aeralyth-ci-access \
-            -e MINIO_ROOT_PASSWORD=aeralyth-ci-secret-key-000000000 \
-            aeralyth-ci-minio \
-            server /data --address :9000 --console-address :9001
-          for attempt in $(seq 1 60); do
-            if docker exec aeralyth-s3-smoke mc alias set \
-              local http://127.0.0.1:9000 \
-              aeralyth-ci-access aeralyth-ci-secret-key-000000000 \
-              >/dev/null 2>&1
-            then
-              break
-            fi
-            sleep 1
-          done
-          docker exec aeralyth-s3-smoke mc ready local
-          docker exec aeralyth-s3-smoke mc mb --ignore-existing local/aeralyth-ci
           cat >> "$GITHUB_ENV" <<'ENV'
           AERALYTH_STORAGE_BACKEND=s3
           AWS_ENDPOINT_URL=http://aeralyth-s3-smoke:9000
@@ -233,7 +225,7 @@ jobs:
         run: |
           taskset --cpu-list "$AERALYTH_PERF_CPU_SET" backend/target/release/aeralyth-api > backend-performance.log 2>&1 &
           echo $! > backend-performance.pid
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:18080/health >/dev/null; then
               exit 0
             fi
@@ -256,7 +248,7 @@ jobs:
           AERALYTH_PERF_OUTPUT: performance-results/release-mixed.json
         run: |
           kill "$(cat backend-performance.pid)"
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if ! kill -0 "$(cat backend-performance.pid)" 2>/dev/null; then
               break
             fi
@@ -268,14 +260,15 @@ jobs:
           fi
           taskset --cpu-list "$AERALYTH_PERF_CPU_SET" backend/target/release/aeralyth-api >> backend-performance.log 2>&1 &
           echo $! > backend-performance.pid
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:18080/health >/dev/null; then
               break
             fi
             sleep 1
           done
           curl --fail --silent --show-error http://127.0.0.1:18080/health
-          export AERALYTH_PERF_API_PID="$(cat backend-performance.pid)"
+          AERALYTH_PERF_API_PID="$(cat backend-performance.pid)"
+          export AERALYTH_PERF_API_PID
           node performance/mixed-load.mjs
           AERALYTH_PERF_FAULT_OUTPUT=performance-results/release-database-stall.json \
             node performance/mixed-load-self-test.mjs
@@ -292,7 +285,7 @@ jobs:
           AERALYTH_PERF_ENFORCE_THRESHOLDS: "0"
         run: |
           kill "$(cat backend-performance.pid)"
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if ! kill -0 "$(cat backend-performance.pid)" 2>/dev/null; then
               break
             fi
@@ -304,7 +297,8 @@ jobs:
           fi
           cargo build --locked --manifest-path backend/Cargo.toml
           binary_sha="$(sha256sum backend/target/debug/aeralyth-api | cut --delimiter=' ' --fields=1)"
-          export AERALYTH_PERF_BUILD_ID="$(git rev-parse HEAD):${binary_sha}"
+          AERALYTH_PERF_BUILD_ID="$(git rev-parse HEAD):${binary_sha}"
+          export AERALYTH_PERF_BUILD_ID
           {
             git rev-parse HEAD
             sha256sum backend/target/debug/aeralyth-api
@@ -313,14 +307,15 @@ jobs:
           } > performance-results/debug-identity.txt
           taskset --cpu-list "$AERALYTH_PERF_CPU_SET" backend/target/debug/aeralyth-api > backend-debug-performance.log 2>&1 &
           echo $! > backend-performance.pid
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:18080/health >/dev/null; then
               break
             fi
             sleep 1
           done
           curl --fail --silent --show-error http://127.0.0.1:18080/health
-          export AERALYTH_PERF_API_PID="$(cat backend-performance.pid)"
+          AERALYTH_PERF_API_PID="$(cat backend-performance.pid)"
+          export AERALYTH_PERF_API_PID
           node performance/mixed-load.mjs
       - name: Show API log on failure
         if: failure()
@@ -358,7 +353,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - uses: ./.github/actions/ci-services
+      - name: Cache the matching Chromium shell and FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/playwright-core/browsers.json') }}
+      # Always install the OS libraries and let Playwright repair partial caches.
       - name: Install headless Chromium for the page-load budgets
         run: npx playwright-core install --with-deps --only-shell chromium
       - uses: docker/setup-buildx-action@v3
@@ -370,32 +371,6 @@ jobs:
           tags: aeralyth-ci:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Start isolated PostgreSQL
-        run: docker compose up -d --wait postgres
-      - name: Build pinned MinIO test fixture
-        run: docker build --tag aeralyth-ci-minio --file .github/fixtures/minio.Dockerfile .github/fixtures
-      - name: Start isolated S3-compatible storage
-        run: |
-          echo '127.0.0.1 aeralyth-s3-smoke' | sudo tee --append /etc/hosts
-          docker run --detach --name aeralyth-s3-smoke \
-            --network aeralyth_default \
-            --publish 127.0.0.1:9000:9000 \
-            -e MINIO_ROOT_USER=aeralyth-ci-access \
-            -e MINIO_ROOT_PASSWORD=aeralyth-ci-secret-key-000000000 \
-            aeralyth-ci-minio \
-            server /data --address :9000 --console-address :9001
-          for attempt in $(seq 1 60); do
-            if docker exec aeralyth-s3-smoke mc alias set \
-              local http://127.0.0.1:9000 \
-              aeralyth-ci-access aeralyth-ci-secret-key-000000000 \
-              >/dev/null 2>&1
-            then
-              break
-            fi
-            sleep 1
-          done
-          docker exec aeralyth-s3-smoke mc ready local
-          docker exec aeralyth-s3-smoke mc mb --ignore-existing local/aeralyth-ci
       - name: Verify image-bundled migrations and production preflight
         run: |
           if docker run --rm --network aeralyth_default \
@@ -487,7 +462,7 @@ jobs:
               -e AERALYTH_SHARE_LINK_SECRET=ci-only-share-link-secret-000000000 \
               -e AERALYTH_METRICS_TOKEN=ci-only-metrics-token-0000000000000 \
               aeralyth-ci:latest
-            for attempt in $(seq 1 90); do
+            for _ in $(seq 1 90); do
               if curl --fail --silent http://127.0.0.1:18081/health >/dev/null; then
                 break
               fi
@@ -515,7 +490,8 @@ jobs:
             docker logs aeralyth-production-smoke 2>&1 | grep "127.0.0.1:${expected_api_port}"
             if test "${public_port}" = 8080; then
               image_id="$(docker image inspect aeralyth-ci:latest --format '{{.Id}}')"
-              export AERALYTH_PERF_BUILD_ID="$(git rev-parse HEAD):${image_id}"
+              AERALYTH_PERF_BUILD_ID="$(git rev-parse HEAD):${image_id}"
+              export AERALYTH_PERF_BUILD_ID
               {
                 git rev-parse HEAD
                 docker image inspect aeralyth-ci:latest --format '{{.Id}}'
