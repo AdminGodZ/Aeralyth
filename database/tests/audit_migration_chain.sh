@@ -84,7 +84,12 @@ apply_chain() {
   local migration
   for migration in "${migrations[@]}"; do
     printf 'Applying %s\n' "${migration##*/}"
-    psql_test < "${migration}"
+    case "${migration##*/}" in
+      004_repositories.sql|005_repository_metadata.sql)
+        bash scripts/legacy-repository-migration.sh "${migration}" \
+          docker exec -i "${test_container}" psql -X -q -v ON_ERROR_STOP=1 -U aeralyth -d "${test_database}" ;;
+      *) psql_test < "${migration}" ;;
+    esac
   done
 }
 assert_ledger() {
@@ -288,5 +293,6 @@ concurrent_replay database/init/042_trash_listing_order_index.sql 042-trash-list
 concurrent_replay database/init/043_inline_tree_operation_visibility.sql 043-inline-tree-operation-visibility 043
 concurrent_replay database/init/044_remove_repositories.sql 044-remove-repositories 044
 concurrent_replay database/init/045_vault_share_links.sql 045-vault-share-links 045
+concurrent_replay database/init/046_vault_write_paths.sql 046-vault-write-paths 046
 "${checksum_command[@]}" -c "${result_dir}/chain-sources.sha256"
 printf 'PASS: full migration chain audit completed at %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

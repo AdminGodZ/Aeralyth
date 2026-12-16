@@ -19,8 +19,14 @@ migration_pgoptions="${PGOPTIONS:+${PGOPTIONS} }-c client_min_messages=warning"
 
 for migration in "${migrations[@]}"; do
   echo "Applying $(basename -- "${migration}")"
-  PGOPTIONS="${migration_pgoptions}" \
-    psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 -f "${migration}"
+  case "${migration##*/}" in
+    004_repositories.sql|005_repository_metadata.sql)
+      PGOPTIONS="${migration_pgoptions}" bash "${project_root}/scripts/legacy-repository-migration.sh" "${migration}" \
+        psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 ;;
+    *)
+      PGOPTIONS="${migration_pgoptions}" \
+        psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 -f "${migration}" ;;
+  esac
 done
 
 if [[ -n "${AERALYTH_BOOTSTRAP_ADMIN_PASSWORD:-}" ]]; then
