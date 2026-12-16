@@ -76,6 +76,7 @@ export class InlineUploadLane {
     private readonly options: {
       csrfToken: string;
       signal: AbortSignal;
+      singleFile?: boolean;
       maxRequests(): number;
       publish?: typeof publishVaultInlineUploads;
       now?: () => number;
@@ -137,7 +138,11 @@ export class InlineUploadLane {
         this.queue.length >= INLINE_BATCH_MAX_FILES ||
         this.queuedBytes >= this.targetBytes;
       const waited = this.now() - this.queuedSince;
-      if (!full && waited < INLINE_BATCH_LINGER_MS) {
+      if (
+        !this.options.singleFile &&
+        !full &&
+        waited < INLINE_BATCH_LINGER_MS
+      ) {
         this.lingerTimer ??= setTimeout(() => {
           this.lingerTimer = undefined;
           this.schedule();

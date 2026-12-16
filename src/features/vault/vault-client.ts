@@ -322,6 +322,13 @@ export class VaultCryptoClient {
     ).result;
   }
 
+  async encryptInline(input: VaultEncryptionInput, plaintext: ArrayBuffer) {
+    return expectResult(
+      await this.send({ type: "encryptInline", input, plaintext }, [plaintext]),
+      "encryptInline",
+    ).result;
+  }
+
   async encryptChunk(
     sessionId: string,
     chunkIndex: number,
@@ -701,6 +708,17 @@ function isExpectedResult(
         typeof result.sessionId === "string" &&
         typeof result.nodeId === "string" &&
         Number.isSafeInteger(result.chunkCount)
+      );
+    case "encryptInline":
+      return (
+        isObject(result) &&
+        typeof result.sessionId === "string" &&
+        result.ciphertext instanceof ArrayBuffer &&
+        isObject(result.complete) &&
+        typeof result.complete.nodeId === "string" &&
+        result.complete.chunkCount === 1 &&
+        result.complete.ciphertextLength === result.ciphertext.byteLength &&
+        isObject(result.complete.record)
       );
     case "encryptChunk":
       return (

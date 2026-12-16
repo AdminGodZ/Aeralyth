@@ -1413,13 +1413,12 @@ function useUploadPanelController({
       throw new Error("Wait for the current upload to finish.");
     }
     const controller = new AbortController();
-    if (parentFolderId) {
-      await vault.openNode(parentFolderId);
-    }
-    const siblings = await loadUploadTreeChildren(
-      parentFolderId ?? null,
-      controller.signal,
-    );
+    const [siblings] = await Promise.all([
+      loadUploadTreeChildren(parentFolderId ?? null, controller.signal),
+      parentFolderId
+        ? vault.openNode(parentFolderId, undefined, controller.signal)
+        : undefined,
+    ]);
     const conflict = getSiblingConflict(
       name,
       siblings.map((entry) => entry.name),

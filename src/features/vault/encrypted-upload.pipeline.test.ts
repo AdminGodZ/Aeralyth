@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeInlineEncryption } from "@/features/vault/fake-inline-encryption";
 
 import {
   createFakeXhr,
@@ -745,18 +746,22 @@ describe("encrypted upload scheduling", () => {
         contentLength: 8,
       })),
     }));
+    const siblingStarted = Promise.withResolvers<void>();
     const activeBodies: Uint8Array[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url, init) => {
-        if (String(url).endsWith("part-1"))
+        if (String(url).endsWith("part-1")) {
+          await siblingStarted.promise;
           return new Response(null, { status: 400 });
+        }
         const body = new Uint8Array(
           init.body.buffer,
           init.body.byteOffset,
           init.body.byteLength,
         );
         activeBodies.push(body);
+        siblingStarted.resolve();
         return new Promise<Response>((_resolve, reject) => {
           const abort = () => {
             expect(body.every((byte) => byte === 7)).toBe(true);
@@ -936,6 +941,7 @@ function createCryptoClient(
 ): VaultCryptoClient {
   const lengths = new Map<string, number>();
   return {
+    encryptInline: fakeInlineEncryption,
     async startEncryption(input: VaultEncryptionInput) {
       const length = ciphertextLength(input.name);
       const sessionId = `session-${input.name}`;

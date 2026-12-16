@@ -14,8 +14,11 @@ describe("vault worker session ordering", () => {
 
     expect(dispatch).toBeTruthy();
     expect(
-      dispatch?.match(/sessionOperations\.run\(request\.sessionId/g),
-    ).toHaveLength(6);
+      dispatch?.match(/sessionOperations\.run\(\s*request\.sessionId/g),
+    ).toHaveLength(4);
+    expect(
+      dispatch?.match(/sessionOperations\.runChunk\(\s*request\.sessionId/g),
+    ).toHaveLength(2);
     for (const operation of [
       "encryptChunk",
       "finalizeEncryption",
