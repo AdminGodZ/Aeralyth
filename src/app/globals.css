@@ -278,10 +278,8 @@ body:has(.dashboard-frame) {
   --login-panel: rgb(14 14 14 / 82%);
 }
 
-/* The sign-in panel: dark glass inside a ring of cells that light travels round. */
 .login-card {
   --login-ember: #ff4416;
-  --login-ember-hot: #ff9a66;
   position: relative;
   display: flex;
   width: 100%;
@@ -289,65 +287,34 @@ body:has(.dashboard-frame) {
   justify-content: center;
   border-radius: 1.75rem;
   background:
-    radial-gradient(
-      120% 60% at 50% 0%,
-      rgb(255 255 255 / 4.5%),
-      transparent 60%
-    ),
-    rgb(9 9 9 / 80%);
+    linear-gradient(155deg, rgb(255 217 196 / 5%), transparent 45%),
+    rgb(10 10 10 / 88%);
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 6%),
-    inset 0 0 0 1px rgb(255 255 255 / 4%),
-    0 30px 80px -20px rgb(0 0 0 / 80%),
-    0 40px 110px -40px color-mix(in srgb, var(--login-ember) 55%, transparent);
+    0 25px 80px -20px rgb(0 0 0 / 80%),
+    0 36px 110px -50px color-mix(in srgb, var(--login-ember) 32%, transparent);
   backdrop-filter: blur(22px) saturate(1.2);
   animation: login-card-in 900ms cubic-bezier(0.2, 0.8, 0.2, 1) 250ms both;
 }
 
-.login-card-frame {
+/* Keep the reflection on the outer edge without tinting the glass underneath. */
+.login-card::before {
+  content: "";
   position: absolute;
   inset: 0;
-  overflow: visible;
   pointer-events: none;
-  animation: login-frame-in 1200ms ease 700ms both;
-}
-
-.login-card-cells {
-  fill: none;
-  stroke: var(--login-ember);
-  stroke-width: 3;
-  stroke-linecap: square;
-}
-
-.login-card-cells-idle {
-  stroke: rgb(255 255 255 / 13%);
-}
-
-.login-card-cells-mask {
-  stroke: #fff;
-}
-
-.login-card-comet {
-  fill: none;
-  stroke: var(--login-ember-hot);
-  stroke-width: 5;
-  animation: login-comet linear infinite;
-}
-
-/* Cells near the pointer warm up. */
-.login-card-spotlight {
-  opacity: 0;
-  mask-image: radial-gradient(
-    9rem circle at var(--pointer-x, 50%) var(--pointer-y, 0%),
-    #000,
-    transparent
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    145deg,
+    rgb(255 202 172 / 36%),
+    rgb(255 255 255 / 10%) 32%,
+    rgb(255 255 255 / 7%) 74%,
+    rgb(255 255 255 / 13%)
   );
-  transition: opacity 300ms ease;
-  animation: none;
-}
-
-.login-card:hover .login-card-spotlight {
-  opacity: 1;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
 }
 
 .login-card h2,
@@ -395,15 +362,6 @@ body:has(.dashboard-frame) {
   }
 }
 
-@keyframes login-frame-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 @keyframes login-rise {
   from {
     opacity: 0;
@@ -412,15 +370,6 @@ body:has(.dashboard-frame) {
   to {
     opacity: 1;
     transform: none;
-  }
-}
-
-@keyframes login-comet {
-  from {
-    stroke-dashoffset: 1;
-  }
-  to {
-    stroke-dashoffset: 0;
   }
 }
 
@@ -1033,15 +982,10 @@ body:has(.dashboard-frame) {
   .ghost-mascot-shadow,
   .ghost-loader-dots span,
   .login-card,
-  .login-card-frame,
   .login-card h2,
   .login-card h2 + p,
   .login-card form > * {
     animation: none;
-  }
-
-  .login-card-comet {
-    display: none;
   }
 
   .ghost-mascot-streaks rect {
