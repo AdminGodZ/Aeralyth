@@ -4,9 +4,6 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 
-/** Both names the API gives its session cookie; see backend/src/auth.rs. */
-const SESSION_COOKIES = ["__Host-aeralyth_session", "aeralyth_session"];
-
 export function proxy(request: NextRequest) {
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
   const isDevelopment = process.env.NODE_ENV === "development";
@@ -47,17 +44,7 @@ export function proxy(request: NextRequest) {
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", contentSecurityPolicy);
 
-  // Without a session the bare domain can only end at the sign-in page. Render
-  // it in place: the redirect there costs a server render and a round trip. A
-  // cookie of either name, valid or not, takes the usual path.
-  const signedOutHome =
-    request.nextUrl.pathname === "/" &&
-    !SESSION_COOKIES.some((name) => request.cookies.has(name));
-  const response = signedOutHome
-    ? NextResponse.rewrite(new URL("/login", request.url), {
-        request: { headers: requestHeaders },
-      })
-    : NextResponse.next({ request: { headers: requestHeaders } });
+  const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", contentSecurityPolicy);
   response.headers.set("Referrer-Policy", "no-referrer");
   response.headers.set("X-Content-Type-Options", "nosniff");

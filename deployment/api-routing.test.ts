@@ -37,9 +37,19 @@ describe("API ingress routing", () => {
     expect(await nextConfig.rewrites?.()).toMatchObject({ afterFiles: [] });
   });
 
-  it("serves the bare domain as the files view without a redirect", async () => {
+  it("serves the bare domain in place, as sign-in without a session", async () => {
     expect(await nextConfig.rewrites?.()).toMatchObject({
-      beforeFiles: [{ source: "/", destination: "/files" }],
+      beforeFiles: [
+        {
+          source: "/",
+          missing: [
+            { type: "cookie", key: "__Host-aeralyth_session" },
+            { type: "cookie", key: "aeralyth_session" },
+          ],
+          destination: "/login",
+        },
+        { source: "/", destination: "/files" },
+      ],
     });
   });
 

@@ -50,7 +50,22 @@ const nextConfig: NextConfig = {
     return {
       // The bare domain shows the files view directly. A redirect to /files
       // would cost every visit that starts there a second document request.
-      beforeFiles: [{ source: "/", destination: "/files" }],
+      // Without a session that ends at the sign-in page, so render it in place:
+      // the redirect there costs a server render and a round trip. A cookie of
+      // either name the API uses, valid or not, takes the usual path. This is
+      // not done in proxy.ts: behind a TLS proxy, Next takes a rewrite there
+      // for another server and calls itself over HTTPS.
+      beforeFiles: [
+        {
+          source: "/",
+          missing: [
+            { type: "cookie", key: "__Host-aeralyth_session" },
+            { type: "cookie", key: "aeralyth_session" },
+          ],
+          destination: "/login",
+        },
+        { source: "/", destination: "/files" },
+      ],
       afterFiles: nextApiRewrites(process.env),
       fallback: [],
     };

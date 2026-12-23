@@ -471,6 +471,15 @@ jobs:
             curl --fail --silent --show-error http://127.0.0.1:18081/health | grep '"service":"aeralyth-api"'
             curl --fail --silent --show-error http://127.0.0.1:18081/api/health | grep '"service":"aeralyth-api"'
             curl --fail --silent --show-error http://127.0.0.1:18081/login | grep 'Welcome back'
+            curl --fail --silent --show-error http://127.0.0.1:18081/ | grep 'Welcome back'
+            # Behind the public edge every request reaches Next marked as HTTPS,
+            # which changes how it resolves its own address.
+            docker exec aeralyth-production-smoke node -e '
+              fetch("http://127.0.0.1:3000/", { headers: { "x-forwarded-proto": "https" } })
+                .then(async (page) => {
+                  if (page.status !== 200 || !(await page.text()).includes("Welcome back"))
+                    throw new Error(`The bare domain answered ${page.status} behind HTTPS`);
+                })'
             vault_worker_path="$(grep --after-context=1 'VAULT_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"
             zip_worker_path="$(grep --after-context=1 'FOLDER_ZIP_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"
             checksum_worker_path="$(grep --after-context=1 'UPLOAD_CHECKSUM_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"

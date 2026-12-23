@@ -49,39 +49,3 @@ describe("content security policy", () => {
     expect(response.headers.get("X-Frame-Options")).toBe("DENY");
   });
 });
-
-describe("the bare domain", () => {
-  const visit = (pathname: string, cookie?: string) =>
-    proxy(
-      new NextRequest(`https://files.example.com${pathname}`, {
-        headers: cookie ? { cookie } : {},
-      }),
-    );
-
-  it("renders the sign-in page in place without a session cookie", () => {
-    const response = visit("/", "theme=dark");
-
-    expect(response.headers.get("x-middleware-rewrite")).toBe(
-      "https://files.example.com/login",
-    );
-    expect(response.headers.get("location")).toBeNull();
-    expect(response.headers.get("Content-Security-Policy")).toContain(
-      "default-src 'self'",
-    );
-    expect(response.headers.get("X-Frame-Options")).toBe("DENY");
-  });
-
-  it("leaves any session cookie, and every other page, to the page itself", () => {
-    for (const [pathname, cookie] of [
-      ["/", "__Host-aeralyth_session=anything"],
-      ["/", "aeralyth_session=anything"],
-      ["/files", undefined],
-      ["/login", undefined],
-    ] as const) {
-      expect(
-        visit(pathname, cookie).headers.get("x-middleware-rewrite"),
-        `${pathname} ${cookie}`,
-      ).toBeNull();
-    }
-  });
-});
