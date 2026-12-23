@@ -481,6 +481,8 @@ export class VaultOperations {
     ResolvedNode & {
       kind: "text" | "image" | "binary";
       text?: string;
+      /** The text stands in "�" for bytes that are not UTF-8. */
+      lossy?: boolean;
       base64?: string;
       truncated: boolean;
     }
@@ -519,7 +521,13 @@ export class VaultOperations {
     }
     const text = decodeText(bytes);
     if (text === null) return { ...described, kind: "binary", truncated };
-    return { ...described, kind: "text", text, truncated };
+    return {
+      ...described,
+      kind: "text",
+      text,
+      lossy: !isUtf8(bytes),
+      truncated,
+    };
   }
 
   /** Downloads a file, or a folder with everything in it, to this machine. */
@@ -1461,10 +1469,10 @@ export class VaultOperations {
     );
     // It may have grown since the listing; never write back a cut-off text.
     if (bytes.length < size) throw new Error(tooLarge);
-    const original = decodeText(bytes);
-    if (original === null) {
-      throw new Error(`${manifest.name} is not a text file.`);
-    }
+    const { byteOrderMark, text: original } = decodeEditableText(
+      bytes,
+      manifest.name,
+    );
     const { text: edited, replacements } = applyTextEdits(original, edits);
     const updated = `${prepend ?? ""}${edited}${append ?? ""}`;
     const parent = await this.session.list(connection, {
@@ -1482,7 +1490,7 @@ export class VaultOperations {
     if (!current || current.record?.hash !== plan.recordHash) {
       throw new Error(changed);
     }
-    const content = Buffer.from(updated, "utf8");
+    const content = Buffer.from(`${byteOrderMark}${updated}`, "utf8");
     const file = new File([content], manifest.name, {
       type: manifest.mimeType || guessMimeType(manifest.name),
       lastModified: Date.now(),
@@ -2010,4 +2018,42 @@ export function decodeText(bytes: Uint8Array): string | null {
   let replaced = 0;
   for (const character of text) if (character === "�") replaced += 1;
   return replaced > Math.max(8, text.length / 50) ? null : text;
+}
+
+/** Whether text is UTF-8, up to a last character that may be cut in half. */
+export function isUtf8(bytes: Uint8Array): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decodes a file whose text is written back afterwards. An edit encodes the
+ * whole file again, so bytes that are not UTF-8 are refused: decodeText shows
+ * them as "�", and saving that would replace the original characters for good.
+ */
+export function decodeEditableText(
+  bytes: Uint8Array,
+  name: string,
+): { byteOrderMark: string; text: string } {
+  if (bytes.subarray(0, 8192).includes(0)) {
+    throw new Error(`${name} is not a text file.`);
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    throw new Error(
+      decodeText(bytes) === null
+        ? `${name} is not a text file.`
+        : `${name} is not saved as UTF-8, so editing it here would damage its special characters. Nothing was changed. Download it, edit it in its own encoding and upload it instead.`,
+    );
+  }
+  const byteOrderMark = decoded.startsWith("\uFEFF") ? "\uFEFF" : "";
+  return { byteOrderMark, text: decoded.slice(byteOrderMark.length) };
 }

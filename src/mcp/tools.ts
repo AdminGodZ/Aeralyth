@@ -196,7 +196,10 @@ export function createFileTools(
             const note = file.truncated
               ? `\n\n[Cut after ${formatBytes(maxBytes)} of ${formatBytes(file.size)}. Raise max_bytes to read more.]`
               : "";
-            return text(`${label}\n\n${file.text}${note}`);
+            const lossy = file.lossy
+              ? "\n[Not saved as UTF-8: “�” stands for characters that could not be read. Writing this text back to the file would lose them.]"
+              : "";
+            return text(`${label}${lossy}\n\n${file.text}${note}`);
           },
           { repeatable: true },
         ),
@@ -849,7 +852,7 @@ export function createFileTools(
     {
       name: "edit_file",
       title: "Edit text file",
-      description: `Change a text file in place without sending all of it: each edit replaces old_text (which must occur exactly once, unless replace_all) with new_text, in order; prepend and append add text at the start or end. Saved as a new version. Files up to ${MAX_EDIT_BYTES / 1024 / 1024} MB.`,
+      description: `Change a UTF-8 text file in place without sending all of it: each edit replaces old_text (which must occur exactly once, unless replace_all) with new_text, in order; prepend and append add text at the start or end. Saved as a new version. Files up to ${MAX_EDIT_BYTES / 1024 / 1024} MB.`,
       inputSchema: {
         type: "object",
         properties: {

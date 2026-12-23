@@ -2035,11 +2035,8 @@ struct StagedUpload {
     content_url: Option<UploadUrlResponse>,
 }
 
-/// Reserves capacity for one encrypted generation and stages its storage
-/// target, or resumes the pending upload of that same generation. With a
-/// checksum, a new single-object upload is bound to it and its PUT is signed.
-/// An upload keeps its generation for good, so a request that lost the race for
-/// one finds it taken even after the winner published.
+/// A published upload keeps its generation for good, so a request that lost the
+/// race for one finds it taken.
 fn upload_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
     let generation_taken = failure.as_db_error().is_some_and(|failure| {
         *failure.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION
@@ -2054,6 +2051,15 @@ fn upload_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
     }
 }
 
+/// Reserves capacity for one encrypted generation and stages its storage
+/// target, or resumes the pending upload of that same generation. With a
+/// checksum, a new single-object upload is bound to it and its PUT is signed.
+///
+/// Another unfinished upload of the same node gives way to the new one. The
+/// server cannot tell a transfer that still runs from one whose tab was closed
+/// or whose cancellation got lost, and refusing would block the file until that
+/// upload expires. Only one of them can publish, and the one that gave way
+/// fails with a conflict.
 async fn stage_vault_upload(
     state: &AppState,
     request: &HttpRequest,
@@ -2165,7 +2171,8 @@ async fn stage_vault_upload(
         .map_err(error::ErrorInternalServerError)?;
     let upload_lock_key = format!("vault-upload:{}:{}", user.id, body.node_id);
     let recheck = SessionRecheck::new(state, request, user)?;
-    let [_, session, parent, existing_node, resumed, competing_upload] = pipeline(
+    // Uploads are locked before their node, in the order a publication takes.
+    let [_, session, parent, resumed, unfinished, existing_node] = pipeline(
         &transaction,
         [
             statement("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -2179,16 +2186,6 @@ async fn stage_vault_upload(
                 ",
             )
             .bind(&parent_id)
-            .bind(&user.id),
-            statement(
-                "
-                    SELECT entry_type, size_bytes, e2ee_state
-                    FROM visible_files AS files
-                    WHERE id = $1 AND owner_id = $2 AND state = 'active'
-                    FOR UPDATE
-                ",
-            )
-            .bind(&body.node_id)
             .bind(&user.id),
             statement(
                 "
@@ -2210,14 +2207,27 @@ async fn stage_vault_upload(
             .bind(&generation_id),
             statement(
                 "
-                    SELECT id FROM vault_uploads
+                    SELECT id, status FROM vault_uploads
                     WHERE owner_id = $1 AND node_id = $2
-                      AND status IN ('initializing', 'pending', 'completing', 'aborting')
-                    LIMIT 1
+                      AND (status IN ('initializing', 'pending', 'completing')
+                        OR (status = 'aborting' AND $3))
+                    ORDER BY id
+                    FOR UPDATE
                 ",
             )
             .bind(&user.id)
-            .bind(&body.node_id),
+            .bind(&body.node_id)
+            .bind(body.migration),
+            statement(
+                "
+                    SELECT entry_type, size_bytes, e2ee_state
+                    FROM visible_files AS files
+                    WHERE id = $1 AND owner_id = $2 AND state = 'active'
+                    FOR UPDATE
+                ",
+            )
+            .bind(&body.node_id)
+            .bind(&user.id),
         ],
     )
     .await
@@ -2254,10 +2264,31 @@ async fn stage_vault_upload(
             content_url: None,
         });
     }
-    if competing_upload.first().is_some() {
+    // A migration claim cleans up its own uploads, and an upload whose object
+    // is being assembled is about to publish.
+    if unfinished
+        .rows
+        .iter()
+        .any(|upload| body.migration || upload.get::<_, String>("status") == "completing")
+    {
         return Err(error::ErrorConflict(
             "another encrypted generation is already uploading",
         ));
+    }
+    let superseded = unfinished
+        .rows
+        .iter()
+        .map(|upload| upload.get::<_, String>("id"))
+        .collect::<Vec<_>>();
+    if !superseded.is_empty() {
+        // This also returns their reservation before the new one is made.
+        execute_cached(
+            &transaction,
+            ABORT_VAULT_UPLOADS_QUERY,
+            &[&superseded, &user.id],
+        )
+        .await
+        .map_err(error::ErrorInternalServerError)?;
     }
     let replacement_credit = existing_node
         .filter(|node| node.get::<_, String>("entry_type") == "file")
@@ -3473,46 +3504,49 @@ pub async fn abort_upload(
     Ok(HttpResponse::Accepted().finish())
 }
 
-/// Aborts an unpublished upload and schedules its staged object for deletion.
+/// Aborts unpublished uploads and schedules their staged objects for deletion.
+/// A single object may still be written until its signed PUT expires.
+const ABORT_VAULT_UPLOADS_QUERY: &str = "
+    WITH transitioned AS (
+      UPDATE vault_uploads
+      SET status = 'aborted', expires_at = now()
+      WHERE id = ANY($1::text[])
+        AND owner_id = $2
+        AND status IN ('initializing', 'pending', 'completing', 'aborting')
+      RETURNING object_key, multipart_upload_id, upload_mode, write_expires_at
+    )
+    INSERT INTO storage_deletion_jobs (
+      object_key,
+      multipart_upload_id,
+      available_at
+    )
+    SELECT
+      object_key,
+      multipart_upload_id,
+      CASE
+        WHEN upload_mode = 'single'
+          THEN GREATEST(COALESCE(write_expires_at, now()), now())
+        ELSE now()
+      END
+    FROM transitioned
+    WHERE object_key IS NOT NULL
+    ON CONFLICT (object_key) DO UPDATE SET
+      multipart_upload_id = COALESCE(
+        EXCLUDED.multipart_upload_id,
+        storage_deletion_jobs.multipart_upload_id
+      ),
+      available_at = GREATEST(
+        storage_deletion_jobs.available_at,
+        EXCLUDED.available_at
+      )
+";
+
 async fn abort_vault_upload_row(state: &AppState, owner_id: &str, upload_id: &str) -> Result<()> {
     state
         .db
         .execute(
-            "
-                WITH transitioned AS (
-                  UPDATE vault_uploads
-                  SET status = 'aborted', expires_at = now()
-                  WHERE id = $1
-                    AND owner_id = $2
-                    AND status IN ('initializing', 'pending', 'completing', 'aborting')
-                  RETURNING object_key, multipart_upload_id, upload_mode, write_expires_at
-                )
-                INSERT INTO storage_deletion_jobs (
-                  object_key,
-                  multipart_upload_id,
-                  available_at
-                )
-                SELECT
-                  object_key,
-                  multipart_upload_id,
-                  CASE
-                    WHEN upload_mode = 'single'
-                      THEN GREATEST(COALESCE(write_expires_at, now()), now())
-                    ELSE now()
-                  END
-                FROM transitioned
-                WHERE object_key IS NOT NULL
-                ON CONFLICT (object_key) DO UPDATE SET
-                  multipart_upload_id = COALESCE(
-                    EXCLUDED.multipart_upload_id,
-                    storage_deletion_jobs.multipart_upload_id
-                  ),
-                  available_at = GREATEST(
-                    storage_deletion_jobs.available_at,
-                    EXCLUDED.available_at
-                  )
-            ",
-            &[&upload_id, &owner_id],
+            ABORT_VAULT_UPLOADS_QUERY,
+            &[&[upload_id].as_slice(), &owner_id],
         )
         .await
         .map_err(crate::db::http_error)?;

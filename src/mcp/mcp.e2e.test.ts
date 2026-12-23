@@ -31,7 +31,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ONE_PASSWORD_AUTH_VERSION } from "@/features/auth/account-password";
 import { getAccountAuthInfo, loginAccount } from "@/features/auth/auth-api";
 import { toBase64Url } from "@/features/vault/protocol";
-import { setupVault } from "@/features/vault/vault-api";
+import {
+  abortVaultUpload,
+  getVaultContentUrl,
+  initVaultUpload,
+  setupVault,
+} from "@/features/vault/vault-api";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 import { createApiFetch } from "@/mcp/api-fetch";
 import { startNodeVaultWorker } from "@/mcp/node-worker-port";
@@ -524,9 +529,33 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
           append: "tail\n",
         }),
       ).toMatch(/^Edited \/Docs\/plan\.md: 1 replacement/);
-      expect(await mcp.text("read_file", { path: "/Docs/plan.md" })).toContain(
-        "line one\nDONE: shipped\nTODO: test it\ntail\n",
-      );
+      const plan = await mcp.text("read_file", { path: "/Docs/plan.md" });
+      expect(plan).toContain("line one\nDONE: shipped\nTODO: test it\ntail\n");
+      expect(plan).not.toContain("UTF-8");
+
+      // "Müller" as Windows-1252, which an edit must not turn into "M�ller".
+      const windows1252 = Buffer.from([0x4d, 0xfc, 0x6c, 0x6c, 0x65, 0x72]);
+      await mcp.text("write_file", {
+        path: "/Legacy/names.txt",
+        content: windows1252.toString("base64"),
+        encoding: "base64",
+      });
+      expect(
+        await mcp.text("read_file", { path: "/Legacy/names.txt" }),
+      ).toContain("[Not saved as UTF-8:");
+      expect(
+        await mcp.failure("edit_file", {
+          path: "/Legacy/names.txt",
+          append: "\nMeier",
+        }),
+      ).toContain("names.txt is not saved as UTF-8");
+      const kept = path.join(scratch, "names.txt");
+      await mcp.text("download_file", {
+        path: "/Legacy/names.txt",
+        destination: kept,
+      });
+      expect(await readFile(kept)).toEqual(windows1252);
+      await mcp.text("delete_permanently", { path: "/Legacy" });
 
       const grep = await mcp.text("grep", { pattern: "shipped" });
       expect(grep).toContain("/Docs/plan.md:2: DONE: shipped");
@@ -773,6 +802,70 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
     } finally {
       other.child.stdin?.end();
       other.child.kill();
+    }
+  }, 300_000);
+
+  it("replaces a file whose last replacement was never finished", async () => {
+    const api = createApiFetch({
+      origin: ORIGIN as string,
+      userAgent: "aeralyth-mcp-e2e",
+    });
+    vi.stubGlobal("fetch", api.fetch);
+    const client = new VaultCryptoClient(undefined, () =>
+      startNodeVaultWorker(
+        pathToFileURL(path.join(BUILD, "aeralyth-vault-worker.mjs")),
+      ),
+    );
+    try {
+      const { csrfToken } = (await signIn(client, username, password)).login;
+      const file = "/retried.txt";
+      await mcp.text("write_file", { path: file, content: "version 1" });
+      const nodeId = idIn(
+        await mcp.text("list_folder", { path: "/" }),
+        "retried.txt",
+      );
+      const start = (generationNumber: number, large = false) =>
+        initVaultUpload(csrfToken, {
+          nodeId,
+          parentId: null,
+          entryType: "file",
+          generationNumber,
+          generationId: toBase64Url(new Uint8Array(randomBytes(16))),
+          ciphertextLength: large ? 32 * 1024 * 1024 + 8_192 + 9 * 16 : 4_112,
+          chunkCount: large ? 9 : 1,
+        });
+      const replace = async (version: number) => {
+        await mcp.text("write_file", {
+          path: file,
+          content: `version ${version}`,
+          overwrite: true,
+        });
+        expect(await mcp.text("read_file", { path: file })).toContain(
+          `version ${version}`,
+        );
+      };
+
+      const canceled = await start(2);
+      await abortVaultUpload(csrfToken, canceled.uploadId);
+      await replace(2);
+
+      // The browser went away: the upload stays open and nobody cancels it.
+      const abandoned = await start(3);
+      await replace(3);
+      await expect(
+        getVaultContentUrl(
+          csrfToken,
+          abandoned.uploadId,
+          Buffer.alloc(32).toString("base64"),
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+
+      expect((await start(4, true)).mode).toBe("multipart");
+      await replace(4);
+      await mcp.text("delete_permanently", { path: file });
+    } finally {
+      await client.close();
+      vi.unstubAllGlobals();
     }
   }, 300_000);
 

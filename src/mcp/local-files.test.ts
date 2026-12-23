@@ -17,7 +17,13 @@ import {
   localNameFor,
   writeStreamAtomically,
 } from "@/mcp/local-files";
-import { decodeText, joinVaultPath, splitVaultPath } from "@/mcp/operations";
+import {
+  decodeEditableText,
+  decodeText,
+  isUtf8,
+  joinVaultPath,
+  splitVaultPath,
+} from "@/mcp/operations";
 
 let directory: string;
 
@@ -70,6 +76,59 @@ describe("decodeText", () => {
   it("treats NUL bytes and mostly invalid UTF-8 as binary", () => {
     expect(decodeText(new Uint8Array([0x25, 0x50, 0x00, 0x01]))).toBeNull();
     expect(decodeText(new Uint8Array(200).fill(0xff))).toBeNull();
+  });
+});
+
+describe("decodeEditableText", () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+
+  it("gives back text that saves as the same bytes", () => {
+    for (const text of [
+      "grüß 👋\r\n",
+      "",
+      "a real \uFFFD stays",
+      "\uFFFD".repeat(50),
+    ]) {
+      expect(decodeEditableText(encode(text), "a.txt")).toEqual({
+        byteOrderMark: "",
+        text,
+      });
+    }
+  });
+
+  it("keeps a byte order mark apart from the text", () => {
+    const { byteOrderMark, text } = decodeEditableText(
+      encode("\uFEFFName;Größe"),
+      "a.csv",
+    );
+    expect(text).toBe("Name;Größe");
+    expect(encode(byteOrderMark + text)).toEqual(encode("\uFEFFName;Größe"));
+  });
+
+  it("refuses text in another encoding, which reading still shows", () => {
+    const windows1252 = new Uint8Array([0x4d, 0xfc, 0x6c, 0x6c, 0x65, 0x72]);
+    expect(decodeText(windows1252)).toBe("M\uFFFDller");
+    expect(() => decodeEditableText(windows1252, "Kunden.csv")).toThrow(
+      /^Kunden\.csv is not saved as UTF-8/,
+    );
+    // Reading holds a cut-off character back; an edit would drop it.
+    const cut = encode("grüß").subarray(0, -1);
+    expect(isUtf8(windows1252)).toBe(false);
+    expect(isUtf8(cut)).toBe(true);
+    expect(() => decodeEditableText(cut, "a.txt")).toThrow(
+      /not saved as UTF-8/,
+    );
+  });
+
+  it("refuses binary files", () => {
+    for (const bytes of [
+      new Uint8Array([0x25, 0x50, 0x00, 0x01]),
+      new Uint8Array(200).fill(0xff),
+    ]) {
+      expect(() => decodeEditableText(bytes, "a.bin")).toThrow(
+        "a.bin is not a text file.",
+      );
+    }
   });
 });
 

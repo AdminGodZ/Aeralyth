@@ -44,6 +44,7 @@ describe.each([
   ["045_vault_share_links.sql", "045-vault-share-links"],
   ["046_vault_write_paths.sql", "046-vault-write-paths"],
   ["048_realtime_dispatch_plans.sql", "048-realtime-dispatch-plans"],
+  ["049_retry_unfinished_uploads.sql", "049-retry-unfinished-uploads"],
 ])("%s", (fileName, version) => {
   const migration = readFileSync(resolve(migrationRoot, fileName), "utf8");
 

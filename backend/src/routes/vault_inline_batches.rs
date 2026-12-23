@@ -256,7 +256,7 @@ async fn reserve_planned_uploads(
     let mut reservation_bytes = Vec::with_capacity(planned.len());
     for (index, upload) in planned {
         let existing = existing_nodes.get(&upload.node_id);
-        // A pending generation is resumed, and any other one conflicts; an
+        // A pending generation is resumed, and any other one gives way; an
         // invalid parent or a folder in the way is refused.
         if uploading.contains(&upload.node_id)
             || upload
@@ -1306,6 +1306,7 @@ mod tests {
 mod database_tests {
     use actix_web::HttpRequest;
     use actix_web::cookie::Cookie;
+    use actix_web::http::StatusCode;
     use actix_web::test::TestRequest;
     use bytes::Bytes;
 
@@ -1838,12 +1839,12 @@ mod database_tests {
             (
                 "f",
                 "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = $1",
-                actix_web::http::StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
             ),
             (
                 "g",
                 "UPDATE vault_identity_keys SET status = 'retired', retired_at = now() WHERE user_id = $1",
-                actix_web::http::StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
             ),
         ] {
             let owner = owner(&state, scenario).await;
@@ -1933,7 +1934,7 @@ mod database_tests {
             .unwrap();
         assert_eq!(
             expired.as_response_error().status_code(),
-            actix_web::http::StatusCode::CONFLICT
+            StatusCode::CONFLICT
         );
     }
 
@@ -1971,7 +1972,7 @@ mod database_tests {
             .unwrap();
         assert_eq!(
             conflict.as_response_error().status_code(),
-            actix_web::http::StatusCode::CONFLICT
+            StatusCode::CONFLICT
         );
         let pending: i64 = state
             .db
@@ -1983,6 +1984,134 @@ mod database_tests {
             .unwrap()
             .get(0);
         assert_eq!(pending, 0, "a refused upload must not keep a reservation");
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn an_unfinished_replacement_does_not_block_the_next_one() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "j").await;
+        let folder = owner.folder.clone();
+        let original = [item(
+            &owner,
+            record(&owner, "document", Some(&folder), 1, 1, None),
+            Some(&folder),
+        )];
+        let uploads = staged(stage(&state, &owner, &original).await);
+        publish_alone(&state, &owner, &uploads[0], &original[0])
+            .await
+            .unwrap();
+
+        // Every attempt at the next version encrypts under its own id.
+        let head = original[0].decoded.verified.record_hash;
+        let attempt = |id: u8| {
+            let mut decoded = record(&owner, "document", Some(&folder), 2, 2, Some(head));
+            decoded.verified.bootstrap.generation_id = [id; 16];
+            [item(&owner, decoded, Some(&folder))]
+        };
+        // An upload's status, whether its object awaits deletion, and the
+        // uploads its owner has pending.
+        let settled = async |upload: &VaultUpload| -> (String, bool, i64) {
+            let row = state
+                .db
+                .query_one(
+                    "
+                        SELECT u.status, s.pending_uploads, EXISTS (
+                          SELECT 1 FROM storage_deletion_jobs j
+                          WHERE j.object_key = u.object_key
+                        ) AS deleting
+                        FROM vault_uploads u JOIN user_storage_usage s USING (owner_id)
+                        WHERE u.id = $1
+                    ",
+                    &[&upload.id],
+                )
+                .await
+                .unwrap();
+            (
+                row.get("status"),
+                row.get("deleting"),
+                row.get("pending_uploads"),
+            )
+        };
+
+        let canceled = staged(stage(&state, &owner, &attempt(1)).await);
+        abort_vault_upload_row(&state, &owner.user.id, &canceled[0].id)
+            .await
+            .unwrap();
+        assert_eq!(settled(&canceled[0]).await, ("aborted".to_owned(), true, 0));
+
+        // The tab of this one was closed: nobody cancels it.
+        let abandoned = staged(stage(&state, &owner, &attempt(2)).await);
+        assert_eq!(
+            settled(&abandoned[0]).await,
+            ("pending".to_owned(), false, 1)
+        );
+        // The batch leaves the decision to the per-file path. A multipart
+        // upload reserves without a bucket and fails only afterwards.
+        assert!(matches!(
+            stage(&state, &owner, &attempt(3)).await.as_slice(),
+            [InlineStageOutcome::Individually]
+        ));
+        let start_large = async |id: u8| {
+            let [mut large] = attempt(id);
+            large.init.ciphertext_length = 32 * 1024 * 1024 + 8_192 + 9 * 16;
+            large.init.chunk_count = 9;
+            stage_vault_upload(&state, &owner.request, &owner.user, &large.init, None)
+                .await
+                .err()
+                .expect("a multipart upload needs a bucket")
+                .as_response_error()
+                .status_code()
+        };
+        assert_eq!(start_large(3).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            settled(&abandoned[0]).await,
+            ("aborted".to_owned(), true, 0)
+        );
+        let late = publish_alone(&state, &owner, &abandoned[0], &attempt(2)[0])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(late.as_response_error().status_code(), StatusCode::CONFLICT);
+
+        // A generation id is never used twice, not even after an abort.
+        assert_eq!(start_large(3).await, StatusCode::CONFLICT);
+
+        // This one expired, and its storage cleanup still has to finish.
+        let expired = staged(stage(&state, &owner, &attempt(4)).await);
+        let set_status = async |upload: &VaultUpload, status: &str| {
+            state
+                .db
+                .execute(
+                    "UPDATE vault_uploads SET status = $2 WHERE id = $1",
+                    &[&upload.id, &status],
+                )
+                .await
+                .unwrap();
+        };
+        set_status(&expired[0], "aborting").await;
+        assert_eq!(start_large(5).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            settled(&expired[0]).await,
+            ("aborting".to_owned(), false, 1)
+        );
+        set_status(&expired[0], "aborted").await;
+
+        // An upload about to publish keeps its place.
+        let finishing = attempt(6);
+        let uploads = staged(stage(&state, &owner, &finishing).await);
+        set_status(&uploads[0], "completing").await;
+        assert_eq!(start_large(7).await, StatusCode::CONFLICT);
+        publish_alone(&state, &owner, &uploads[0], &finishing[0])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled(&uploads[0]).await,
+            ("published".to_owned(), false, 0)
+        );
     }
 
     /// Reports the statements one window of new files costs. Run with
@@ -2138,7 +2267,7 @@ mod database_tests {
             InlineStageOutcome::Refused(failure) => {
                 assert_eq!(
                     failure.as_response_error().status_code(),
-                    actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+                    StatusCode::PAYLOAD_TOO_LARGE
                 );
                 assert!(!is_reservation_contention(failure));
             }
