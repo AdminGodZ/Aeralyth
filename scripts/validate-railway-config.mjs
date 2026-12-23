@@ -39,6 +39,18 @@ for (const [name, value] of [
   );
 }
 
+// Railway parses the Dockerfile itself and fails the deployment on RUN flags
+// that a local or CI BuildKit accepts. Only cache mounts are known to work.
+const runFlags = [...dockerfile.matchAll(/^RUN((?:\s+--\S+)+)/gm)].flatMap(
+  ([, flags]) => flags.trim().split(/\s+/),
+);
+for (const flag of runFlags) {
+  assert.ok(
+    flag.startsWith("--mount=type=cache,"),
+    `Railway's builder does not support this RUN flag: ${flag}`,
+  );
+}
+
 const cacheMounts = dockerfile.match(/--mount=type=cache,[^\s\\]+/g) ?? [];
 assert.ok(cacheMounts.length > 0, "Dockerfile must retain its build caches");
 const railwayCachePrefix = "s/be1490eb-fe3f-4375-9927-54973fbfdd67-";

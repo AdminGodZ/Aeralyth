@@ -25,7 +25,8 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo clean --release --package aeralyth-api && \
     rm src/main.rs && test ! -e target/release/aeralyth-api
 COPY backend/src ./src
-RUN --network=none cargo build --release --frozen && \
+# --frozen keeps this step offline. Railway's builder rejects RUN --network.
+RUN cargo build --release --frozen && \
     cp target/release/aeralyth-api /tmp/aeralyth-api
 
 FROM caddy:2.11.9-alpine AS caddy-binary
