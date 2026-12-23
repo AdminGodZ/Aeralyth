@@ -10,18 +10,58 @@
 use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 
 use super::{
-    DecodedNodeRecord, PublishResponse, decode_and_verify_node_record, encode_bytes, identifier,
-    insert_node_record, insert_share_wrappers, lock_share_topology, parse_node_publication,
-    publication_share_wrappers, reject_fenced_share_write, replace_owner_wrappers,
-    update_node_head, update_share_sync_job, validate_head_cas, validate_owner_wrappers,
+    DecodedNodeRecord, PublishResponse, active_signing_identities, confirm_signing_identities,
+    decode_and_verify_node_record, encode_bytes, identifier, locked_node_head, node_record_writes,
+    node_shares, parse_node_publication, publication_share_wrappers, reject_fenced_share_write,
+    share_rotation_conflict, share_topology_lock, signing_identities, validate_head_cas,
+    validate_owner_wrappers,
 };
-use crate::auth::{require_header_csrf, require_principal};
-use crate::collection_timestamps::touch_ancestor_collections;
-use crate::db::{execute_cached, query_one_cached, query_opt_cached};
+use crate::auth::{SessionRecheck, require_header_csrf, require_principal};
+use crate::collection_timestamps::ancestor_collections_touch;
+use crate::db::query_one_cached;
+use crate::pipeline::{pipeline, pipeline_all, statement};
 use crate::state::{AppState, LoadShedError};
 
 /// The hierarchy guard allows at most this many ancestors above any node.
 const MAX_ANCESTORS: i32 = 100;
+
+/// The node being moved, locked until its new record is published.
+pub(super) const MOVE_NODE_QUERY: &str = "
+    SELECT parent_id, state, entry_type, current_generation_number,
+           current_generation_id, size_bytes
+    FROM visible_files AS files
+    WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
+    FOR UPDATE
+";
+
+/// Where the node is now: how many ancestors it has, and the shares (other
+/// than revoked ones) that reach it through them.
+pub(super) const MOVE_CURRENT_PLACE_QUERY: &str = "
+    WITH RECURSIVE ancestors AS (
+      SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids, 0 AS depth
+      FROM visible_files AS files
+      WHERE id = $1 AND owner_id = $2
+
+      UNION ALL
+
+      SELECT parent.id, parent.parent_id, child.visited_ids || parent.id, child.depth + 1
+      FROM visible_files AS parent
+      INNER JOIN ancestors AS child ON child.parent_id = parent.id
+      WHERE parent.owner_id = $2
+        AND child.depth < 100
+        AND NOT parent.id = ANY(child.visited_ids)
+    )
+    SELECT COALESCE(max(depth), 0)::integer AS ancestor_count,
+           ARRAY(
+             SELECT shares.id
+             FROM vault_shares AS shares
+             INNER JOIN ancestors AS reaching ON reaching.id = shares.root_node_id
+             WHERE shares.owner_id = $2 AND shares.status <> 'revoked'
+               AND reaching.depth > 0
+             ORDER BY shares.id
+           ) AS share_ids
+    FROM ancestors
+";
 
 /// The destination folder, locked so it cannot be trashed or deleted while
 /// the node moves into it.
@@ -83,7 +123,8 @@ pub(super) const MOVE_SUBTREE_DEPTH_QUERY: &str = "
 ";
 
 /// The shares (other than revoked ones) rooted at the folder or one of its
-/// ancestors: everyone a node in that folder is shared with.
+/// ancestors: everyone a node in that folder is shared with. `blocked` tells
+/// whether an epoch rotation is publishing one of them.
 pub(super) const MOVE_SHARE_COVERAGE_QUERY: &str = "
     WITH RECURSIVE ancestors AS (
       SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids, 0 AS depth
@@ -99,10 +140,15 @@ pub(super) const MOVE_SHARE_COVERAGE_QUERY: &str = "
         AND child.depth < 100
         AND NOT parent.id = ANY(child.visited_ids)
     )
-    SELECT COALESCE(array_agg(shares.id ORDER BY shares.id), ARRAY[]::text[]) AS share_ids
+    SELECT COALESCE(
+             array_agg(shares.id ORDER BY shares.id) FILTER (WHERE shares.status <> 'revoked'),
+             ARRAY[]::text[]
+           ) AS share_ids,
+           COALESCE(bool_or(shares.status = 'rotating' OR shares.publication_fenced), FALSE)
+             AS blocked
     FROM vault_shares AS shares
     INNER JOIN ancestors ON ancestors.id = shares.root_node_id
-    WHERE shares.owner_id = $2 AND shares.status <> 'revoked'
+    WHERE shares.owner_id = $2
 ";
 
 pub async fn move_node(
@@ -113,13 +159,14 @@ pub async fn move_node(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
+    let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
     let _mutation_permit = state
         .upload_control_limiter
         .try_acquire(&user.id)
         .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body = parse_node_publication(&state, &user.id, &request, body, false).await?;
-    let decoded = decode_and_verify_node_record(&state, &user, body).await?;
+    let decoded = decode_and_verify_node_record(&state, &user, body, &identities).await?;
     let node_id = path.into_inner();
     if decoded.verified.bootstrap.node_id != node_id {
         return Err(error::ErrorBadRequest("node record targets another node"));
@@ -132,7 +179,6 @@ pub async fn move_node(
     }
 
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
-    crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .transaction()
@@ -140,21 +186,47 @@ pub async fn move_node(
         .map_err(error::ErrorInternalServerError)?;
     // Share coverage is compared below; holding the owner's topology lock keeps
     // a share from being created or rotated between that check and the move.
-    lock_share_topology(&transaction, &user.id).await?;
-    let file = query_opt_cached(
+    let recheck = SessionRecheck::new(&state, &request, &user)?;
+    let [
+        _,
+        session,
+        active_identities,
+        file,
+        place,
+        head,
+        folder,
+        ancestry,
+        shares,
+        destination_shares,
+    ] = pipeline(
         &transaction,
-        "
-                SELECT parent_id, state, entry_type, current_generation_number,
-                       current_generation_id, size_bytes
-                FROM visible_files AS files
-                WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
-                FOR UPDATE
-            ",
-        &[&node_id, &user.id],
+        [
+            share_topology_lock(&user.id),
+            recheck.statement(),
+            signing_identities(&user.id),
+            statement(MOVE_NODE_QUERY).bind(&node_id).bind(&user.id),
+            statement(MOVE_CURRENT_PLACE_QUERY)
+                .bind(&node_id)
+                .bind(&user.id),
+            locked_node_head(&node_id),
+            statement(MOVE_DESTINATION_QUERY)
+                .bind(&destination)
+                .bind(&user.id),
+            statement(MOVE_DESTINATION_ANCESTRY_QUERY)
+                .bind(&destination)
+                .bind(&user.id)
+                .bind(&node_id),
+            node_shares(&decoded, &node_id, None, &user.id),
+            statement(MOVE_SHARE_COVERAGE_QUERY)
+                .bind(&destination)
+                .bind(&user.id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
-    let Some(file) = file else {
+    recheck.confirm(&session)?;
+    confirm_signing_identities(&identities, &active_identities)?;
+    let Some(file) = file.first() else {
         return Ok(HttpResponse::NotFound().finish());
     };
     if file.get::<_, String>("state") != "active" {
@@ -165,13 +237,9 @@ pub async fn move_node(
         return Err(error::ErrorConflict("This item is already in that folder."));
     }
 
-    let head = query_one_cached(
-        &transaction,
-        "SELECT record_version, record_hash FROM vault_node_heads WHERE node_id = $1 FOR UPDATE",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    let head = head
+        .first()
+        .ok_or_else(|| error::ErrorInternalServerError("node head is missing"))?;
     validate_head_cas(
         head.get("record_version"),
         head.get::<_, Vec<u8>>("record_hash").as_slice(),
@@ -188,15 +256,16 @@ pub async fn move_node(
         ));
     }
 
-    if let Some(destination) = destination.as_deref() {
-        let folder = query_opt_cached(
-            &transaction,
-            MOVE_DESTINATION_QUERY,
-            &[&destination, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-        let Some(folder) = folder else {
+    let place = place
+        .first()
+        .ok_or_else(|| error::ErrorInternalServerError("node ancestry is missing"))?;
+
+    // Every node already has at most MAX_ANCESTORS ancestors, so a move that
+    // does not go deeper cannot break the limit for its descendants. A deeper
+    // move only walks as many levels as the subtree may still use.
+    let mut levels_left = None;
+    if destination.is_some() {
+        let Some(folder) = folder.first() else {
             return Err(error::ErrorNotFound(
                 "The destination folder no longer exists.",
             ));
@@ -213,108 +282,84 @@ pub async fn move_node(
                 "Items can only be moved into encrypted folders.",
             ));
         }
-        let ancestry = query_one_cached(
-            &transaction,
-            MOVE_DESTINATION_ANCESTRY_QUERY,
-            &[&destination, &user.id, &node_id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+        let ancestry = ancestry
+            .first()
+            .ok_or_else(|| error::ErrorInternalServerError("destination ancestry is missing"))?;
         if ancestry.get::<_, bool>("inside_node") {
             return Err(error::ErrorConflict(
                 "A folder can't be moved into one of its own subfolders.",
             ));
         }
-        // Every node already has at most MAX_ANCESTORS ancestors, so a move
-        // that does not go deeper cannot break the limit for its descendants.
-        // A deeper move only walks as many levels as the subtree may still use.
-        let current_ancestors = match current_parent.as_deref() {
-            Some(parent) => {
-                query_one_cached(
-                    &transaction,
-                    MOVE_DESTINATION_ANCESTRY_QUERY,
-                    &[&parent, &user.id, &node_id],
-                )
-                .await
-                .map_err(error::ErrorInternalServerError)?
-                .get::<_, i32>("ancestor_count")
-                    + 1
-            }
-            None => 0,
-        };
-        let next_ancestors = ancestry.get::<_, i32>("ancestor_count") + 1;
-        if let Some(levels_left) = levels_left_below(current_ancestors, next_ancestors) {
-            let too_deep = levels_left < 0
-                || query_one_cached(
+        levels_left = levels_left_below(
+            place.get("ancestor_count"),
+            ancestry.get::<_, i32>("ancestor_count") + 1,
+        );
+    }
+    if let Some(levels_left) = levels_left {
+        let too_deep = levels_left < 0
+            || (file.get::<_, String>("entry_type") == "folder"
+                && query_one_cached(
                     &transaction,
                     MOVE_SUBTREE_DEPTH_QUERY,
                     &[&node_id, &user.id, &levels_left],
                 )
                 .await
                 .map_err(error::ErrorInternalServerError)?
-                .get::<_, bool>("too_deep");
-            if too_deep {
-                return Err(error::ErrorConflict(
-                    "Folders can be nested at most 100 levels deep.",
-                ));
-            }
+                .get::<_, bool>("too_deep"));
+        if too_deep {
+            return Err(error::ErrorConflict(
+                "Folders can be nested at most 100 levels deep.",
+            ));
         }
     }
 
-    let (current_shares, destination_shares) = (
-        share_coverage(&transaction, current_parent.as_deref(), &user.id).await?,
-        share_coverage(&transaction, destination.as_deref(), &user.id).await?,
-    );
-    if current_shares != destination_shares {
+    let destination_shares = destination_shares
+        .first()
+        .ok_or_else(|| error::ErrorInternalServerError("share coverage is missing"))?;
+    if place.get::<_, Vec<String>>("share_ids")
+        != destination_shares.get::<_, Vec<String>>("share_ids")
+    {
         return Err(error::ErrorConflict(
             "Items can't be moved into or out of a shared folder yet. Stop sharing the folder first, then move the items.",
         ));
     }
-    reject_fenced_share_write(&transaction, &node_id, None, &user.id).await?;
-    if let Some(destination) = destination.as_deref() {
-        reject_fenced_share_write(&transaction, destination, None, &user.id).await?;
+    if destination_shares.get("blocked") {
+        return Err(share_rotation_conflict());
     }
+    reject_fenced_share_write(&shares)?;
     validate_owner_wrappers(&decoded, destination.as_deref())?;
+    // Both places are covered by the same shares, so the shares over the node
+    // read before the move are the ones over it afterwards.
+    let (committed_share_wrappers, share_sync_required) =
+        publication_share_wrappers(&shares, &decoded, &node_id, false)?;
 
-    execute_cached(
-        &transaction,
-        "UPDATE files SET parent_id = $1, updated_at = now() WHERE id = $2 AND owner_id = $3",
-        &[&destination, &node_id, &user.id],
-    )
-    .await
-    .map_err(move_write_error)?;
-
-    let (committed_share_wrappers, share_sync_required) = publication_share_wrappers(
-        &transaction,
+    let mut writes = vec![
+        statement(
+            "UPDATE files SET parent_id = $1, updated_at = now() WHERE id = $2 AND owner_id = $3",
+        )
+        .bind(&destination)
+        .bind(&node_id)
+        .bind(&user.id),
+    ];
+    writes.extend(node_record_writes(
+        &user.id,
         &decoded,
-        &node_id,
-        destination.as_deref(),
-        &user.id,
-        false,
-    )
-    .await?;
-    insert_node_record(&transaction, &user.id, &decoded).await?;
-    update_share_sync_job(
-        &transaction,
-        &node_id,
-        &user.id,
-        i64::try_from(decoded.verified.bootstrap.record_version)
-            .map_err(|_| error::ErrorBadRequest("record version is invalid"))?,
+        &committed_share_wrappers,
         share_sync_required,
-    )
-    .await?;
-    replace_owner_wrappers(&transaction, &user.id, &decoded).await?;
-    insert_share_wrappers(&transaction, committed_share_wrappers.iter().copied(), None).await?;
-    update_node_head(&transaction, &user.id, &decoded).await?;
-    for parent in [current_parent.as_deref(), destination.as_deref()] {
-        touch_ancestor_collections(&transaction, parent, &user.id)
-            .await
-            .map_err(move_write_error)?;
+    )?);
+    for parent in [current_parent.as_deref(), destination.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        writes.push(ancestor_collections_touch(parent, &user.id));
     }
+    pipeline_all(&transaction, &writes)
+        .await
+        .map_err(move_write_error)?;
     transaction.commit().await.map_err(move_write_error)?;
 
     Ok(HttpResponse::Ok().json(PublishResponse {
-        node_id,
+        node_id: node_id.clone(),
         generation_number: current_generation_number,
         generation_id: encode_bytes(current_generation_id),
         record_version: decoded.verified.bootstrap.record_version as i64,
@@ -352,24 +397,6 @@ fn levels_left_below(current_ancestors: i32, next_ancestors: i32) -> Option<i32>
     (next_ancestors > current_ancestors).then_some(MAX_ANCESTORS - next_ancestors)
 }
 
-async fn share_coverage(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    folder_id: Option<&str>,
-    owner_id: &str,
-) -> Result<Vec<String>> {
-    let Some(folder_id) = folder_id else {
-        return Ok(Vec::new());
-    };
-    Ok(query_one_cached(
-        transaction,
-        MOVE_SHARE_COVERAGE_QUERY,
-        &[&folder_id, &owner_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .get("share_ids"))
-}
-
 /// The hierarchy and tree-operation guards refuse a move in the database; say
 /// why instead of answering with a bare server error.
 fn move_write_error(failure: tokio_postgres::Error) -> actix_web::Error {
@@ -405,6 +432,7 @@ mod tests {
     #[test]
     fn move_queries_stay_owner_scoped_and_bounded() {
         for query in [
+            MOVE_CURRENT_PLACE_QUERY,
             MOVE_DESTINATION_ANCESTRY_QUERY,
             MOVE_SUBTREE_DEPTH_QUERY,
             MOVE_SHARE_COVERAGE_QUERY,
@@ -415,6 +443,9 @@ mod tests {
         }
         assert!(MOVE_SUBTREE_DEPTH_QUERY.contains("parent.depth < $3"));
         assert!(MOVE_SHARE_COVERAGE_QUERY.contains("status <> 'revoked'"));
+        assert!(MOVE_CURRENT_PLACE_QUERY.contains("status <> 'revoked'"));
+        assert!(MOVE_NODE_QUERY.contains("owner_id = $2"));
+        assert!(MOVE_NODE_QUERY.contains("FOR UPDATE"));
         assert!(MOVE_DESTINATION_QUERY.contains("owner_id = $2"));
         assert!(MOVE_DESTINATION_QUERY.contains("FOR SHARE"));
     }

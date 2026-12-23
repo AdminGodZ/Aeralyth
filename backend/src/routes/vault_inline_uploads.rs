@@ -22,7 +22,7 @@ use super::inline_batches::{
     stage_inline_batch,
 };
 use super::{
-    DecodedNodeRecord, PublishResponse, VaultUpload, VaultUploadInitRequest,
+    DecodedNodeRecord, PublishResponse, SigningIdentity, VaultUpload, VaultUploadInitRequest,
     abort_vault_upload_row, active_signing_identities, bind_single_upload_checksum,
     current_publish_records, encode_bytes, is_binary_publication, read_publication_body,
     require_configured_vault, run_publication_decode, stage_vault_upload,
@@ -83,20 +83,22 @@ pub async fn publish_inline_uploads(
             "inline uploads require the vault binary publication format",
         ));
     }
+    state.storage.warm_connection();
+    let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
     let mutation_permit = state
         .upload_control_limiter
         .try_acquire(&user.id)
         .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let bytes = read_publication_body(&request, body, INLINE_BATCH_BODY_LIMIT).await?;
-    let identities = active_signing_identities(&state, &user).await?;
+    let verifying_identities = identities.clone();
     let candidates = run_publication_decode(&state, &user.id, move || {
         let batch = vault_wire::decode_inline_upload_batch(bytes)
             .map_err(|failure| (400_u16, failure.to_string()))?;
         Ok(batch
             .uploads
             .into_iter()
-            .map(|upload| inline_candidate(upload, &identities))
+            .map(|upload| inline_candidate(upload, &verifying_identities))
             .collect::<Vec<_>>())
     })
     .await?;
@@ -105,7 +107,7 @@ pub async fn publish_inline_uploads(
     // abort, so a batch runs to completion even when its client goes away.
     let processing = actix_web::rt::spawn(crate::db::scope_request(async move {
         let _mutation_permit = mutation_permit;
-        publish_candidates(&state, &request, &user, candidates).await
+        publish_candidates(&state, &request, &user, &identities, candidates).await
     }));
     let (results, _) = processing
         .await
@@ -118,6 +120,7 @@ async fn publish_candidates(
     state: &AppState,
     request: &HttpRequest,
     user: &SessionPrincipal,
+    identities: &[SigningIdentity],
     candidates: Vec<std::result::Result<InlineCandidate, (u16, String)>>,
 ) -> Vec<InlineUploadOutcome> {
     let mut outcomes = Vec::with_capacity(candidates.len());
@@ -132,7 +135,8 @@ async fn publish_candidates(
         }
     }
 
-    // A repeated request returns the records its first attempt published.
+    // A repeated request returns the records its first attempt published. The
+    // first window keeps this connection when nothing makes it wait.
     let decoded = waiting
         .iter()
         .map(|(_, candidate)| &candidate.decoded)
@@ -155,7 +159,6 @@ async fn publish_candidates(
             }
         }
     }
-    state.db.release_request_connection().await;
 
     // Each round reserves one window of files together, writes them to the
     // bucket side by side and publishes them together, which frees the
@@ -165,12 +168,17 @@ async fn publish_candidates(
         // The request already owns bounded upload admission. Let one window
         // per owner reserve at a time instead of repeatedly losing the last
         // slots to a sibling request. Return to the FIFO after each window.
-        state.db.release_request_connection().await;
-        let permit = state.inline_windows.acquire(&user.id).await;
+        let permit = match state.inline_windows.try_acquire(&user.id) {
+            Ok(permit) => permit,
+            Err(()) => {
+                state.db.release_request_connection().await;
+                state.inline_windows.acquire(&user.id).await
+            }
+        };
         let round = waiting
             .drain(..waiting.len().min(INLINE_UPLOAD_WINDOW))
             .collect::<Vec<_>>();
-        let (staged, contended) = stage_round(state, user, round, &mut outcomes).await;
+        let (staged, contended) = stage_round(state, request, user, round, &mut outcomes).await;
         if !staged.is_empty() {
             retry_delays = RESERVATION_RETRY_DELAYS_MS.into_iter();
         } else if !contended.is_empty() {
@@ -191,7 +199,7 @@ async fn publish_candidates(
         for (index, candidate, _) in contended.into_iter().rev() {
             waiting.push_front((index, candidate));
         }
-        store_and_publish_round(state, request, user, staged, &mut outcomes).await;
+        store_and_publish_round(state, request, user, identities, staged, &mut outcomes).await;
     }
 
     outcomes
@@ -216,6 +224,7 @@ type ContendedCandidate = (usize, InlineCandidate, actix_web::Error);
 /// back to wait for one.
 async fn stage_round(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
     round: Vec<(usize, InlineCandidate)>,
     outcomes: &mut ItemOutcomes,
@@ -246,6 +255,7 @@ async fn stage_round(
             InlineStageOutcome::Individually => {
                 let staged = stage_inline_upload(
                     state,
+                    request,
                     user,
                     init,
                     &candidate.decoded,
@@ -289,6 +299,7 @@ async fn store_and_publish_round(
     state: &AppState,
     request: &HttpRequest,
     user: &SessionPrincipal,
+    identities: &[SigningIdentity],
     staged: Vec<StagedCandidate>,
     outcomes: &mut ItemOutcomes,
 ) {
@@ -328,7 +339,6 @@ async fn store_and_publish_round(
     if !publishable.is_empty() {
         let published = async {
             let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
-            crate::auth::revalidate_principal(state, request).await?;
             let publications = publishable
                 .iter()
                 .map(|(_, decoded, upload, metadata)| InlinePublication {
@@ -337,7 +347,8 @@ async fn store_and_publish_round(
                     metadata,
                 })
                 .collect::<Vec<_>>();
-            publish_inline_batch(state, user, &publications).await
+            // The transaction checks the session and signing key again.
+            publish_inline_batch(state, request, user, identities, &publications).await
         }
         .await;
         state.db.release_request_connection().await;
@@ -430,6 +441,7 @@ enum StagedInlineUpload {
 
 async fn stage_inline_upload(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
     init: &VaultUploadInitRequest,
     decoded: &DecodedNodeRecord,
@@ -438,7 +450,9 @@ async fn stage_inline_upload(
     if let Some(Some(published)) = published_records(state, user, &[decoded]).await?.pop() {
         return Ok(StagedInlineUpload::AlreadyPublished(published));
     }
-    let (upload, _) = stage_vault_upload(state, user, init).await?;
+    let upload = stage_vault_upload(state, request, user, init, None)
+        .await?
+        .upload;
     let staged = async {
         if upload.mode != "single" || upload.status != "pending" {
             return Err(error::ErrorConflict("upload cannot be published inline"));
@@ -651,6 +665,7 @@ mod tests {
         assert!(position("run_publication_decode") < position("rt::spawn"));
         assert!(handler.contains("scope_request"));
         assert!(production.contains("acquire_recursive_operation"));
-        assert!(production.contains("revalidate_principal"));
+        // publish_inline_batch checks both inside its transaction.
+        assert!(production.contains("publish_inline_batch(state, request, user, identities, "));
     }
 }

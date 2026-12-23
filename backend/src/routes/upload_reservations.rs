@@ -1,7 +1,8 @@
 use actix_web::{Result, error};
 use deadpool_postgres::GenericClient;
 
-use crate::db::{execute_cached, query_one_cached};
+use crate::db::query_one_cached;
+use crate::pipeline::{Statement, pipeline, statement};
 
 pub const MAX_PENDING_UPLOADS: i64 = 20;
 // Share-link editors draw on the owner's pending slots, so bound each link and all
@@ -40,16 +41,13 @@ pub struct ReservationAmount {
     pub quota_delta: i64,
 }
 
-pub async fn reserve_upload_capacity<Client>(
-    client: &Client,
+/// Takes one pending slot and the reserved bytes from the owner's ledger. It
+/// affects no row when either does not fit; `reservation_refusal` says why.
+pub fn reservation_write(
     owner_id: &str,
-    share_link_id: Option<&str>,
     amount: ReservationAmount,
     storage_quota_bytes: u64,
-) -> Result<()>
-where
-    Client: GenericClient,
-{
+) -> Result<Statement<'_>> {
     if amount.ledger_bytes < 0 {
         return Err(error::ErrorInternalServerError(
             "upload reservation cannot be negative",
@@ -57,8 +55,7 @@ where
     }
     let quota_bytes = i64::try_from(storage_quota_bytes)
         .map_err(|_| error::ErrorInternalServerError("storage quota is too large"))?;
-    let reserved = execute_cached(
-        client,
+    Ok(statement(
         "
             UPDATE user_storage_usage
             SET reserved_bytes = reserved_bytes + $2::bigint,
@@ -69,25 +66,24 @@ where
               AND used_bytes::numeric + reserved_bytes::numeric + $5::bigint
                     <= $4::bigint
         ",
-        &[
-            &owner_id,
-            &amount.ledger_bytes,
-            &MAX_PENDING_UPLOADS,
-            &quota_bytes,
-            &amount.quota_delta,
-        ],
     )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    if reserved == 1 {
-        return match share_link_id {
-            Some(share_link_id) => {
-                enforce_share_link_pending_limits(client, owner_id, share_link_id).await
-            }
-            None => Ok(()),
-        };
-    }
+    .bind(owner_id)
+    .bind(amount.ledger_bytes)
+    .bind(MAX_PENDING_UPLOADS)
+    .bind(quota_bytes)
+    .bind(amount.quota_delta))
+}
 
+/// Why `reservation_write` changed nothing.
+pub async fn reservation_refusal<Client>(
+    client: &Client,
+    owner_id: &str,
+    amount: ReservationAmount,
+    storage_quota_bytes: u64,
+) -> actix_web::Error
+where
+    Client: GenericClient,
+{
     let usage = query_one_cached(
         client,
         "
@@ -97,16 +93,46 @@ where
         ",
         &[&owner_id],
     )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    .await;
+    let usage = match usage {
+        Ok(usage) => usage,
+        Err(failure) => return error::ErrorInternalServerError(failure),
+    };
     PendingUsage {
         used_bytes: usage.get("used_bytes"),
         reserved_bytes: usage.get("reserved_bytes"),
         pending_uploads: usage.get("pending_uploads"),
     }
-    .reserve(amount, storage_quota_bytes)?;
+    .reserve(amount, storage_quota_bytes)
+    .err()
+    .unwrap_or_else(|| error::ErrorConflict(RESERVATION_CHANGED))
+}
 
-    Err(error::ErrorConflict(RESERVATION_CHANGED))
+pub async fn reserve_upload_capacity<Client>(
+    client: &Client,
+    owner_id: &str,
+    share_link_id: Option<&str>,
+    amount: ReservationAmount,
+    storage_quota_bytes: u64,
+) -> Result<()>
+where
+    Client: GenericClient,
+{
+    let [reserved] = pipeline(
+        client,
+        [reservation_write(owner_id, amount, storage_quota_bytes)?],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    if reserved.affected != 1 {
+        return Err(reservation_refusal(client, owner_id, amount, storage_quota_bytes).await);
+    }
+    match share_link_id {
+        Some(share_link_id) => {
+            enforce_share_link_pending_limits(client, owner_id, share_link_id).await
+        }
+        None => Ok(()),
+    }
 }
 
 /// An owner's reservation ledger, read under its row lock so several

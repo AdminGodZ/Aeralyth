@@ -1,8 +1,11 @@
 import { readEncryptedFileBlob } from "@/features/vault/encrypted-download";
-import type {
-  VaultDownloadPlan,
-  VaultManifest,
+import type { EncryptedMediaFile } from "@/features/vault/media-stream";
+import {
+  VAULT_CRYPTO_CHUNK_BYTES,
+  type VaultDownloadPlan,
+  type VaultManifest,
 } from "@/features/vault/protocol";
+import type { RenewDownloadPlan } from "@/features/vault/resumable-download";
 import { getVaultDownloadPlan } from "@/features/vault/vault-api";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
 import { VAULT_LOCKING_EVENT } from "@/features/vault/vault-events";
@@ -146,6 +149,20 @@ export function canPreview(
   return kind !== null && sizeBytes <= MAX_PREVIEW_BYTES[kind];
 }
 
+/** A shorter file is complete about as soon as its first bytes can play. */
+const MIN_STREAMED_PREVIEW_BYTES = 2 * VAULT_CRYPTO_CHUNK_BYTES;
+
+/** Whether a preview plays while the rest of the file is still downloading. */
+export function previewStreams(
+  kind: PreviewKind | null,
+  sizeBytes: number,
+): boolean {
+  return (
+    (kind === "video" || kind === "audio") &&
+    sizeBytes > MIN_STREAMED_PREVIEW_BYTES
+  );
+}
+
 /**
  * The blob type a preview renders with. Text always renders as plain text, so
  * an HTML or SVG file shown as text never becomes a document of this site.
@@ -169,8 +186,11 @@ export type PreviewSource = {
   e2eeState: "legacy" | "staged" | "encrypted";
 };
 
+/** Where previews read from: the owner's vault, or the item behind a link. */
 export type PreviewVault = {
   client: VaultCryptoClient | null;
+  /** How a link visitor gets a download plan; the owner's request if absent. */
+  getPlan?(nodeId: string, signal?: AbortSignal): Promise<VaultDownloadPlan>;
   openNode(
     nodeId: string,
     plan?: VaultDownloadPlan,
@@ -197,12 +217,15 @@ export async function readFileForPreview(
 ): Promise<PreviewRead> {
   if (entry.e2eeState === "encrypted") {
     if (!vault.client) throw new Error("Unlock the vault to open this file.");
-    const plan = knownPlan ?? (await getVaultDownloadPlan(entry.id, signal));
+    const plan =
+      knownPlan ??
+      (await (vault.getPlan ?? getVaultDownloadPlan)(entry.id, signal));
     const manifest = await vault.openNode(entry.id, plan, signal);
     const blob = await readEncryptedFileBlob({
       plan,
       manifest,
       client: vault.client,
+      renewPlan: vault.getPlan,
       signal,
       onProgress,
     });
@@ -228,6 +251,11 @@ const PREVIEW_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const PREVIEW_CACHE_MAX_ENTRY_BYTES = 32 * 1024 * 1024;
 /** Files read ahead of a click: the neighbours of an open preview. */
 export const MAX_PREVIEW_LOOKAHEAD_BYTES = 16 * 1024 * 1024;
+/**
+ * Files read whole while the pointer rests on them: at this size the bytes
+ * take about as long as the request that fetches them.
+ */
+export const MAX_PREVIEW_REST_BYTES = 2 * 1024 * 1024;
 /** Reads started ahead of a click that nobody is waiting on yet. */
 const MAX_HELD_PREVIEW_READS = 2;
 /** Presigned download URLs outlive this by a wide margin. */
@@ -318,12 +346,16 @@ function rememberPreview(key: string, read: PreviewRead): void {
 function warmPreviewPlan(
   key: string,
   nodeId: string,
+  vault: PreviewVault,
 ): Promise<VaultDownloadPlan> {
   const existing = warmPreviewPlans.get(key);
   if (existing && Date.now() - existing.at < PREVIEW_PLAN_REUSE_MS) {
     return existing.plan;
   }
-  const entry = { at: Date.now(), plan: getVaultDownloadPlan(nodeId) };
+  const entry = {
+    at: Date.now(),
+    plan: (vault.getPlan ?? getVaultDownloadPlan)(nodeId),
+  };
   warmPreviewPlans.delete(key);
   warmPreviewPlans.set(key, entry);
   entry.plan.catch(() => {
@@ -353,7 +385,7 @@ function startPreviewFlight(
   };
   flight.promise = (async () => {
     try {
-      const plan = await warmPreviewPlan(key, target.id);
+      const plan = await warmPreviewPlan(key, target.id, vault);
       controller.signal.throwIfAborted();
       const read = await readFileForPreview(target, vault, {
         signal: controller.signal,
@@ -449,12 +481,72 @@ export function readPreview(
   });
 }
 
+/** What it takes to read an encrypted file piece by piece. */
+export type OpenedPreview = {
+  plan: VaultDownloadPlan;
+  manifest: VaultManifest;
+  client: VaultCryptoClient;
+  renewPlan?: RenewDownloadPlan;
+};
+
+/** Whether `readPreview` would answer from memory. */
+export function hasCachedPreview(target: PreviewTarget): boolean {
+  const key = previewCacheKey(target);
+  return key !== null && previewCache.has(key);
+}
+
+/** Opens a file for playback, from the plan its hover fetched when it can. */
+export async function openPreview(
+  target: PreviewTarget,
+  vault: PreviewVault,
+  signal?: AbortSignal,
+): Promise<OpenedPreview> {
+  if (!vault.client) throw new Error("Unlock the vault to open this file.");
+  const key = previewCacheKey(target);
+  const plan = await (key
+    ? warmPreviewPlan(key, target.id, vault)
+    : (vault.getPlan ?? getVaultDownloadPlan)(target.id, signal));
+  signal?.throwIfAborted();
+  const manifest = await vault.openNode(target.id, plan, signal);
+  return { plan, manifest, client: vault.client, renewPlan: vault.getPlan };
+}
+
+/** Keeps a played file for the next time, once all of it is verified. */
+export function rememberPlayedPreview(
+  target: PreviewTarget,
+  { plan, manifest }: OpenedPreview,
+  media: EncryptedMediaFile,
+): void {
+  const key = previewCacheKey(target);
+  const epoch = previewEpoch;
+  media.verified.then(
+    (blob) => {
+      if (
+        key &&
+        epoch === previewEpoch &&
+        plan.nodeId === target.id &&
+        plan.recordHash === target.vaultRecordHash
+      )
+        rememberPreview(key, { blob, mimeType: manifest.mimeType });
+    },
+    () => undefined,
+  );
+}
+
 /**
- * Fetches a file's download plan and opens its key before it is asked for,
- * which is one request and no file bytes: enough of a head start for the
- * pointer resting on a file.
+ * Gets a head start on a file the pointer rests on. A small one is read, so
+ * the click shows it from memory. For a larger one this fetches the download
+ * plan and opens its key, which is one request and no file bytes.
  */
-export function warmPreview(target: PreviewTarget, vault: PreviewVault): void {
+export function warmPreview(
+  target: PreviewTarget,
+  vault: PreviewVault,
+  sizeBytes: number,
+): void {
+  if (sizeBytes <= MAX_PREVIEW_REST_BYTES) {
+    prefetchPreview(target, vault);
+    return;
+  }
   const key = previewCacheKey(target);
   if (
     !key ||
@@ -464,7 +556,7 @@ export function warmPreview(target: PreviewTarget, vault: PreviewVault): void {
   ) {
     return;
   }
-  warmPreviewPlan(key, target.id)
+  warmPreviewPlan(key, target.id, vault)
     .then((plan) => vault.openNode(target.id, plan))
     .catch(() => undefined);
 }

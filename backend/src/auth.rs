@@ -5,8 +5,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 
+use crate::pipeline::{Outcome, Statement, statement};
 use crate::state::{AppState, LoadShedError};
 use crate::timestamps;
 
@@ -50,8 +51,15 @@ pub async fn parse_json_body<T: DeserializeOwned>(
     payload: web::Payload,
     limit: usize,
 ) -> Result<T> {
-    let decoded = decode_json_body(request, payload.into_inner(), limit).await?;
-    if let Some(state) = request.app_data::<web::Data<AppState>>()
+    // The connection the session was read on is given up before any wait, such as
+    // one for admission.
+    let waited_before = !crate::db::holds_request_connection().await;
+    let (bytes, waited) = read_control_payload(request, payload.into_inner(), limit).await?;
+    let decoded = decode_json_bytes(request, bytes, limit).await?;
+    // Without a wait since the session was read, that answer is as fresh as the
+    // one a request without a body goes by.
+    if (waited_before || waited)
+        && let Some(state) = request.app_data::<web::Data<AppState>>()
         && request.extensions().get::<SessionPrincipal>().is_some()
     {
         revalidate_principal(state, request).await?;
@@ -59,12 +67,22 @@ pub async fn parse_json_body<T: DeserializeOwned>(
     Ok(decoded)
 }
 
-async fn decode_json_body<T: DeserializeOwned>(
+/// Reads a bounded JSON body without checking the session again. The caller
+/// must do that before acting on it.
+pub(crate) async fn decode_json_body<T: DeserializeOwned>(
     request: &HttpRequest,
     payload: dev::Payload,
     limit: usize,
 ) -> Result<T> {
     let bytes = read_control_body(request, payload, limit).await?;
+    decode_json_bytes(request, bytes, limit).await
+}
+
+async fn decode_json_bytes<T: DeserializeOwned>(
+    request: &HttpRequest,
+    bytes: Bytes,
+    limit: usize,
+) -> Result<T> {
     let mut payload = dev::Payload::from(bytes);
     web::JsonBody::<T>::new(request, &mut payload, None, true)
         .limit(limit)
@@ -82,7 +100,17 @@ pub async fn read_control_body(
     payload: dev::Payload,
     limit: usize,
 ) -> Result<Bytes> {
-    crate::db::release_request_connection().await;
+    let (bytes, _) = read_control_payload(request, payload, limit).await?;
+    Ok(bytes)
+}
+
+/// Reads a bounded body and reports whether the client kept it waiting. The
+/// request connection goes back to the pool before any wait.
+async fn read_control_payload(
+    request: &HttpRequest,
+    mut payload: dev::Payload,
+    limit: usize,
+) -> Result<(Bytes, bool)> {
     let declared = request
         .headers()
         .get(actix_web::http::header::CONTENT_LENGTH)
@@ -91,23 +119,46 @@ pub async fn read_control_body(
     if declared.is_some_and(|length| length > limit) {
         return Err(error::ErrorPayloadTooLarge("control body is too large"));
     }
-    read_control_chunks(
+    let mut bytes = BytesMut::new();
+    while let Some(next) = payload.next().now_or_never() {
+        let Some(chunk) = next else {
+            return Ok((bytes.freeze(), false));
+        };
+        append_control_chunk(&mut bytes, chunk, limit)?;
+    }
+    crate::db::release_request_connection().await;
+    let bytes = read_control_chunks(
         payload,
+        bytes,
         limit,
         CONTROL_BODY_IDLE_TIMEOUT,
         CONTROL_BODY_TOTAL_TIMEOUT,
     )
-    .await
+    .await?;
+    Ok((bytes, true))
+}
+
+fn append_control_chunk(
+    bytes: &mut BytesMut,
+    chunk: std::result::Result<Bytes, error::PayloadError>,
+    limit: usize,
+) -> Result<()> {
+    let chunk = chunk.map_err(error::ErrorBadRequest)?;
+    if bytes.len().saturating_add(chunk.len()) > limit {
+        return Err(error::ErrorPayloadTooLarge("control body is too large"));
+    }
+    bytes.extend_from_slice(&chunk);
+    Ok(())
 }
 
 async fn read_control_chunks(
     mut payload: dev::Payload,
+    mut bytes: BytesMut,
     limit: usize,
     idle: Duration,
     total: Duration,
 ) -> Result<Bytes> {
     let deadline = tokio::time::Instant::now() + total;
-    let mut bytes = BytesMut::new();
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(error::ErrorRequestTimeout("control body deadline exceeded"));
@@ -119,11 +170,7 @@ async fn read_control_chunks(
         let Some(chunk) = next else {
             return Ok(bytes.freeze());
         };
-        let chunk = chunk.map_err(error::ErrorBadRequest)?;
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(error::ErrorPayloadTooLarge("control body is too large"));
-        }
-        bytes.extend_from_slice(&chunk);
+        append_control_chunk(&mut bytes, chunk, limit)?;
     }
 }
 
@@ -136,6 +183,14 @@ pub async fn revalidate_principal(
     let previous = request.extensions_mut().remove::<SessionPrincipal>();
     request.extensions_mut().remove::<AuthUser>();
     let current = require_principal(state, request).await?;
+    reject_changed_principal(previous.as_ref(), &current)?;
+    Ok(current)
+}
+
+fn reject_changed_principal(
+    previous: Option<&SessionPrincipal>,
+    current: &SessionPrincipal,
+) -> Result<()> {
     if previous.is_some_and(|previous| {
         previous.id != current.id
             || previous.session_id != current.session_id
@@ -146,7 +201,45 @@ pub async fn revalidate_principal(
             "authentication changed; retry request",
         ));
     }
-    Ok(current)
+    Ok(())
+}
+
+/// `revalidate_principal` as a statement of the caller's own transaction. The
+/// check then shares a round trip with the statements it guards, and runs
+/// after every lock sent before it has been granted. Nothing may be committed
+/// or answered before `confirm` accepts the outcome.
+pub struct SessionRecheck<'a> {
+    token_hash: [u8; 32],
+    principal: &'a SessionPrincipal,
+}
+
+impl<'a> SessionRecheck<'a> {
+    /// `principal` is the one the request has been acting for.
+    pub fn new(
+        state: &AppState,
+        request: &HttpRequest,
+        principal: &'a SessionPrincipal,
+    ) -> Result<Self> {
+        let cookie = request_session_cookie(state, request)
+            .ok_or_else(|| error::ErrorUnauthorized("authentication required"))?;
+        Ok(Self {
+            token_hash: hash_session_token(cookie.value()),
+            principal,
+        })
+    }
+
+    pub fn statement(&self) -> Statement<'_> {
+        statement(SESSION_PRINCIPAL_QUERY).bind(self.token_hash.as_slice())
+    }
+
+    pub fn confirm(&self, outcome: &Outcome) -> Result<()> {
+        let current = outcome
+            .first()
+            .map(session_principal_from_row)
+            .filter(SessionPrincipal::is_valid)
+            .ok_or_else(|| error::ErrorUnauthorized("authentication required"))?;
+        reject_changed_principal(Some(self.principal), &current)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +320,7 @@ pub async fn authenticate_password(
 ) -> Result<Option<AuthUser>> {
     let user = state
         .db
-        .query_opt(
+        .query_opt_idempotent(
             "
                 SELECT
                   id,
@@ -342,7 +435,7 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
         let token_hash = hash_session_token(cookie.value());
         state
             .db
-            .query_opt(
+            .query_opt_idempotent(
                 "
                 SELECT
                   sessions.id AS session_id,
@@ -402,7 +495,7 @@ pub async fn session_principal(
         let token_hash = hash_session_token(cookie.value());
         let row = state
             .db
-            .query_opt(SESSION_PRINCIPAL_QUERY, &[&token_hash.as_slice()])
+            .query_opt_idempotent(SESSION_PRINCIPAL_QUERY, &[&token_hash.as_slice()])
             .await
             .map_err(crate::db::http_error)?;
         Ok(row.as_ref().map(session_principal_from_row))
@@ -556,11 +649,11 @@ pub(crate) fn auth_user_from_row(row: tokio_postgres::Row, e2ee_mode: &str) -> A
 mod tests {
     use super::{
         SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal, cached_or_load_principal,
-        constant_time_equal, decode_json_body, hash_session_token, read_control_chunks,
-        require_principal,
+        constant_time_equal, hash_session_token, parse_json_body, read_control_chunks,
+        read_control_payload, require_principal,
     };
     use actix_web::{dev, http::StatusCode, test as actix_test};
-    use bytes::Bytes;
+    use bytes::{Bytes, BytesMut};
     use serde::Deserialize;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -702,13 +795,65 @@ mod tests {
         value: String,
     }
 
+    async fn body_of(
+        request: &actix_web::HttpRequest,
+        mut payload: dev::Payload,
+    ) -> actix_web::web::Payload {
+        use actix_web::FromRequest;
+        actix_web::web::Payload::from_request(request, &mut payload)
+            .await
+            .expect("a raw payload always extracts")
+    }
+
+    #[actix_web::test]
+    async fn only_a_body_the_client_withheld_counts_as_a_wait() {
+        use futures_util::{Stream, StreamExt, stream};
+        use std::pin::Pin;
+        type Chunk = std::result::Result<Bytes, actix_web::error::PayloadError>;
+        let request = actix_test::TestRequest::post().to_http_request();
+        let boxed = |chunks: Pin<Box<dyn Stream<Item = Chunk>>>| dev::Payload::from(chunks);
+
+        let arrived = stream::iter([
+            Ok(Bytes::from_static(b"arr")),
+            Ok(Bytes::from_static(b"ived")),
+        ]);
+        let (bytes, waited) = read_control_payload(&request, boxed(Box::pin(arrived)), 16)
+            .await
+            .unwrap();
+        assert_eq!((bytes.as_ref(), waited), (b"arrived".as_slice(), false));
+
+        // The end of the body matters too: until it is seen, more may follow.
+        let withheld_end =
+            stream::iter([Ok(Bytes::from_static(b"held"))]).chain(stream::once(async {
+                tokio::task::yield_now().await;
+                Ok(Bytes::from_static(b" back"))
+            }));
+        let (bytes, waited) = read_control_payload(&request, boxed(Box::pin(withheld_end)), 16)
+            .await
+            .unwrap();
+        assert_eq!((bytes.as_ref(), waited), (b"held back".as_slice(), true));
+
+        let oversized = stream::iter([
+            Ok(Bytes::from_static(b"four")),
+            Ok(Bytes::from_static(b"!")),
+        ]);
+        let failure = read_control_payload(&request, boxed(Box::pin(oversized)), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
     #[actix_web::test]
     async fn bounded_json_decode_preserves_json_validation_and_limits() {
         let (request, payload) = actix_test::TestRequest::post()
             .insert_header(("content-type", "application/json"))
             .set_payload(r#"{"value":"ok"}"#)
             .to_http_parts();
-        let parsed = decode_json_body::<JsonProbe>(&request, payload, 64)
+        let payload = body_of(&request, payload).await;
+        let parsed = parse_json_body::<JsonProbe>(&request, payload, 64)
             .await
             .expect("small JSON should parse");
         assert_eq!(parsed.value, "ok");
@@ -717,7 +862,8 @@ mod tests {
             .insert_header(("content-type", "application/json"))
             .set_payload(r#"{"value":"too large"}"#)
             .to_http_parts();
-        let error = decode_json_body::<JsonProbe>(&request, payload, 8)
+        let payload = body_of(&request, payload).await;
+        let error = parse_json_body::<JsonProbe>(&request, payload, 8)
             .await
             .expect_err("oversized JSON should be rejected");
         assert_eq!(
@@ -742,6 +888,7 @@ mod tests {
             );
             assert_eq!(
                 source.matches("parse_json_body::<").count()
+                    + source.matches("decode_json_body::<").count()
                     + if name == "vault" {
                         source.matches("parse_account_material(").count()
                     } else {
@@ -757,6 +904,34 @@ mod tests {
             production.matches("parse_account_material(").count(),
             4,
             "all four account mutations must use bounded CPU decoding"
+        );
+        // Handlers that read a body without `parse_json_body` check the session
+        // again themselves before they act on it.
+        assert_eq!(production.matches("decode_json_body::<").count(), 2);
+        for (start, recheck) in [
+            (
+                "pub async fn init_upload(",
+                "stage_vault_upload(&state, &request, &user",
+            ),
+            (
+                "pub async fn presign_parts(",
+                "crate::auth::revalidate_principal(",
+            ),
+        ] {
+            let handler = production.split_once(start).unwrap().1;
+            let handler = handler.split_once("\n}\n").unwrap().0;
+            let authenticated = handler.find("require_principal(").unwrap();
+            let read = handler.find("decode_json_body::<").unwrap();
+            let rechecked = handler.find(recheck).expect("session must be rechecked");
+            assert!(authenticated < read && read < rechecked, "{start}");
+        }
+        let staging = production
+            .split_once("async fn stage_vault_upload(")
+            .unwrap()
+            .1;
+        assert!(
+            staging.find("recheck.confirm(&session)?").unwrap()
+                < staging.find("INSERT INTO vault_uploads").unwrap()
         );
         let account_decoder = production
             .split_once("async fn offload_account_material<")
@@ -840,6 +1015,7 @@ mod tests {
         let payload = dev::Payload::from(Box::pin(idle_stream) as Pin<Box<dyn Stream<Item = _>>>);
         let failure = read_control_chunks(
             payload,
+            BytesMut::new(),
             100,
             Duration::from_millis(10),
             Duration::from_secs(1),
@@ -860,6 +1036,7 @@ mod tests {
         let payload = dev::Payload::from(Box::pin(trickle) as Pin<Box<dyn Stream<Item = _>>>);
         let failure = read_control_chunks(
             payload,
+            BytesMut::new(),
             100,
             Duration::from_millis(20),
             Duration::from_millis(15),
@@ -935,6 +1112,44 @@ mod tests {
         };
         tokio::join!(slow, concurrent);
         assert_eq!(state.db.status().available, state.db.status().size);
+
+        // A body that is already there is not a wait, but giving up the
+        // connection before it is: the session may have been revoked since.
+        let token = format!("body-token-present-{suffix}");
+        let hash = hash_session_token(&token);
+        state.db.execute("INSERT INTO sessions(id,user_id,token_hash,csrf_token,expires_at) VALUES($1,$2,$3,'csrf',now()+interval '1 hour')", &[&session,&user,&hash.as_slice()]).await.unwrap();
+        for waited in [false, true] {
+            let (request, payload) = TestRequest::post()
+                .app_data(state.clone())
+                .insert_header(("content-type", "application/json"))
+                .cookie(Cookie::new(SESSION_COOKIE, token.clone()))
+                .set_payload(r#"{"value":"ok"}"#)
+                .to_http_parts();
+            let (parsed, checkouts) = crate::db::scope_request(async {
+                require_principal(&state, &request).await.unwrap();
+                if waited {
+                    crate::db::release_request_connection().await;
+                    state
+                        .db
+                        .execute("DELETE FROM sessions WHERE id=$1", &[&session])
+                        .await
+                        .unwrap();
+                    crate::db::release_request_connection().await;
+                }
+                let payload = body_of(&request, payload).await;
+                parse_json_body::<JsonProbe>(&request, payload, 1024).await
+            })
+            .await;
+            if waited {
+                assert_eq!(
+                    parsed.unwrap_err().as_response_error().status_code(),
+                    StatusCode::UNAUTHORIZED
+                );
+            } else {
+                assert_eq!(parsed.unwrap().value, "ok");
+                assert_eq!(checkouts, 1);
+            }
+        }
         state
             .db
             .execute("DELETE FROM users WHERE id=$1", &[&user])

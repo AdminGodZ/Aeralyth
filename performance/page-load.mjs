@@ -334,7 +334,12 @@ async function setUpVault() {
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("button", { name: "Continue" }).click();
     await page.waitForURL("**/files");
-    await page.getByText("No files or folders yet").waitFor();
+    await page.getByRole("main").getByText("No files or folders yet").waitFor();
+    // React may show the page while its streamed copy is still in the document,
+    // hidden, for up to 300 ms. Until then every label exists twice.
+    await page.waitForFunction(
+      () => !document.querySelector('div[hidden][id^="S:"]'),
+    );
     await page.getByLabel("Choose a folder to upload").setInputFiles(root);
     await page
       .getByRole("link", { name: FOLDER_NAME, exact: true })
@@ -395,14 +400,18 @@ async function checkNewItems(page) {
 
 /**
  * Resolves once the current listing is on screen with every name decrypted,
- * returning the page clock at that frame.
+ * returning the page clock at that frame. A page streamed behind its loading
+ * shell arrives in a hidden container that React keeps for up to 300 ms after
+ * it has rendered the listing itself; those copies of the rows never show.
  */
 function listingReady(page, { pathname = "/files", expect }) {
   return page
     .waitForFunction(
       ({ pathname, expect }) => {
         if (location.pathname !== pathname) return false;
-        const rows = [...document.querySelectorAll("[data-metadata-status]")];
+        const rows = [
+          ...document.querySelectorAll("[data-metadata-status]"),
+        ].filter((row) => !row.closest("[hidden]"));
         if (!rows.length) return false;
         if (rows.some((row) => row.dataset.metadataStatus !== "ready"))
           return false;
@@ -510,7 +519,9 @@ async function measureColdSignIn(firstRun) {
     const signInMs = await page
       .waitForFunction(
         (expect) => {
-          const rows = [...document.querySelectorAll("[data-metadata-status]")];
+          const rows = [
+            ...document.querySelectorAll("[data-metadata-status]"),
+          ].filter((row) => !row.closest("[hidden]"));
           if (!rows.length) return false;
           if (rows.some((row) => row.dataset.metadataStatus !== "ready"))
             return false;
@@ -529,7 +540,10 @@ async function measureColdSignIn(firstRun) {
     record("login-transfer-bytes", bytes.login);
     record("dashboard-transfer-bytes", bytes.dashboard);
 
-    // Reload with a warm cache: the early-start script resumes the vault.
+    // Reload with a warm cache: the early-start script resumes the vault. Not
+    // before the sidebar's prefetches are done: they hold the browser's few
+    // HTTP/1.1 connections and the document would queue behind them.
+    await context.requests.quiet(page);
     await page.reload({ waitUntil: "commit" });
     record("files-reload", await listingReady(page, { expect: FOLDER_NAME }));
 

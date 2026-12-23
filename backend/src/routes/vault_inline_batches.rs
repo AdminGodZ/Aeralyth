@@ -12,19 +12,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use actix_web::{Result, error};
+use actix_web::{HttpRequest, Result, error};
+use deadpool_postgres::GenericClient;
 
 use super::super::upload_reservations::{PendingUsage, reservation_amount};
 use super::{
-    DecodedNodeRecord, PublishResponse, VaultUpload, VaultUploadInitRequest, decode_fixed,
-    encode_bytes, lock_share_topology, publish_record_in_transaction, requested_parent_id,
+    DecodedNodeRecord, PublishResponse, SigningIdentity, VaultUpload, VaultUploadInitRequest,
+    confirm_signing_identities, decode_fixed, encode_bytes, publication_reads,
+    publish_record_in_transaction, requested_parent_id, share_topology_lock, signing_identities,
     validate_ciphertext_shape, validate_head_cas, validate_node_id, validate_owner_wrappers,
     validate_record_for_upload, vault_object_key,
 };
-use crate::auth::SessionPrincipal;
-use crate::collection_timestamps::touch_ancestor_collection_set;
-use crate::db::{execute_cached, query_cached, query_opt_cached};
+use crate::auth::{SessionPrincipal, SessionRecheck};
+use crate::collection_timestamps::ancestor_collection_set_touch;
 use crate::e2ee::uses_vault_multipart_upload;
+use crate::pipeline::{Outcome, Statement, pipeline, pipeline_all, statement};
 use crate::state::AppState;
 use crate::storage::ObjectMetadata;
 
@@ -162,81 +164,82 @@ async fn reserve_planned_uploads(
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    query_cached(
+    let [_, valid_parents, existing_nodes, uploading, usage] = pipeline(
         &transaction,
-        "
-            SELECT pg_advisory_xact_lock(hashtextextended(lock_key, 0))
-            FROM unnest($1::text[]) AS keys(lock_key)
-        ",
-        &[&lock_keys],
+        [
+            statement(
+                "
+                    SELECT pg_advisory_xact_lock(hashtextextended(lock_key, 0))
+                    FROM unnest($1::text[]) AS keys(lock_key)
+                ",
+            )
+            .bind(&lock_keys),
+            statement(
+                "
+                    SELECT id FROM visible_files AS files
+                    WHERE id = ANY($1::text[]) AND owner_id = $2 AND entry_type = 'folder'
+                      AND state = 'active' AND e2ee_state = 'encrypted'
+                ",
+            )
+            .bind(&parent_ids)
+            .bind(&user.id),
+            statement(
+                "
+                    SELECT id, entry_type, size_bytes
+                    FROM visible_files AS files
+                    WHERE id = ANY($1::text[]) AND owner_id = $2 AND state = 'active'
+                    ORDER BY id
+                    FOR UPDATE
+                ",
+            )
+            .bind(&node_ids)
+            .bind(&user.id),
+            statement(
+                "
+                    SELECT DISTINCT node_id FROM vault_uploads
+                    WHERE owner_id = $1 AND node_id = ANY($2::text[])
+                      AND status IN ('initializing', 'pending', 'completing', 'aborting')
+                ",
+            )
+            .bind(&user.id)
+            .bind(&node_ids),
+            statement(
+                "
+                    SELECT used_bytes, reserved_bytes, pending_uploads
+                    FROM user_storage_usage
+                    WHERE owner_id = $1
+                    FOR UPDATE
+                ",
+            )
+            .bind(&user.id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
-    let valid_parents = query_cached(
-        &transaction,
-        "
-            SELECT id FROM visible_files AS files
-            WHERE id = ANY($1::text[]) AND owner_id = $2 AND entry_type = 'folder'
-              AND state = 'active' AND e2ee_state = 'encrypted'
-        ",
-        &[&parent_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| row.get::<_, String>("id"))
-    .collect::<HashSet<_>>();
-    let existing_nodes = query_cached(
-        &transaction,
-        "
-            SELECT id, entry_type, size_bytes
-            FROM visible_files AS files
-            WHERE id = ANY($1::text[]) AND owner_id = $2 AND state = 'active'
-            ORDER BY id
-            FOR UPDATE
-        ",
-        &[&node_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<_, String>("id"),
+    let valid_parents = valid_parents
+        .rows
+        .iter()
+        .map(|row| row.get::<_, String>("id"))
+        .collect::<HashSet<_>>();
+    let existing_nodes = existing_nodes
+        .rows
+        .iter()
+        .map(|row| {
             (
-                row.get::<_, String>("entry_type"),
-                row.get::<_, i64>("size_bytes"),
-            ),
-        )
-    })
-    .collect::<HashMap<_, _>>();
-    let uploading = query_cached(
-        &transaction,
-        "
-            SELECT DISTINCT node_id FROM vault_uploads
-            WHERE owner_id = $1 AND node_id = ANY($2::text[])
-              AND status IN ('initializing', 'pending', 'completing', 'aborting')
-        ",
-        &[&user.id, &node_ids],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| row.get::<_, String>("node_id"))
-    .collect::<HashSet<_>>();
-    let Some(usage) = query_opt_cached(
-        &transaction,
-        "
-            SELECT used_bytes, reserved_bytes, pending_uploads
-            FROM user_storage_usage
-            WHERE owner_id = $1
-            FOR UPDATE
-        ",
-        &[&user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    else {
+                row.get::<_, String>("id"),
+                (
+                    row.get::<_, String>("entry_type"),
+                    row.get::<_, i64>("size_bytes"),
+                ),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let uploading = uploading
+        .rows
+        .iter()
+        .map(|row| row.get::<_, String>("node_id"))
+        .collect::<HashSet<_>>();
+    let Some(usage) = usage.first() else {
         return Err(error::ErrorInternalServerError(
             "storage usage ledger is missing",
         ));
@@ -278,23 +281,6 @@ async fn reserve_planned_uploads(
     }
 
     if !reserved.is_empty() {
-        execute_cached(
-            &transaction,
-            "
-                UPDATE user_storage_usage
-                SET reserved_bytes = reserved_bytes + $2::bigint,
-                    pending_uploads = pending_uploads + $3::bigint,
-                    updated_at = now()
-                WHERE owner_id = $1
-            ",
-            &[
-                &user.id,
-                &(usage.reserved_bytes - ledger.reserved_bytes),
-                &(usage.pending_uploads - ledger.pending_uploads),
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
         let mut ids = Vec::with_capacity(reserved.len());
         let mut upload_node_ids = Vec::with_capacity(reserved.len());
         let mut upload_parent_ids = Vec::with_capacity(reserved.len());
@@ -318,9 +304,23 @@ async fn reserve_planned_uploads(
         // The rows land as the per-file path leaves them once storage is
         // prepared and the checksum is bound: pending, with an open write
         // lease. A single-object upload prepares no storage state.
-        execute_cached(
+        pipeline(
             &transaction,
-            "
+            [
+                statement(
+                    "
+                UPDATE user_storage_usage
+                SET reserved_bytes = reserved_bytes + $2::bigint,
+                    pending_uploads = pending_uploads + $3::bigint,
+                    updated_at = now()
+                WHERE owner_id = $1
+            ",
+                )
+                .bind(&user.id)
+                .bind(usage.reserved_bytes - ledger.reserved_bytes)
+                .bind(usage.pending_uploads - ledger.pending_uploads),
+                statement(
+                    "
                 INSERT INTO vault_uploads (
                   id, node_id, owner_id, parent_id, entry_type,
                   generation_number, generation_id, object_key,
@@ -345,18 +345,18 @@ async fn reserve_planned_uploads(
                   reservation_bytes, checksum_sha256
                 )
             ",
-            &[
-                &ids,
-                &upload_node_ids,
-                &upload_parent_ids,
-                &generation_numbers,
-                &generation_ids,
-                &object_keys,
-                &ciphertext_lengths,
-                &chunk_counts,
-                &reservation_bytes,
-                &checksums,
-                &user.id,
+                )
+                .bind(&ids)
+                .bind(&upload_node_ids)
+                .bind(&upload_parent_ids)
+                .bind(&generation_numbers)
+                .bind(&generation_ids)
+                .bind(&object_keys)
+                .bind(&ciphertext_lengths)
+                .bind(&chunk_counts)
+                .bind(&reservation_bytes)
+                .bind(&checksums)
+                .bind(&user.id),
             ],
         )
         .await
@@ -387,7 +387,9 @@ pub(super) struct InlinePublication<'a> {
 /// fails alone, with the error the per-file path reports.
 pub(super) async fn publish_inline_batch(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
+    identities: &[SigningIdentity],
     publications: &[InlinePublication<'_>],
 ) -> Result<Vec<Result<PublishResponse>>> {
     let mut outcomes = publications.iter().map(|_| None).collect::<Vec<_>>();
@@ -406,34 +408,92 @@ pub(super) async fn publish_inline_batch(
         }
     }
 
+    let candidate_ids = CandidateIds::new(publications, &candidates);
+    let recheck = SessionRecheck::new(state, request, user)?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let mut transaction = client
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    lock_share_topology(&transaction, &user.id).await?;
-    if !candidates.is_empty() {
-        let savepoint = transaction
-            .transaction()
+    let [uploads, nodes, heads, shares] = candidate_ids.reads(&user.id);
+    let opened = pipeline(
+        &transaction,
+        [
+            share_topology_lock(&user.id),
+            recheck.statement(),
+            signing_identities(&user.id),
+            statement("SAVEPOINT inline_batch"),
+            uploads,
+            nodes,
+            heads,
+            shares,
+        ],
+    )
+    .await;
+    match opened {
+        Ok(
+            [
+                _,
+                session,
+                active_identities,
+                _,
+                uploads,
+                nodes,
+                heads,
+                shares,
+            ],
+        ) => {
+            recheck.confirm(&session)?;
+            confirm_signing_identities(identities, &active_identities)?;
+            match publish_batch(
+                &transaction,
+                user,
+                publications,
+                &candidates,
+                [uploads, nodes, heads, shares],
+            )
             .await
-            .map_err(error::ErrorInternalServerError)?;
-        match publish_batch(&savepoint, user, publications, &candidates).await {
-            Ok(published) => {
-                savepoint
-                    .commit()
-                    .await
-                    .map_err(error::ErrorInternalServerError)?;
-                for (index, response) in published {
-                    outcomes[index] = Some(Ok(response));
+            {
+                Ok(published) => {
+                    for (index, response) in published {
+                        outcomes[index] = Some(Ok(response));
+                    }
+                }
+                Err(failure) => {
+                    transaction
+                        .batch_execute("ROLLBACK TO SAVEPOINT inline_batch")
+                        .await
+                        .map_err(error::ErrorInternalServerError)?;
+                    log::warn!(
+                        "inline publication batch fell back to per-file publication: {failure}"
+                    );
                 }
             }
-            Err(failure) => {
-                savepoint
-                    .rollback()
-                    .await
-                    .map_err(error::ErrorInternalServerError)?;
-                log::warn!("inline publication batch fell back to per-file publication: {failure}");
-            }
+        }
+        Err(failure) => {
+            // One row the batch could not read or lock must not fail the
+            // whole window; each file then finds its own outcome.
+            log::warn!("inline publication batch fell back to per-file publication: {failure}");
+            transaction
+                .rollback()
+                .await
+                .map_err(error::ErrorInternalServerError)?;
+            transaction = client
+                .transaction()
+                .await
+                .map_err(error::ErrorInternalServerError)?;
+            let [_, session, active_identities] = pipeline(
+                &transaction,
+                [
+                    share_topology_lock(&user.id),
+                    recheck.statement(),
+                    signing_identities(&user.id),
+                ],
+            )
+            .await
+            .map_err(error::ErrorInternalServerError)?;
+            recheck.confirm(&session)?;
+            confirm_signing_identities(identities, &active_identities)?;
         }
     }
     individual.extend(
@@ -448,13 +508,23 @@ pub(super) async fn publish_inline_batch(
             .transaction()
             .await
             .map_err(error::ErrorInternalServerError)?;
-        let published = publish_record_in_transaction(
-            &savepoint,
-            user,
-            publication.upload,
-            publication.decoded,
-            Some(publication.metadata),
-        )
+        let published = async {
+            let reads = pipeline(
+                &savepoint,
+                publication_reads(&user.id, publication.upload, publication.decoded),
+            )
+            .await
+            .map_err(error::ErrorInternalServerError)?;
+            publish_record_in_transaction(
+                &savepoint,
+                user,
+                publication.upload,
+                publication.decoded,
+                Some(publication.metadata),
+                reads,
+            )
+            .await
+        }
         .await;
         let finished = if published.is_ok() {
             savepoint.commit().await
@@ -507,143 +577,157 @@ struct LockedNode {
     storage_name: String,
 }
 
-/// Checks every candidate under the row locks the per-file path takes and
+/// What one batch reads about its candidates, parallel to them.
+struct CandidateIds<'a> {
+    uploads: Vec<&'a str>,
+    nodes: Vec<&'a str>,
+    parents: Vec<Option<&'a str>>,
+}
+
+impl<'a> CandidateIds<'a> {
+    fn new(publications: &[InlinePublication<'a>], candidates: &[usize]) -> Self {
+        let uploads = candidates
+            .iter()
+            .map(|index| publications[*index].upload)
+            .collect::<Vec<_>>();
+        Self {
+            uploads: uploads.iter().map(|upload| upload.id.as_str()).collect(),
+            nodes: uploads
+                .iter()
+                .map(|upload| upload.node_id.as_str())
+                .collect(),
+            parents: uploads
+                .iter()
+                .map(|upload| upload.parent_id.as_deref())
+                .collect(),
+        }
+    }
+
+    /// The uploads, nodes and heads under the row locks the per-file path
+    /// takes, then the share states over them. A published node anchors its
+    /// own share checks; a new one its parent's.
+    fn reads(&'a self, owner_id: &'a str) -> [Statement<'a>; 4] {
+        [
+            statement(
+                "
+                    SELECT id, status FROM vault_uploads
+                    WHERE id = ANY($1::text[]) AND owner_id = $2
+                    ORDER BY id
+                    FOR UPDATE
+                ",
+            )
+            .bind(&self.uploads)
+            .bind(owner_id),
+            statement(
+                "
+                    SELECT id, owner_id, parent_id, entry_type, e2ee_state,
+                           current_generation_number, storage_name
+                    FROM visible_files AS files
+                    WHERE id = ANY($1::text[])
+                    ORDER BY id
+                    FOR UPDATE
+                ",
+            )
+            .bind(&self.nodes),
+            statement(
+                "
+                    SELECT node_id, record_version, record_hash
+                    FROM vault_node_heads
+                    WHERE node_id = ANY($1::text[])
+                    ORDER BY node_id
+                    FOR UPDATE
+                ",
+            )
+            .bind(&self.nodes),
+            statement(
+                "
+                    WITH RECURSIVE anchors AS (
+                      SELECT DISTINCT COALESCE(existing.id, batch.parent_id) AS id
+                      FROM unnest($1::text[], $3::text[]) AS batch(node_id, parent_id)
+                      LEFT JOIN visible_files AS existing ON existing.id = batch.node_id
+                    ), ancestors AS (
+                      SELECT files.id AS anchor_id, files.id, files.parent_id,
+                             ARRAY[files.id]::text[] AS visited_ids, 0::integer AS depth
+                      FROM anchors
+                      INNER JOIN visible_files AS files ON files.id = anchors.id
+                      WHERE files.owner_id = $2
+                      UNION ALL
+                      SELECT child.anchor_id, parent.id, parent.parent_id,
+                             child.visited_ids || parent.id, child.depth + 1
+                      FROM visible_files AS parent
+                      INNER JOIN ancestors AS child ON child.parent_id = parent.id
+                      WHERE parent.owner_id = $2
+                        AND child.depth < 100
+                        AND NOT parent.id = ANY(child.visited_ids)
+                    )
+                    SELECT ancestors.anchor_id,
+                           COALESCE(bool_or(
+                             shares.status = 'rotating' OR shares.publication_fenced
+                           ), FALSE) AS blocked,
+                           COALESCE(bool_or(
+                             shares.status = 'active' AND shares.publication_fenced = FALSE
+                           ), FALSE) AS share_sync_required
+                    FROM ancestors
+                    LEFT JOIN vault_shares AS shares
+                      ON shares.root_node_id = ancestors.id AND shares.owner_id = $2
+                    GROUP BY ancestors.anchor_id
+                ",
+            )
+            .bind(&self.nodes)
+            .bind(owner_id)
+            .bind(&self.parents),
+        ]
+    }
+}
+
+/// Checks every candidate from the outcomes of `CandidateIds::reads` and
 /// writes the ones that pass with one statement per table. Candidates that
 /// fail are left for the per-file path.
 async fn publish_batch(
-    transaction: &deadpool_postgres::Transaction<'_>,
+    transaction: &impl GenericClient,
     user: &SessionPrincipal,
     publications: &[InlinePublication<'_>],
     candidates: &[usize],
+    [upload_statuses, nodes, heads, share_states]: [Outcome; 4],
 ) -> Result<Vec<(usize, PublishResponse)>> {
-    let upload_ids = candidates
+    let upload_statuses = upload_statuses
+        .rows
         .iter()
-        .map(|index| publications[*index].upload.id.as_str())
-        .collect::<Vec<_>>();
-    let node_ids = candidates
+        .map(|row| (row.get::<_, String>("id"), row.get::<_, String>("status")))
+        .collect::<HashMap<_, _>>();
+    let nodes = nodes
+        .rows
         .iter()
-        .map(|index| publications[*index].upload.node_id.as_str())
-        .collect::<Vec<_>>();
-    let upload_statuses = query_cached(
-        transaction,
-        "
-            SELECT id, status FROM vault_uploads
-            WHERE id = ANY($1::text[]) AND owner_id = $2
-            ORDER BY id
-            FOR UPDATE
-        ",
-        &[&upload_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| (row.get::<_, String>("id"), row.get::<_, String>("status")))
-    .collect::<HashMap<_, _>>();
-    let nodes = query_cached(
-        transaction,
-        "
-            SELECT id, owner_id, parent_id, entry_type, e2ee_state,
-                   current_generation_number, storage_name
-            FROM visible_files AS files
-            WHERE id = ANY($1::text[])
-            ORDER BY id
-            FOR UPDATE
-        ",
-        &[&node_ids],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<_, String>("id"),
-            LockedNode {
-                owner_id: row.get("owner_id"),
-                parent_id: row.get("parent_id"),
-                entry_type: row.get("entry_type"),
-                e2ee_state: row.get("e2ee_state"),
-                current_generation_number: row.get("current_generation_number"),
-                storage_name: row.get("storage_name"),
-            },
-        )
-    })
-    .collect::<HashMap<_, _>>();
-    let heads = query_cached(
-        transaction,
-        "
-            SELECT node_id, record_version, record_hash
-            FROM vault_node_heads
-            WHERE node_id = ANY($1::text[])
-            ORDER BY node_id
-            FOR UPDATE
-        ",
-        &[&node_ids],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<_, String>("node_id"),
+        .map(|row| {
             (
-                row.get::<_, i64>("record_version"),
-                row.get::<_, Vec<u8>>("record_hash"),
-            ),
-        )
-    })
-    .collect::<HashMap<_, _>>();
-    // A published node anchors its own share checks; a new one its parent's.
-    let anchor = |index: usize| {
-        let upload = publications[index].upload;
-        if nodes.contains_key(&upload.node_id) {
-            Some(upload.node_id.as_str())
-        } else {
-            upload.parent_id.as_deref()
-        }
-    };
-    let anchors = candidates
+                row.get::<_, String>("id"),
+                LockedNode {
+                    owner_id: row.get("owner_id"),
+                    parent_id: row.get("parent_id"),
+                    entry_type: row.get("entry_type"),
+                    e2ee_state: row.get("e2ee_state"),
+                    current_generation_number: row.get("current_generation_number"),
+                    storage_name: row.get("storage_name"),
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let heads = heads
+        .rows
         .iter()
-        .filter_map(|index| anchor(*index))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let share_states = if anchors.is_empty() {
-        HashMap::new()
-    } else {
-        query_cached(
-            transaction,
-            "
-                WITH RECURSIVE ancestors AS (
-                  SELECT files.id AS anchor_id, files.id, files.parent_id,
-                         ARRAY[files.id]::text[] AS visited_ids, 0::integer AS depth
-                  FROM visible_files AS files
-                  WHERE files.id = ANY($1::text[]) AND files.owner_id = $2
-                  UNION ALL
-                  SELECT child.anchor_id, parent.id, parent.parent_id,
-                         child.visited_ids || parent.id, child.depth + 1
-                  FROM visible_files AS parent
-                  INNER JOIN ancestors AS child ON child.parent_id = parent.id
-                  WHERE parent.owner_id = $2
-                    AND child.depth < 100
-                    AND NOT parent.id = ANY(child.visited_ids)
-                )
-                SELECT ancestors.anchor_id,
-                       COALESCE(bool_or(
-                         shares.status = 'rotating' OR shares.publication_fenced
-                       ), FALSE) AS blocked,
-                       COALESCE(bool_or(
-                         shares.status = 'active' AND shares.publication_fenced = FALSE
-                       ), FALSE) AS share_sync_required
-                FROM ancestors
-                LEFT JOIN vault_shares AS shares
-                  ON shares.root_node_id = ancestors.id AND shares.owner_id = $2
-                GROUP BY ancestors.anchor_id
-            ",
-            &[&anchors, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?
-        .into_iter()
+        .map(|row| {
+            (
+                row.get::<_, String>("node_id"),
+                (
+                    row.get::<_, i64>("record_version"),
+                    row.get::<_, Vec<u8>>("record_hash"),
+                ),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let share_states = share_states
+        .rows
+        .iter()
         .map(|row| {
             (
                 row.get::<_, String>("anchor_id"),
@@ -653,7 +737,14 @@ async fn publish_batch(
                 ),
             )
         })
-        .collect::<HashMap<_, _>>()
+        .collect::<HashMap<_, _>>();
+    let anchor = |index: usize| {
+        let upload = publications[index].upload;
+        if nodes.contains_key(&upload.node_id) {
+            Some(upload.node_id.as_str())
+        } else {
+            upload.parent_id.as_deref()
+        }
     };
 
     // The conditions publish_record_in_transaction enforces, in the order it
@@ -762,10 +853,11 @@ async fn publish_batch(
     }
 
     // The statements and their order are those of publish_record_in_transaction.
+    let mut writes = Vec::with_capacity(13);
     if !inserted.ids.is_empty() {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                 INSERT INTO files (
                   id, owner_id, original_name, storage_name, mime_type,
                   size_bytes, entry_type, parent_id, checksum_sha256,
@@ -784,26 +876,23 @@ async fn publish_batch(
                   checksum_sha256, object_etag, generation_number, generation_id
                 )
             ",
-            &[
-                &inserted.ids,
-                &inserted.original_names,
-                &inserted.storage_names,
-                &inserted.size_bytes,
-                &inserted.parent_ids,
-                &inserted.checksums,
-                &inserted.etags,
-                &inserted.generation_numbers,
-                &inserted.generation_ids,
-                &user.id,
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&inserted.ids)
+            .bind(&inserted.original_names)
+            .bind(&inserted.storage_names)
+            .bind(&inserted.size_bytes)
+            .bind(&inserted.parent_ids)
+            .bind(&inserted.checksums)
+            .bind(&inserted.etags)
+            .bind(&inserted.generation_numbers)
+            .bind(&inserted.generation_ids)
+            .bind(&user.id),
+        );
     }
     if !replaced.ids.is_empty() {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                 UPDATE files
                 SET original_name = batch.original_name,
                     storage_name = batch.storage_name,
@@ -824,48 +913,43 @@ async fn publish_batch(
                 )
                 WHERE files.id = batch.id AND files.owner_id = $9
             ",
-            &[
-                &replaced.ids,
-                &replaced.original_names,
-                &replaced.storage_names,
-                &replaced.size_bytes,
-                &replaced.checksums,
-                &replaced.etags,
-                &replaced.generation_numbers,
-                &replaced.generation_ids,
-                &user.id,
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&replaced.ids)
+            .bind(&replaced.original_names)
+            .bind(&replaced.storage_names)
+            .bind(&replaced.size_bytes)
+            .bind(&replaced.checksums)
+            .bind(&replaced.etags)
+            .bind(&replaced.generation_numbers)
+            .bind(&replaced.generation_ids)
+            .bind(&user.id),
+        );
     }
     if !superseded_node_ids.is_empty() {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                 UPDATE vault_object_generations
                 SET status = 'retired', retired_at = now()
                 WHERE node_id = ANY($1::text[]) AND status = 'published'
             ",
-            &[&superseded_node_ids],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-        execute_cached(
-            transaction,
-            "
+            )
+            .bind(&superseded_node_ids),
+        );
+        writes.push(
+            statement(
+                "
                 INSERT INTO storage_deletion_jobs (object_key)
                 SELECT unnest($1::text[])
                 ON CONFLICT (object_key) DO NOTHING
             ",
-            &[&superseded_objects],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&superseded_objects),
+        );
     }
-    execute_cached(
-        transaction,
-        "
+    writes.push(
+        statement(
+            "
             INSERT INTO vault_node_records (
               node_id, owner_id, record_version, record_hash,
               previous_record_hash, bootstrap_cbor, bootstrap_signature,
@@ -884,25 +968,22 @@ async fn publish_batch(
               manifest_hash, signer_key_version
             )
         ",
-        &[
-            &records.node_ids,
-            &records.record_versions,
-            &records.record_hashes,
-            &records.previous_record_hashes,
-            &records.bootstrap_cbors,
-            &records.signatures,
-            &records.encrypted_manifests,
-            &records.manifest_hashes,
-            &records.signer_key_versions,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+        )
+        .bind(&records.node_ids)
+        .bind(&records.record_versions)
+        .bind(&records.record_hashes)
+        .bind(&records.previous_record_hashes)
+        .bind(&records.bootstrap_cbors)
+        .bind(&records.signatures)
+        .bind(&records.encrypted_manifests)
+        .bind(&records.manifest_hashes)
+        .bind(&records.signer_key_versions)
+        .bind(&user.id),
+    );
     if !synced_node_ids.is_empty() {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                 INSERT INTO vault_share_sync_jobs (node_id, owner_id, record_version)
                 SELECT batch.node_id, $3, batch.record_version
                 FROM unnest($1::text[], $2::bigint[]) AS batch(node_id, record_version)
@@ -913,26 +994,27 @@ async fn publish_batch(
                   last_error = NULL,
                   updated_at = now()
             ",
-            &[&synced_node_ids, &synced_versions, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&synced_node_ids)
+            .bind(&synced_versions)
+            .bind(&user.id),
+        );
     }
     if !unsynced_node_ids.is_empty() {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                 DELETE FROM vault_share_sync_jobs
                 WHERE node_id = ANY($1::text[]) AND owner_id = $2
             ",
-            &[&unsynced_node_ids, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&unsynced_node_ids)
+            .bind(&user.id),
+        );
     }
-    execute_cached(
-        transaction,
-        "
+    writes.push(
+        statement(
+            "
             INSERT INTO vault_wrappers (
               wrapper_id, owner_id, node_id, parent_node_id,
               wrapper_kind, record_version, canonical_cbor, wrapper_hash
@@ -948,22 +1030,19 @@ async fn publish_batch(
               record_version, canonical_cbor, wrapper_hash
             )
         ",
-        &[
-            &wrappers.wrapper_ids,
-            &wrappers.node_ids,
-            &wrappers.parent_node_ids,
-            &wrappers.kinds,
-            &wrappers.record_versions,
-            &wrappers.canonical_cbors,
-            &wrappers.hashes,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    execute_cached(
-        transaction,
-        "
+        )
+        .bind(&wrappers.wrapper_ids)
+        .bind(&wrappers.node_ids)
+        .bind(&wrappers.parent_node_ids)
+        .bind(&wrappers.kinds)
+        .bind(&wrappers.record_versions)
+        .bind(&wrappers.canonical_cbors)
+        .bind(&wrappers.hashes)
+        .bind(&user.id),
+    );
+    writes.push(
+        statement(
+            "
             INSERT INTO vault_node_heads (node_id, owner_id, record_version, record_hash)
             SELECT batch.node_id, $4, batch.record_version, batch.record_hash
             FROM unnest($1::text[], $2::bigint[], $3::bytea[])
@@ -973,18 +1052,15 @@ async fn publish_batch(
               record_hash = EXCLUDED.record_hash,
               updated_at = now()
         ",
-        &[
-            &records.node_ids,
-            &records.record_versions,
-            &records.record_hashes,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    execute_cached(
-        transaction,
-        "
+        )
+        .bind(&records.node_ids)
+        .bind(&records.record_versions)
+        .bind(&records.record_hashes)
+        .bind(&user.id),
+    );
+    writes.push(
+        statement(
+            "
             INSERT INTO vault_object_generations (
               node_id, owner_id, generation_number, generation_id,
               object_key, ciphertext_length, chunk_count,
@@ -1001,34 +1077,36 @@ async fn publish_batch(
               ciphertext_length, chunk_count, ciphertext_merkle_root
             )
         ",
-        &[
-            &records.node_ids,
-            &records.generation_numbers,
-            &records.generation_ids,
-            &records.object_keys,
-            &records.ciphertext_lengths,
-            &records.chunk_counts,
-            &records.ciphertext_merkle_roots,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    touch_ancestor_collection_set(transaction, &touched_parent_ids, &user.id)
+        )
+        .bind(&records.node_ids)
+        .bind(&records.generation_numbers)
+        .bind(&records.generation_ids)
+        .bind(&records.object_keys)
+        .bind(&records.ciphertext_lengths)
+        .bind(&records.chunk_counts)
+        .bind(&records.ciphertext_merkle_roots)
+        .bind(&user.id),
+    );
+    if !touched_parent_ids.is_empty() {
+        writes.push(ancestor_collection_set_touch(&touched_parent_ids, &user.id));
+    }
+    let published = writes.len();
+    writes.push(
+        statement(
+            "
+                UPDATE vault_uploads
+                SET status = 'published', published_at = now()
+                WHERE id = ANY($1::text[]) AND owner_id = $2
+                  AND status IN ('pending', 'completing')
+            ",
+        )
+        .bind(&published_upload_ids)
+        .bind(&user.id),
+    );
+    let published = pipeline_all(transaction, &writes)
         .await
-        .map_err(error::ErrorInternalServerError)?;
-    let published = execute_cached(
-        transaction,
-        "
-            UPDATE vault_uploads
-            SET status = 'published', published_at = now()
-            WHERE id = ANY($1::text[]) AND owner_id = $2
-              AND status IN ('pending', 'completing')
-        ",
-        &[&published_upload_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+        .map_err(error::ErrorInternalServerError)?[published]
+        .affected;
     if published != published_upload_ids.len() as u64 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }
@@ -1142,7 +1220,7 @@ struct WrapperColumns<'a> {
 }
 
 impl<'a> WrapperColumns<'a> {
-    /// The owner wrappers replace_owner_wrappers writes for one record.
+    /// The owner wrappers node_record_writes stores for one record.
     fn push(&mut self, decoded: &'a DecodedNodeRecord) -> Result<()> {
         for material in &decoded.wrappers {
             let wrapper = &material.record;
@@ -1180,7 +1258,9 @@ mod tests {
             .map(|(_, tail)| tail)
             .unwrap();
         // One owner-wide lock and one commit cover the whole window.
-        assert_eq!(publication.matches("lock_share_topology(").count(), 1);
+        // Opening again after a failed read phase takes the lock again.
+        assert_eq!(publication.matches("share_topology_lock(").count(), 2);
+        assert_eq!(publication.matches("recheck.confirm(&session)?").count(), 2);
         assert_eq!(
             publication
                 .matches("transaction\n        .commit()")
@@ -1190,7 +1270,8 @@ mod tests {
         // Files the batch cannot vouch for, and a batch whose writes fail,
         // fall back to the shared per-file publication in a savepoint.
         assert!(publication.contains("publish_record_in_transaction("));
-        assert!(publication.contains("savepoint\n                    .rollback()"));
+        assert!(publication.contains("ROLLBACK TO SAVEPOINT inline_batch"));
+        assert!(publication.contains("savepoint.rollback()"));
         // Every write covers the whole batch.
         let writes = production
             .split_once("async fn publish_batch(")
@@ -1223,6 +1304,7 @@ mod tests {
 
 #[cfg(test)]
 mod database_tests {
+    use actix_web::HttpRequest;
     use actix_web::cookie::Cookie;
     use actix_web::test::TestRequest;
     use bytes::Bytes;
@@ -1230,14 +1312,19 @@ mod database_tests {
     use super::super::super::upload_reservations::{
         MAX_PENDING_UPLOADS, is_reservation_contention,
     };
-    use super::super::{abort_vault_upload_row, publish_record_transaction, random_id};
+    use super::super::{
+        SigningIdentity, abort_vault_upload_row, active_signing_identities,
+        publish_record_transaction, random_id, stage_vault_upload,
+    };
     use super::*;
     use crate::e2ee::{BootstrapRecord, DecodedWrapper, VerifiedNodeRecord, WrapperMaterialRecord};
 
     const CIPHERTEXT_LENGTH: u64 = 4_112;
 
     struct Owner {
+        request: HttpRequest,
         user: SessionPrincipal,
+        identities: Vec<SigningIdentity>,
         tag: String,
         folder: String,
     }
@@ -1300,7 +1387,61 @@ mod database_tests {
         let user = crate::auth::require_principal(state, &request)
             .await
             .unwrap();
-        Owner { user, tag, folder }
+        let identities = active_signing_identities(state, &user).await.unwrap();
+        assert_eq!(identities.len(), 1);
+        Owner {
+            request,
+            user,
+            identities,
+            tag,
+            folder,
+        }
+    }
+
+    async fn publish_alone(
+        state: &AppState,
+        owner: &Owner,
+        upload: &VaultUpload,
+        item: &Item,
+    ) -> Result<PublishResponse> {
+        publish_record_transaction(
+            state,
+            &owner.request,
+            &owner.user,
+            upload,
+            &owner.identities,
+            &item.decoded,
+            Some(&metadata(item)),
+        )
+        .await
+        .map(|published| published.expect("the upload was not published before"))
+    }
+
+    async fn publish_together(
+        state: &AppState,
+        owner: &Owner,
+        uploads: &[VaultUpload],
+        window: &[Item],
+    ) -> Result<Vec<Result<PublishResponse>>> {
+        let metadata = window.iter().map(metadata).collect::<Vec<_>>();
+        let publications = window
+            .iter()
+            .zip(uploads)
+            .zip(&metadata)
+            .map(|((item, upload), metadata)| InlinePublication {
+                upload,
+                decoded: &item.decoded,
+                metadata,
+            })
+            .collect::<Vec<_>>();
+        publish_inline_batch(
+            state,
+            &owner.request,
+            &owner.user,
+            &owner.identities,
+            &publications,
+        )
+        .await
     }
 
     fn label(slot: &str, generation: u64, name: &str) -> [u8; 32] {
@@ -1575,15 +1716,7 @@ mod database_tests {
             let upload = staged(stage(state, &owner, std::slice::from_ref(&seed)).await)
                 .pop()
                 .unwrap();
-            publish_record_transaction(
-                state,
-                &owner.user,
-                &upload,
-                &seed.decoded,
-                Some(&metadata(&seed)),
-            )
-            .await
-            .unwrap();
+            publish_alone(state, &owner, &upload, &seed).await.unwrap();
             let seed_hash = seed.decoded.verified.record_hash;
             let seed_decoded = &seed.decoded;
 
@@ -1620,36 +1753,16 @@ mod database_tests {
                 Some(&folder),
             ));
             let uploads = staged(stage(state, &owner, &window).await);
-            let metadata = window.iter().map(metadata).collect::<Vec<_>>();
 
             let before = statement_calls(state).await;
             let outcomes = if batched {
-                let publications = window
-                    .iter()
-                    .zip(&uploads)
-                    .zip(&metadata)
-                    .map(|((item, upload), metadata)| InlinePublication {
-                        upload,
-                        decoded: &item.decoded,
-                        metadata,
-                    })
-                    .collect::<Vec<_>>();
-                publish_inline_batch(state, &owner.user, &publications)
+                publish_together(state, &owner, &uploads, &window)
                     .await
                     .unwrap()
             } else {
                 let mut outcomes = Vec::new();
-                for ((item, upload), metadata) in window.iter().zip(&uploads).zip(&metadata) {
-                    outcomes.push(
-                        publish_record_transaction(
-                            state,
-                            &owner.user,
-                            upload,
-                            &item.decoded,
-                            Some(metadata),
-                        )
-                        .await,
-                    );
+                for (item, upload) in window.iter().zip(&uploads) {
+                    outcomes.push(publish_alone(state, &owner, upload, item).await);
                 }
                 outcomes
             };
@@ -1712,6 +1825,166 @@ mod database_tests {
         assert_eq!(batched_state, one_by_one_state);
     }
 
+    /// The session and the signing key are checked by the transaction that
+    /// publishes, whichever way a record gets there.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn publication_rechecks_the_session_and_the_signing_key() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        for (scenario, revoke, status) in [
+            (
+                "f",
+                "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = $1",
+                actix_web::http::StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "g",
+                "UPDATE vault_identity_keys SET status = 'retired', retired_at = now() WHERE user_id = $1",
+                actix_web::http::StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let owner = owner(&state, scenario).await;
+            let folder = owner.folder.clone();
+            let window = ["leftfile", "rightfile"].map(|slot| {
+                item(
+                    &owner,
+                    record(&owner, slot, Some(&folder), 1, 1, None),
+                    Some(&folder),
+                )
+            });
+            let uploads = staged(stage(&state, &owner, &window).await);
+            state.db.execute(revoke, &[&owner.user.id]).await.unwrap();
+
+            let alone = publish_alone(&state, &owner, &uploads[0], &window[0])
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(alone.as_response_error().status_code(), status);
+            let together = publish_together(&state, &owner, &uploads, &window)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(together.as_response_error().status_code(), status);
+
+            let left: i64 = state
+                .db
+                .query_one(
+                    "
+                        SELECT (SELECT count(*) FROM vault_node_records WHERE owner_id = $1)
+                          + (SELECT count(*) FROM vault_uploads
+                             WHERE owner_id = $1 AND status <> 'pending')
+                    ",
+                    &[&owner.user.id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(left, 0, "a refused publication must leave nothing behind");
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_published_upload_is_recognized_and_an_expired_one_refused() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "h").await;
+        let folder = owner.folder.clone();
+        let window = ["repeated", "outdated"].map(|slot| {
+            item(
+                &owner,
+                record(&owner, slot, Some(&folder), 1, 1, None),
+                Some(&folder),
+            )
+        });
+        let uploads = staged(stage(&state, &owner, &window).await);
+        publish_alone(&state, &owner, &uploads[0], &window[0])
+            .await
+            .unwrap();
+        let again = publish_record_transaction(
+            &state,
+            &owner.request,
+            &owner.user,
+            &uploads[0],
+            &owner.identities,
+            &window[0].decoded,
+            Some(&metadata(&window[0])),
+        )
+        .await
+        .unwrap();
+        assert!(again.is_none(), "a lost answer must not publish twice");
+
+        state
+            .db
+            .execute(
+                "UPDATE vault_uploads SET expires_at = now() - interval '1 second' WHERE id = $1",
+                &[&uploads[1].id],
+            )
+            .await
+            .unwrap();
+        let expired = publish_alone(&state, &owner, &uploads[1], &window[1])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            expired.as_response_error().status_code(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_generation_that_is_already_uploaded_is_a_conflict() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "i").await;
+        let folder = owner.folder.clone();
+        let new_file = || {
+            item(
+                &owner,
+                record(&owner, "contested", Some(&folder), 1, 1, None),
+                Some(&folder),
+            )
+        };
+        let winner = [new_file()];
+        let uploads = staged(stage(&state, &owner, &winner).await);
+        publish_alone(&state, &owner, &uploads[0], &winner[0])
+            .await
+            .unwrap();
+
+        // The same first version of the same file, encrypted by another tab.
+        let mut loser = new_file();
+        loser.init.generation_id = encode_bytes([7_u8; 16]);
+        // Large enough for a multipart upload, which reserves without a bucket.
+        loser.init.ciphertext_length = 32 * 1024 * 1024 + 8_192 + 9 * 16;
+        loser.init.chunk_count = 9;
+        let conflict = stage_vault_upload(&state, &owner.request, &owner.user, &loser.init, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            conflict.as_response_error().status_code(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+        let pending: i64 = state
+            .db
+            .query_one(
+                "SELECT pending_uploads FROM user_storage_usage WHERE owner_id = $1",
+                &[&owner.user.id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(pending, 0, "a refused upload must not keep a reservation");
+    }
+
     /// Reports the statements one window of new files costs. Run with
     /// --nocapture; the bounds only guard against a per-file regression.
     #[actix_web::test]
@@ -1741,35 +2014,16 @@ mod database_tests {
             let before = statement_calls(&state).await.unwrap();
             let uploads = staged(stage(&state, &owner, &window).await);
             let staged_at = statement_calls(&state).await.unwrap();
-            let metadata = window.iter().map(metadata).collect::<Vec<_>>();
             if batched {
-                let publications = window
-                    .iter()
-                    .zip(&uploads)
-                    .zip(&metadata)
-                    .map(|((item, upload), metadata)| InlinePublication {
-                        upload,
-                        decoded: &item.decoded,
-                        metadata,
-                    })
-                    .collect::<Vec<_>>();
-                for outcome in publish_inline_batch(&state, &owner.user, &publications)
+                for outcome in publish_together(&state, &owner, &uploads, &window)
                     .await
                     .unwrap()
                 {
                     outcome.unwrap();
                 }
             } else {
-                for ((item, upload), metadata) in window.iter().zip(&uploads).zip(&metadata) {
-                    publish_record_transaction(
-                        &state,
-                        &owner.user,
-                        upload,
-                        &item.decoded,
-                        Some(metadata),
-                    )
-                    .await
-                    .unwrap();
+                for (item, upload) in window.iter().zip(&uploads) {
+                    publish_alone(&state, &owner, upload, item).await.unwrap();
                 }
             }
             let published_at = statement_calls(&state).await.unwrap();

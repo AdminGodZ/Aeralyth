@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeInlineEncryption } from "@/features/vault/fake-inline-encryption";
 
 import { createFetchBackedXhr } from "@/features/vault/fake-storage-xhr";
-import type { VaultCryptoClient } from "@/features/vault/vault-client";
+import {
+  type VaultCryptoClient,
+  VaultWorkerError,
+} from "@/features/vault/vault-client";
 import type { VaultEncryptionInput } from "@/features/vault/vault-messages";
 import type { InlineUploadEntry } from "@/features/vault/vault-wire";
 
@@ -23,12 +26,14 @@ vi.mock("@/features/vault/vault-api", async (importOriginal) => ({
 import {
   uploadEncryptedSelections,
   VAULT_INLINE_FILE_MAX_BYTES,
+  VAULT_INLINE_LARGE_FILE_MAX_BYTES,
 } from "@/features/vault/encrypted-upload";
 import { encryptedLength, padmeLength } from "@/features/vault/protocol";
 import { VaultApiError } from "@/features/vault/vault-api";
 import { VAULT_INLINE_UPLOAD_MAX_BYTES } from "@/features/vault/vault-wire";
 
 const CIPHERTEXT_LENGTH = 24;
+const MEBIBYTE = 1024 * 1024;
 
 function paddedCiphertextLength(plaintextBytes: number) {
   return encryptedLength(padmeLength(plaintextBytes)).ciphertextBytes;
@@ -152,6 +157,62 @@ describe("inline small-file uploads", () => {
     );
   });
 
+  it("asks for the parent key only when the worker does not hold it", async () => {
+    const openNode = vi.fn(async () => undefined);
+    await runUpload({
+      names: ["held.txt"],
+      parentFolderId: "fil_parent",
+      openNode,
+    });
+    expect(openNode).not.toHaveBeenCalled();
+
+    const client = createCryptoClient();
+    const startEncryption = client.startEncryption.bind(client);
+    client.startEncryption = vi.fn(async (input: VaultEncryptionInput) => {
+      if (openNode.mock.calls.length === 0) {
+        throw new VaultWorkerError(
+          "The parent folder is locked.",
+          "PARENT_KEY_REQUIRED",
+        );
+      }
+      return startEncryption(input);
+    });
+    await runUpload({
+      names: ["missing.txt"],
+      parentFolderId: "fil_parent",
+      client,
+      openNode,
+    });
+
+    expect(openNode).toHaveBeenCalledOnce();
+    expect(openNode).toHaveBeenCalledWith(
+      "fil_parent",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(client.startEncryption).toHaveBeenCalledTimes(2);
+    expect(vaultApi.publishVaultInlineUploads).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not repeat an encryption that failed for another reason", async () => {
+    const openNode = vi.fn(async () => undefined);
+    const client = createCryptoClient();
+    client.startEncryption = vi.fn(async () => {
+      throw new VaultWorkerError("The vault is locked.", "VAULT_LOCKED");
+    });
+
+    await expect(
+      runUpload({
+        names: ["locked.txt"],
+        parentFolderId: "fil_parent",
+        client,
+        openNode,
+      }),
+    ).rejects.toThrow("The vault is locked.");
+    expect(openNode).not.toHaveBeenCalled();
+    expect(client.startEncryption).toHaveBeenCalledOnce();
+  });
+
   it("rejects a publication that names a different record", async () => {
     vaultApi.publishVaultInlineUploads.mockImplementation(
       async (_csrfToken: string, uploads: InlineUploadEntry[]) => ({
@@ -207,7 +268,7 @@ describe("inline small-file uploads", () => {
     expect(client.abortEncryption).toHaveBeenCalled();
   });
 
-  it("falls back without holding more pending uploads than the client-driven lane", async () => {
+  it("falls back without holding more pending uploads than the API keeps per owner", async () => {
     vi.stubGlobal("navigator", { hardwareConcurrency: 8 });
     vaultApi.publishVaultInlineUploads.mockRejectedValue(
       new VaultApiError("not found", 404),
@@ -253,87 +314,179 @@ describe("inline small-file uploads", () => {
     });
 
     expect(vaultApi.publishVaultUpload).toHaveBeenCalledTimes(60);
-    expect(peakPendingUploads).toBeLessThanOrEqual(4);
+    // Two uploads side by side still fit the twenty the API allows.
+    expect(peakPendingUploads).toBe(8);
   });
 
-  it("sends the largest inline file within the wire limit", () => {
+  it("leaves pending uploads to inline files while both lanes are busy", async () => {
+    vi.stubGlobal("navigator", { hardwareConcurrency: 8 });
+    const directBytes = VAULT_INLINE_LARGE_FILE_MAX_BYTES + 1;
+    let releaseInline: () => void = () => undefined;
+    const inlineAnswer = new Promise<void>((resolve) => {
+      releaseInline = resolve;
+    });
+    vaultApi.publishVaultInlineUploads.mockImplementation(
+      async (_csrfToken: string, uploads: InlineUploadEntry[]) => {
+        await inlineAnswer;
+        return { results: uploads.map(publishedFor) };
+      },
+    );
+    const running = runSizedUpload([
+      ["note.txt", 10],
+      ...Array.from({ length: 12 }, (_, index): [string, number] => [
+        `photo-${index}.jpg`,
+        directBytes,
+      ]),
+    ]);
+    // Hold every storage plan open, so the files in flight can be counted.
+    const plans = vaultApi.initVaultUpload.getMockImplementation();
+    let releasePlans: () => void = () => undefined;
+    const plansHeld = new Promise<void>((resolve) => {
+      releasePlans = resolve;
+    });
+    vaultApi.initVaultUpload.mockImplementation(async (...values) => {
+      await plansHeld;
+      return plans?.(...values);
+    });
+
+    await vi.waitFor(() =>
+      expect(vaultApi.initVaultUpload).toHaveBeenCalledTimes(4),
+    );
+    releaseInline();
+    await vi.waitFor(() =>
+      expect(vaultApi.initVaultUpload).toHaveBeenCalledTimes(8),
+    );
+    releasePlans();
+    expect((await running).storagePuts).toBe(12);
+  });
+
+  it("sends the largest inline files within the wire limit", () => {
+    // Padding and one chunk tag never push either size over the limit, and
+    // the larger one still encrypts as a single chunk.
     expect(paddedCiphertextLength(VAULT_INLINE_FILE_MAX_BYTES)).toBe(
       VAULT_INLINE_FILE_MAX_BYTES + 16,
     );
-    expect(
-      paddedCiphertextLength(VAULT_INLINE_FILE_MAX_BYTES),
-    ).toBeLessThanOrEqual(VAULT_INLINE_UPLOAD_MAX_BYTES);
-    // One byte more pads to the whole limit, which leaves no room for the tag.
-    expect(paddedCiphertextLength(VAULT_INLINE_FILE_MAX_BYTES + 1)).toBe(
-      VAULT_INLINE_UPLOAD_MAX_BYTES + 16,
+    expect(paddedCiphertextLength(VAULT_INLINE_LARGE_FILE_MAX_BYTES)).toBe(
+      VAULT_INLINE_LARGE_FILE_MAX_BYTES + 16,
+    );
+    expect(VAULT_INLINE_LARGE_FILE_MAX_BYTES + 16).toBeLessThanOrEqual(
+      VAULT_INLINE_UPLOAD_MAX_BYTES,
+    );
+    expect(encryptedLength(VAULT_INLINE_LARGE_FILE_MAX_BYTES).chunkCount).toBe(
+      1,
     );
   });
 
-  it("keeps files above the inline size on the client-driven path", async () => {
-    vaultApi.initVaultUpload.mockResolvedValue({
-      uploadId: "upload-large",
-      nodeId: "node-large.bin",
+  it("sends a photo or two inline and larger files directly", async () => {
+    const { names, storagePuts } = await runSizedUpload([
+      ["photo.jpg", 3 * MEBIBYTE],
+      ["chunk.bin", VAULT_INLINE_LARGE_FILE_MAX_BYTES + 1],
+      ["note.txt", 10],
+    ]);
+
+    expect(names.sort()).toEqual(["note.txt", "photo.jpg"]);
+    expect(storagePuts).toBe(1);
+  });
+
+  it("sends larger files directly once a selection holds many of them", async () => {
+    const { names, storagePuts } = await runSizedUpload([
+      ["one.jpg", 3 * MEBIBYTE],
+      ["two.jpg", 3 * MEBIBYTE],
+      ["three.jpg", 3 * MEBIBYTE],
+      ["small.bin", VAULT_INLINE_FILE_MAX_BYTES],
+    ]);
+
+    expect(names).toEqual(["small.bin"]);
+    expect(storagePuts).toBe(3);
+  });
+
+  it("counts a file once when it moves to the client-driven path", async () => {
+    vaultApi.publishVaultInlineUploads.mockImplementation(
+      async (
+        _csrfToken: string,
+        _uploads: InlineUploadEntry[],
+        _signal: AbortSignal,
+        onSent?: (sentBytes: number) => void,
+      ) => {
+        onSent?.(2 * MEBIBYTE);
+        throw new VaultApiError("control body deadline exceeded", 408);
+      },
+    );
+    const progress: number[] = [];
+    const { storagePuts } = await runSizedUpload(
+      [["photo.jpg", 3 * MEBIBYTE]],
+      (processedBytes) => progress.push(processedBytes),
+    );
+
+    expect(storagePuts).toBe(1);
+    expect(progress[0]).toBeGreaterThan(MEBIBYTE);
+    expect(progress).toEqual([...progress].sort((a, b) => a - b));
+    expect(progress.at(-1)).toBe(3 * MEBIBYTE);
+  });
+});
+
+/** Uploads files of the given sizes; `names` are the ones sent inline. */
+async function runSizedUpload(
+  files: Array<[name: string, bytes: number]>,
+  onProgress: (processedBytes: number) => void = () => undefined,
+) {
+  vaultApi.initVaultUpload.mockImplementation(
+    async (
+      _csrfToken: string,
+      payload: { nodeId: string; ciphertextLength: number },
+    ) => ({
+      uploadId: payload.nodeId,
+      nodeId: payload.nodeId,
       mode: "single",
       partSizeBytes: null,
       contentUrl: {
-        url: "https://storage.invalid/large",
-        contentLength: VAULT_INLINE_UPLOAD_MAX_BYTES + 16,
+        url: `https://storage.invalid/${payload.nodeId}`,
+        contentLength: payload.ciphertextLength,
       },
-    });
-    vaultApi.publishVaultUpload.mockResolvedValue({
-      nodeId: "node-large.bin",
+    }),
+  );
+  vaultApi.publishVaultUpload.mockImplementation(
+    async (_csrfToken: string, uploadId: string) => ({
+      nodeId: uploadId,
       generationNumber: 1,
-      generationId: "generation-large.bin",
+      generationId: uploadId.replace("node-", "generation-"),
       recordVersion: 1,
       recordHash: "hash",
       shareSyncRequired: false,
-    });
-    const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await uploadEncryptedSelections({
-      selections: [
-        {
-          file: new File(
-            [new Uint8Array(VAULT_INLINE_FILE_MAX_BYTES + 1)],
-            "large.bin",
-          ),
-          relativePath: "large.bin",
-        },
-        {
-          file: new File(
-            [new Uint8Array(VAULT_INLINE_FILE_MAX_BYTES)],
-            "small.bin",
-          ),
-          relativePath: "small.bin",
-        },
-      ],
-      parentFolderId: null,
-      csrfToken: "csrf",
-      client: createCryptoClient(paddedCiphertextLength),
-      signal: new AbortController().signal,
-      onProgress: () => undefined,
-      onFileStart: () => undefined,
-      onFileComplete: () => undefined,
-    });
-
-    expect(vaultApi.initVaultUpload).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(vaultApi.publishVaultInlineUploads).toHaveBeenCalledTimes(1);
-    const inline: InlineUploadEntry[] =
-      vaultApi.publishVaultInlineUploads.mock.calls[0][1];
-    expect(inline).toHaveLength(1);
-    expect(new TextDecoder().decode(inline[0].record.bootstrapCbor)).toBe(
-      "small.bin",
-    );
-    expect(inline[0].content).toHaveLength(VAULT_INLINE_FILE_MAX_BYTES + 16);
+    }),
+  );
+  const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  await uploadEncryptedSelections({
+    selections: files.map(([name, bytes]) => ({
+      file: new File([new Uint8Array(bytes)], name),
+      relativePath: name,
+    })),
+    parentFolderId: null,
+    csrfToken: "csrf",
+    client: createCryptoClient(paddedCiphertextLength),
+    signal: new AbortController().signal,
+    onProgress,
+    onFileStart: () => undefined,
+    onFileComplete: () => undefined,
   });
-});
+  const inline: InlineUploadEntry[] =
+    vaultApi.publishVaultInlineUploads.mock.calls.flatMap(
+      ([, uploads]) => uploads,
+    );
+  return {
+    names: inline.map(({ record }) =>
+      new TextDecoder().decode(record.bootstrapCbor),
+    ),
+    storagePuts: fetchMock.mock.calls.length,
+  };
+}
 
 function runUpload({
   names,
   parentFolderId = null,
   client = createCryptoClient(),
+  openNode,
   onProgress = () => undefined,
   onFileComplete = () => undefined,
   onFileError,
@@ -341,6 +494,7 @@ function runUpload({
   names: string[];
   parentFolderId?: string | null;
   client?: VaultCryptoClient;
+  openNode?: Parameters<typeof uploadEncryptedSelections>[0]["openNode"];
   onProgress?: (...values: number[]) => void;
   onFileComplete?: (index: number) => void;
   onFileError?: (index: number) => void;
@@ -353,6 +507,7 @@ function runUpload({
     parentFolderId,
     csrfToken: "csrf",
     client,
+    openNode,
     signal: new AbortController().signal,
     onProgress,
     onFileStart: () => undefined,

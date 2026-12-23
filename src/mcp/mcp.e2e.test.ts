@@ -684,6 +684,98 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
     }
   }, 600_000);
 
+  it("stays right while another session changes the same vault", async () => {
+    const other = await startServer(username, password);
+    try {
+      const file = "/Desk/Plans/notes.md";
+      await mcp.text("write_file", { path: file, content: "one\n" });
+      await mcp.text("write_file", { path: "/Desk/keep.md", content: "keep" });
+      expect(await mcp.text("read_file", { path: file })).toContain("one\n");
+
+      // New content, though this session still holds the old one.
+      await other.mcp.text("edit_file", {
+        path: file,
+        edits: [{ old_text: "one", new_text: "two" }],
+      });
+      expect(await mcp.text("read_file", { path: file })).toContain("two\n");
+      expect(await mcp.text("grep", { pattern: "two", path: "/Desk" })).toMatch(
+        /^1 matching/,
+      );
+      expect(
+        await mcp.failure("edit_file", {
+          path: file,
+          edits: [{ old_text: "one", new_text: "three" }],
+        }),
+      ).toContain("not found in the file");
+
+      // The path leads nowhere, then to another file of the same name.
+      await other.mcp.text("rename", { path: "/Desk/Plans", new_name: "Old" });
+      expect(await mcp.failure("read_file", { path: file })).toContain(
+        "Nothing named “Plans” in /Desk.",
+      );
+      await other.mcp.text("write_file", { path: file, content: "new\n" });
+      expect(await mcp.text("read_file", { path: file })).toContain("new\n");
+      await mcp.text("move_to_trash", { path: file });
+      expect(
+        await mcp.text("read_file", { path: "/Desk/Old/notes.md" }),
+      ).toContain("two\n");
+
+      // Both edit the same file at once: an edit either lands or is refused.
+      const log = "/Desk/log.md";
+      await mcp.text("write_file", { path: log, content: "start\n" });
+      const landed: string[] = [];
+      for (let round = 0; round < 6; round += 1) {
+        await Promise.all(
+          [mcp, other.mcp].map(async (session, index) => {
+            const line = `round ${round} session ${index}`;
+            const result = await session.call("edit_file", {
+              path: log,
+              append: `${line}\n`,
+            });
+            if (!result.isError) landed.push(line);
+          }),
+        );
+      }
+      const lines = (await mcp.text("read_file", { path: log })).split("\n");
+      // The first of the two always lands.
+      expect(landed.length).toBeGreaterThanOrEqual(6);
+      expect(lines.filter((line) => line.startsWith("round")).sort()).toEqual(
+        landed.sort(),
+      );
+
+      // A batch reports each clash and repeats nothing.
+      for (const name of ["a.md", "b.md", "c.md"]) {
+        await mcp.text("write_file", {
+          path: `/Desk/From/${name}`,
+          content: name,
+        });
+      }
+      await other.mcp.text("write_file", {
+        path: "/Desk/To/b.md",
+        content: "in the way",
+      });
+      const moved = await mcp.text("move", {
+        paths: ["a.md", "b.md", "c.md", "a.md", "none.md"].map(
+          (name) => `/Desk/From/${name}`,
+        ),
+        destination: "/Desk/To",
+      });
+      expect(moved).toContain("Moved 2 of 5 item(s).");
+      expect(moved).toContain("- /Desk/From/a.md → /Desk/To/a.md");
+      expect(moved).toContain("- /Desk/From/c.md → /Desk/To/c.md");
+      expect(moved).toContain("Something named “b.md” already exists");
+      expect(moved).toContain("a.md was named more than once.");
+      expect(moved).toContain("Nothing named “none.md” in /Desk/From.");
+      expect(await mcp.text("read_file", { path: "/Desk/To/b.md" })).toContain(
+        "in the way",
+      );
+      await mcp.text("delete_permanently", { path: "/Desk" });
+    } finally {
+      other.child.stdin?.end();
+      other.child.kill();
+    }
+  }, 300_000);
+
   it("administers users and changes its own password", async () => {
     try {
       const invited = `mcp-inv-${randomBytes(3).toString("hex")}`;

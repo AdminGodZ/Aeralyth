@@ -125,9 +125,12 @@ export function encryptedNode({
   folder,
   privateKey,
   paddedBytes,
+  previous = null,
 }) {
-  const nodeKey = randomBytes(32);
-  const generation = randomBytes(16);
+  // A rename or move signs the next record of an unchanged generation.
+  const nodeKey = previous?.nodeKey ?? randomBytes(32);
+  const generation = previous?.generation ?? randomBytes(16);
+  const version = (previous?.version ?? 0) + 1;
   const wrapperId = randomBytes(16);
   const kind = parent ? 2 : 1;
   const purpose = `node-wrapper-${kind}-${id}`;
@@ -135,7 +138,7 @@ export function encryptedNode({
   const wrappingKey = derive(
     parentKey,
     wrapperId,
-    `aeralyth/${purpose}/v1/${wrapperText}/1`,
+    `aeralyth/${purpose}/v1/${wrapperText}/${version}`,
   );
   const wrapper = numbered(
     1,
@@ -146,7 +149,7 @@ export function encryptedNode({
     null,
     null,
     null,
-    1,
+    version,
     aesEncrypt(wrappingKey, recordAad(purpose, wrapperText), nodeKey),
     1,
   );
@@ -196,8 +199,8 @@ export function encryptedNode({
     [wrapperId],
     ciphertext.length,
     1,
-    1,
-    null,
+    version,
+    previous?.recordHash ?? null,
     hash(encryptedManifest),
     [hash(wrapper)],
     merkleRoot,
@@ -208,6 +211,7 @@ export function encryptedNode({
     id,
     parent,
     folder,
+    version,
     nodeKey,
     generation,
     wrapperId,

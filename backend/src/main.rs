@@ -6,6 +6,7 @@ mod db;
 mod e2ee;
 mod observability;
 mod passwords;
+mod pipeline;
 mod realtime;
 mod routes;
 mod state;
@@ -136,6 +137,7 @@ async fn main() -> std::io::Result<()> {
     let interactive_validation =
         interactive_validation.observed(metrics.clone(), "interactive_cpu");
     let vault_validation = vault_validation.observed(metrics.clone(), "publication_cpu");
+    let request_pool = db.clone();
     let state = web::Data::new(AppState {
         config: config.clone(),
         db,
@@ -197,6 +199,7 @@ async fn main() -> std::io::Result<()> {
     .bind(&bind_addr)?
     .run();
     let (maintenance_shutdown, maintenance_shutdown_receiver) = watch::channel(false);
+    let request_pool = tokio::spawn(request_pool.keep_warm(maintenance_shutdown_receiver.clone()));
     let realtime = tokio::spawn(realtime::run(
         realtime_hub,
         realtime_database_url,
@@ -217,6 +220,9 @@ async fn main() -> std::io::Result<()> {
     ));
     let result = server.await;
     let _ = maintenance_shutdown.send(true);
+    if let Err(error) = request_pool.await {
+        tracing::error!(%error, "request pool upkeep stopped unexpectedly");
+    }
     if let Err(error) = realtime.await {
         tracing::error!(%error, "realtime runtime stopped unexpectedly");
     }

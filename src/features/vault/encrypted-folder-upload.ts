@@ -32,6 +32,7 @@ export async function publishEncryptedFolderTree({
   existingFolders,
   csrfToken,
   client,
+  withParentKey = (_parentId, wrapKey) => wrapKey(),
   signal,
   shareSyncBatchId,
   priorityParents,
@@ -42,6 +43,11 @@ export async function publishEncryptedFolderTree({
   existingFolders?: Map<string, ExistingUploadNode>;
   csrfToken: string;
   client: VaultCryptoClient;
+  /** Runs work that needs a parent key, loading a key the worker lacks. */
+  withParentKey?<T>(
+    parentId: string | null,
+    wrapKey: () => Promise<T>,
+  ): Promise<T>;
   signal: AbortSignal;
   shareSyncBatchId: string;
   priorityParents?: ReadonlySet<string>;
@@ -126,14 +132,16 @@ export async function publishEncryptedFolderTree({
     if (parentId === undefined) {
       throw new Error("The selected folder hierarchy is invalid.");
     }
-    const started = await client.startEncryption({
-      parentId: parentId || null,
-      entryType: "folder",
-      name: path.slice(path.lastIndexOf("/") + 1),
-      mimeType: null,
-      plaintextBytes: 0,
-      lastModified: Date.now(),
-    });
+    const started = await withParentKey(parentId || null, () =>
+      client.startEncryption({
+        parentId: parentId || null,
+        entryType: "folder",
+        name: path.slice(path.lastIndexOf("/") + 1),
+        mimeType: null,
+        plaintextBytes: 0,
+        lastModified: Date.now(),
+      }),
+    );
     sessions.set(started.sessionId, started.nodeId);
     throwIfAborted(operation.signal, ABORT_MESSAGE);
     const complete = await client.finalizeEncryption(started.sessionId);

@@ -199,7 +199,11 @@ export function VaultBreadcrumbs({
         size="sm"
         className="shrink-0 data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40"
       >
-        <IntentLink href={{ pathname: basePath, query }} {...dropProps(null)}>
+        <IntentLink
+          href={{ pathname: basePath, query }}
+          idlePrefetch={breadcrumbs.length === 1}
+          {...dropProps(null)}
+        >
           <Folder className="size-4" aria-hidden="true" />
           Files
         </IntentLink>
@@ -240,6 +244,9 @@ export function VaultBreadcrumbs({
                   pathname: basePath,
                   query: { folder: breadcrumb.id, ...query },
                 }}
+                // Going back up is the likeliest next step, and any change made
+                // in this folder drops the parent from the router's cache.
+                idlePrefetch={index === breadcrumbs.length - 2}
                 className="max-w-52 truncate rounded-sm px-1 text-muted-foreground transition-colors hover:text-foreground data-[drop-target=true]:bg-primary/10 data-[drop-target=true]:text-foreground data-[drop-target=true]:ring-1 data-[drop-target=true]:ring-primary/40"
                 {...dropProps(breadcrumb.id)}
               >

@@ -8,10 +8,19 @@
 // as an attachment, so the browser saves it as it arrives and nothing is kept
 // in site storage.
 //
+// It also feeds the video and audio preview. A player only asks a service
+// worker for its bytes from a page inside the worker's scope, so the preview
+// puts the player in an empty frame at /download-stream/player/<id>. Each byte
+// range the player requests is passed to that frame, where the app answers
+// with decrypted bytes. The worker keeps nothing between requests, so it does
+// not matter when the browser stops it.
+//
 // Scope is /download-stream/ only: this worker never sees app pages or API
 // requests, and it caches nothing.
 
 const SCOPE_PATH = "/download-stream/";
+const PLAYER_PATH = `${SCOPE_PATH}player/`;
+const MEDIA_PATH = `${SCOPE_PATH}media/`;
 const ID_PATTERN = /^[0-9a-f]{32}$/;
 // A registered stream that is never requested is released, so an abandoned
 // download cannot pin the page's decryption pipeline.
@@ -26,6 +35,12 @@ self.addEventListener("install", () => {
 self.addEventListener("message", (event) => {
   if (event.origin !== self.location.origin) return;
   const data = event.data;
+  // Tells a page apart from an older worker, which cannot feed a player.
+  if (data?.type === "media-support" && data.port instanceof MessagePort) {
+    data.port.postMessage({ type: "media-supported" });
+    data.port.close();
+    return;
+  }
   // Pings carry no data; receiving them keeps this worker alive while a long
   // download streams.
   if (data?.type !== "download") return;
@@ -65,6 +80,15 @@ self.addEventListener("fetch", (event) => {
   ) {
     return;
   }
+  if (url.pathname.startsWith(PLAYER_PATH)) {
+    if (ID_PATTERN.test(url.pathname.slice(PLAYER_PATH.length)))
+      event.respondWith(playerDocument());
+    return;
+  }
+  if (url.pathname.startsWith(MEDIA_PATH)) {
+    event.respondWith(mediaRange(event, url.pathname.slice(MEDIA_PATH.length)));
+    return;
+  }
   const id = url.pathname.slice(SCOPE_PATH.length);
   const entry = pending.get(id);
   // Unknown ids fall through to the server, which answers 204 so the page
@@ -85,6 +109,67 @@ self.addEventListener("fetch", (event) => {
   if (entry.size !== null) headers.set("Content-Length", String(entry.size));
   event.respondWith(new Response(entry.stream, { headers }));
 });
+
+// An empty document that may load media from this site and nothing else.
+function playerDocument() {
+  return new Response("<!doctype html><title>Preview</title>", {
+    headers: {
+      "Content-Type": "text/html;charset=utf-8",
+      "Content-Security-Policy":
+        "default-src 'none'; media-src 'self'; style-src-attr 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+async function mediaRange(event, id) {
+  const failed = (status) =>
+    new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+  const range = /^bytes=(\d+)-(\d*)$/.exec(
+    event.request.headers.get("Range") ?? "",
+  );
+  if (!ID_PATTERN.test(id) || !range) return failed(416);
+  // Only the frame holding this player may answer, and only for its own file.
+  const frames = await self.clients.matchAll({ type: "window" });
+  const frame = frames.find(
+    (client) => new URL(client.url).pathname === `${PLAYER_PATH}${id}`,
+  );
+  if (!frame) return failed(404);
+  const channel = new MessageChannel();
+  const answer = new Promise((resolve) => {
+    channel.port1.onmessage = (message) => resolve(message.data);
+    // A seek abandons the range; the app then stops fetching it first.
+    event.request.signal.addEventListener("abort", () => {
+      channel.port1.postMessage({ type: "cancel" });
+      resolve(null);
+    });
+  });
+  frame.postMessage(
+    {
+      type: "media-range",
+      start: Number(range[1]),
+      end: range[2] ? Number(range[2]) + 1 : null,
+    },
+    [channel.port2],
+  );
+  const read = await answer;
+  channel.port1.close();
+  if (!(read?.blob instanceof Blob)) return failed(404);
+  // Shorter than asked when the rest has not arrived; players ask again.
+  return new Response(read.blob, {
+    status: 206,
+    headers: {
+      "Content-Type": read.type,
+      "Content-Length": String(read.blob.size),
+      "Content-Range": `bytes ${read.start}-${read.start + read.blob.size - 1}/${read.size}`,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
 
 function contentDisposition(fileName) {
   const fallback =

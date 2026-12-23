@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { prefetchArchiveEntries } from "@/features/archive/archive-entry-prefetch";
+import {
+  MAX_ARCHIVE_CONTENT_REQUESTS,
+  MAX_ARCHIVE_SMALL_CONTENT_REQUESTS,
+  prefetchArchiveEntries,
+} from "@/features/archive/archive-entry-prefetch";
 import {
   ARCHIVE_PLAN_BATCH_SIZE,
   ARCHIVE_PLAN_REFILL,
@@ -119,7 +123,7 @@ describe("prefetchArchiveEntries", () => {
     const prefetch = prefetchArchiveEntries(entries, {
       ...noPlans,
       openSource,
-      maxRequests: 3,
+      maxSmallRequests: 3,
     });
 
     const first = prefetch.take(0);
@@ -166,6 +170,29 @@ describe("prefetchArchiveEntries", () => {
     }
     expect(state.peakOpen).toBe(4);
     expect(state.open).toBe(0);
+  });
+
+  it("opens more small files than large ones, whose requests stay open", async () => {
+    const large = files(Array(12).fill(10 * MiB));
+    const small = files(Array(12).fill(1 * MiB));
+    for (const [entries, limit] of [
+      [large, MAX_ARCHIVE_CONTENT_REQUESTS],
+      [small, MAX_ARCHIVE_SMALL_CONTENT_REQUESTS],
+      // Large files fill their own limit; small ones still pass them.
+      [[...large.slice(0, 5), ...small], MAX_ARCHIVE_SMALL_CONTENT_REQUESTS],
+    ] as const) {
+      const { state, openSource } = sources(entries, 5);
+      const prefetch = prefetchArchiveEntries(entries, {
+        ...noPlans,
+        openSource,
+      });
+      prefetch.take(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(state.open).toBe(limit);
+      await prefetch.close();
+      expect(state.peakOpen).toBe(limit);
+    }
   });
 
   it("reads small files whole and keeps large ones at their first chunk", async () => {

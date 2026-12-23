@@ -9,6 +9,10 @@ import {
 } from "@/features/dashboard/folder-upload-conflicts";
 import { partitionGitIgnoredSelections } from "@/features/dashboard/gitignore-filter";
 import {
+  mapWithConcurrency,
+  WeightedSemaphore,
+} from "@/features/vault/bounded-async";
+import {
   readEncryptedFilePrefix,
   readEncryptedFileStream,
 } from "@/features/vault/encrypted-download";
@@ -16,18 +20,25 @@ import {
   createEncryptedFolder,
   uploadEncryptedSelections,
 } from "@/features/vault/encrypted-upload";
+import type {
+  VaultDownloadPlan,
+  VaultManifest,
+} from "@/features/vault/protocol";
 import {
   type FileTreeMutation,
   getVaultMetadataPlans,
   mutateFileTree,
   mutateFileTrees,
+  VaultApiError,
 } from "@/features/vault/vault-api";
 import { moveVaultNode } from "@/features/vault/vault-move";
 import {
   getItemNameError,
+  isStaleHead,
   normalizeItemName,
   renameVaultNode,
 } from "@/features/vault/vault-rename";
+import { CallScope, MAX_FOLDER_ENTRIES } from "@/mcp/call-scope";
 import {
   collectLocalSelections,
   guessMimeType,
@@ -37,6 +48,7 @@ import {
   resolveLocalPath,
   writeStreamAtomically,
 } from "@/mcp/local-files";
+import { inBatches, inOrder } from "@/mcp/ordered";
 import {
   type AeralythSession,
   type Connection,
@@ -58,6 +70,19 @@ export type ResolvedNode = {
   parentId: string | null;
   size: number | null;
   mimeType: string | null;
+  /** The version of the content, when the lookup read it from a listing. */
+  generationId?: string;
+};
+
+/** What the caller will ask about the resolved item, to request it early. */
+type Ahead = {
+  /** The listing, if it is a folder, up to this many entries. */
+  listing?: number;
+  /**
+   * The plan: always, only if it is a file, or only if it is a file whose
+   * content is not already here.
+   */
+  plan?: "always" | "file" | "content";
 };
 
 export type Progress = (done: number, total?: number, message?: string) => void;
@@ -79,6 +104,21 @@ const BINARY_TYPES = new Set([
   "application/vnd.ms-powerpoint",
 ]);
 const REPLACEMENT_PLAN_BATCH = 100;
+const LOOKUP_CONCURRENCY = 16;
+// One batch of plans holds 100, and one of those is the destination's.
+const MOVE_BATCH = 99;
+const MOVE_CONCURRENCY = 4;
+const FOLDERS_AHEAD = 6;
+const PLAN_BATCH_FILES = 50;
+const PLAN_BATCH_BYTES = 64 * 1024 * 1024;
+const PLAN_BATCHES_AHEAD = 2;
+const PLAN_USE_MS = 5 * 60_000;
+const GREP_FILES_AHEAD = 8;
+/** Above this, files are searched one at a time to keep memory low. */
+const LARGE_GREP_BYTES = 8 * 1024 * 1024;
+// Eight small files download side by side; one of 32 MB or more goes alone.
+const DOWNLOAD_WEIGHT = 8;
+const DOWNLOAD_BYTES_PER_WEIGHT = 4 * 1024 * 1024;
 const IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -125,15 +165,23 @@ export function joinVaultPath(
 export class VaultOperations {
   constructor(private readonly session: AeralythSession) {}
 
+  /**
+   * Finds an item. Every level of a path is checked against a listing
+   * requested for this call, however the requests were ordered.
+   */
   async resolve(
     connection: Connection,
     target: Target,
     signal?: AbortSignal,
+    ahead: Ahead = {},
   ): Promise<ResolvedNode> {
     if (target.id !== undefined && target.path !== undefined) {
       throw new Error("Pass either path or id, not both.");
     }
     if (target.id !== undefined) {
+      if (ahead.listing) {
+        this.session.prefetch(connection, target.id, signal, ahead.listing);
+      }
       const { manifest } = await this.session.describe(
         connection,
         target.id,
@@ -150,6 +198,7 @@ export class VaultOperations {
       };
     }
     const segments = splitVaultPath(target.path ?? "/");
+    this.requestPath(connection, segments, ahead, signal);
     let node: ResolvedNode = {
       id: null,
       type: "folder",
@@ -163,7 +212,7 @@ export class VaultOperations {
       if (node.type !== "folder") {
         throw new VaultNotFoundError(`${node.path} is a file, not a folder.`);
       }
-      // Each level is listed once, after its parent is known.
+      // Each level is read once its parent is known; most are requested by now.
       // react-doctor-disable-next-line react-doctor/async-await-in-loop
       const entry = await this.findChild(connection, node, segment, signal);
       node = {
@@ -174,9 +223,45 @@ export class VaultOperations {
         parentId: node.id,
         size: entry.size,
         mimeType: entry.mimeType,
+        generationId: entry.record?.generationId,
       };
     }
     return node;
+  }
+
+  /**
+   * Requests the listings a path needs side by side, going by where its names
+   * were last seen. The walk that follows trusts none of that: it reads each
+   * level's fresh listing from the top, so an outdated hint costs a request
+   * and never leads to the wrong item.
+   */
+  private requestPath(
+    connection: Connection,
+    segments: string[],
+    ahead: Ahead,
+    signal: AbortSignal | undefined,
+  ): void {
+    let id: string | null = null;
+    let type: "file" | "folder" = "folder";
+    for (const segment of segments) {
+      if (type === "file") return;
+      this.session.prefetch(connection, id, signal);
+      const hint = this.session.hint(id, segment);
+      if (!hint) return;
+      ({ id, type } = hint);
+    }
+    if (type === "folder" && ahead.listing) {
+      this.session.prefetch(connection, id, signal, ahead.listing);
+    }
+    const wantsPlan =
+      ahead.plan === "always" ||
+      (type === "file" &&
+        (ahead.plan === "file" ||
+          (ahead.plan === "content" &&
+            !this.session.contents.has(id as string))));
+    if (id && wantsPlan) {
+      this.session.plan(connection, id, signal).catch(() => undefined);
+    }
   }
 
   async list(
@@ -204,7 +289,9 @@ export class VaultOperations {
     const folder =
       view === "shared" && !target.id && !target.path
         ? null
-        : await this.resolve(connection, target, signal);
+        : await this.resolve(connection, target, signal, {
+            listing: view === "files" ? maxEntries : undefined,
+          });
     if (folder && folder.type !== "folder") {
       throw new Error(`${folder.path ?? folder.name} is a file, not a folder.`);
     }
@@ -241,49 +328,149 @@ export class VaultOperations {
     foldersSearched: number;
     complete: boolean;
   }> {
-    const start = await this.resolve(connection, target, signal);
+    const start = await this.resolve(connection, target, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+    });
     if (start.type !== "folder")
       throw new Error(`${start.path} is not a folder.`);
     const needle = query.toLocaleLowerCase();
     const matches: Array<VaultEntry & { path: string | null }> = [];
-    const queue: Array<{ id: string | null; path: string | null }> = [
-      { id: start.id, path: start.path },
-    ];
     let foldersSearched = 0;
-    while (queue.length > 0 && matches.length < maxResults) {
-      if (foldersSearched >= maxFolders) {
-        return { matches, foldersSearched, complete: false };
-      }
-      const folder = queue.shift() as {
-        id: string | null;
-        path: string | null;
-      };
-      // Breadth first keeps shallow matches first and bounds the walk.
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop
-      const listing = await this.session.list(connection, {
-        folderId: folder.id,
-        signal,
-      });
+    for await (const folder of this.walk(connection, start, signal)) {
       foldersSearched += 1;
       progress(
         foldersSearched,
         undefined,
         `Searched ${foldersSearched} folders`,
       );
-      for (const entry of listing.entries) {
-        const entryPath = joinVaultPath(folder.path, entry.name);
+      for (const entry of folder.entries) {
+        if (matches.length >= maxResults) break;
         if (
           entry.name.toLocaleLowerCase().includes(needle) &&
           (!type || entry.type === type)
         ) {
-          matches.push({ ...entry, path: entryPath });
-          if (matches.length >= maxResults) break;
+          matches.push({
+            ...entry,
+            path: joinVaultPath(folder.path, entry.name),
+          });
         }
-        if (entry.type === "folder")
-          queue.push({ id: entry.id, path: entryPath });
+      }
+      if (matches.length >= maxResults || foldersSearched >= maxFolders) {
+        return { matches, foldersSearched, complete: folder.remaining === 0 };
       }
     }
-    return { matches, foldersSearched, complete: queue.length === 0 };
+    return { matches, foldersSearched, complete: true };
+  }
+
+  /**
+   * Lists a folder and everything below it breadth first, which keeps shallow
+   * items first and bounds the walk. A few folders are requested ahead of the
+   * one being handed over; `remaining` counts those still to come.
+   */
+  private async *walk(
+    connection: Connection,
+    start: { id: string | null; path: string | null },
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<FolderListing & { remaining: number }, void, undefined> {
+    const queue = [{ id: start.id, path: start.path }];
+    const requested: Promise<FolderListing>[] = [];
+    while (queue.length > 0) {
+      while (requested.length < Math.min(FOLDERS_AHEAD, queue.length)) {
+        const listing = this.session.list(connection, {
+          folderId: queue[requested.length].id,
+          signal,
+          maxEntries: MAX_FOLDER_ENTRIES,
+        });
+        listing.catch(() => undefined);
+        requested.push(listing);
+      }
+      const folder = queue.shift() as (typeof queue)[number];
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const listing = (await requested.shift()) as FolderListing;
+      const path = folder.path ?? listing.path;
+      for (const entry of listing.entries) {
+        if (entry.type === "folder") {
+          queue.push({ id: entry.id, path: joinVaultPath(path, entry.name) });
+        }
+      }
+      yield { ...listing, path, remaining: queue.length };
+    }
+  }
+
+  /** Adds each file's plan, asked for in batches a little ahead of its use. */
+  private async *withPlans<Item extends { id: string; size: number | null }>(
+    connection: Connection,
+    files: AsyncIterable<Item>,
+    needsPlan: (file: Item) => boolean,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<
+    { file: Item; plan: VaultDownloadPlan | undefined; plannedAt: number },
+    void,
+    undefined
+  > {
+    const batches = inBatches(files, {
+      maxItems: PLAN_BATCH_FILES,
+      maxWeight: PLAN_BATCH_BYTES,
+      weigh: (file) => file.size ?? 0,
+    });
+    const planned = inOrder(batches, PLAN_BATCHES_AHEAD, async (batch) => ({
+      batch,
+      plannedAt: Date.now(),
+      plans: await this.session.plans(
+        connection,
+        batch.filter(needsPlan).map((file) => file.id),
+        signal,
+      ),
+    }));
+    for await (const { batch, plannedAt, plans } of planned) {
+      for (const file of batch) {
+        yield { file, plan: plans.get(file.id), plannedAt };
+      }
+    }
+  }
+
+  /**
+   * A file's plan and manifest with the start of its content. Small files read
+   * whole are remembered by their generation.
+   */
+  private async readContent(
+    connection: Connection,
+    nodeId: string,
+    maxBytes: number,
+    signal: AbortSignal | undefined,
+    fetchedPlan?: VaultDownloadPlan,
+  ): Promise<{
+    plan: VaultDownloadPlan;
+    manifest: VaultManifest;
+    bytes: Uint8Array;
+    size: number;
+  }> {
+    const plan =
+      fetchedPlan ?? (await this.session.plan(connection, nodeId, signal));
+    const manifest = await this.session.openNode(
+      connection,
+      nodeId,
+      plan,
+      signal,
+    );
+    const size = manifest.plaintextBytes;
+    if (size === 0) return { plan, manifest, bytes: new Uint8Array(), size };
+    const held = this.session.contents.get(nodeId, plan.generationId);
+    if (held) {
+      return { plan, manifest, bytes: held.subarray(0, maxBytes), size };
+    }
+    const { blob, verification } = await readEncryptedFilePrefix({
+      plan,
+      manifest,
+      client: connection.client,
+      maxPlaintextBytes: Math.min(maxBytes, size),
+      signal,
+    });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (verification === "full" && bytes.byteLength === size) {
+      this.session.contents.set(nodeId, plan.generationId, bytes);
+    }
+    return { plan, manifest, bytes, size };
   }
 
   async readFile(
@@ -298,41 +485,36 @@ export class VaultOperations {
       truncated: boolean;
     }
   > {
-    const node = await this.resolve(connection, target, signal);
+    const node = await this.resolve(connection, target, signal, {
+      plan: "content",
+    });
     if (node.type !== "file" || !node.id) {
       throw new Error(
         `${node.path ?? node.name} is a folder; use list_folder.`,
       );
     }
-    const { plan, manifest } = await this.session.describe(
-      connection,
-      node.id,
-      signal,
-    );
-    const mimeType = manifest.mimeType || guessMimeType(manifest.name) || null;
-    const described = { ...node, mimeType, size: manifest.plaintextBytes };
-    if (manifest.plaintextBytes === 0) {
+    const mimeType = node.mimeType || guessMimeType(node.name) || null;
+    const image = mimeType !== null && IMAGE_TYPES.has(mimeType);
+    if (image && (node.size ?? 0) > maxBytes) {
+      return { ...node, mimeType, kind: "image", truncated: true };
+    }
+    // The lookup read the file's current version from a fresh listing, so
+    // content held for that version needs no further request.
+    const held = this.session.contents.get(node.id, node.generationId);
+    const { bytes, size } = held
+      ? { bytes: held.subarray(0, maxBytes), size: held.byteLength }
+      : await this.readContent(connection, node.id, maxBytes, signal);
+    const described = { ...node, mimeType, size };
+    if (size === 0) {
       return { ...described, kind: "text", text: "", truncated: false };
     }
-    const image = mimeType !== null && IMAGE_TYPES.has(mimeType);
-    if (image && manifest.plaintextBytes > maxBytes) {
-      return { ...described, kind: "image", truncated: true };
-    }
-    const { blob } = await readEncryptedFilePrefix({
-      plan,
-      manifest,
-      client: connection.client,
-      maxPlaintextBytes: Math.min(maxBytes, manifest.plaintextBytes),
-      signal,
-    });
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const truncated = bytes.length < manifest.plaintextBytes;
+    const truncated = bytes.length < size;
     if (image) {
       return {
         ...described,
         kind: "image",
-        base64: Buffer.from(bytes).toString("base64"),
-        truncated: false,
+        ...(truncated ? {} : { base64: Buffer.from(bytes).toString("base64") }),
+        truncated,
       };
     }
     const text = decodeText(bytes);
@@ -356,7 +538,10 @@ export class VaultOperations {
       progress: Progress;
     },
   ): Promise<{ localPath: string; files: number; bytes: number }> {
-    const node = await this.resolve(connection, target, signal);
+    const node = await this.resolve(connection, target, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+      plan: "file",
+    });
     const requested = resolveLocalPath(destination);
     const kind = await pathKind(requested);
     const localPath =
@@ -379,23 +564,107 @@ export class VaultOperations {
         `${localPath} already exists. Pass overwrite to merge into it.`,
       );
     }
-    const walk = async (folderId: string | null, directory: string) => {
-      const listing = await this.session.list(connection, {
-        folderId,
-        signal,
-        maxEntries: MAX_DOWNLOAD_FILES,
-      });
+    await this.downloadFolder(connection, node, localPath, {
+      overwrite,
+      signal,
+      onFile: (size) => {
+        totals.files += 1;
+        totals.bytes += size;
+        progress(totals.files, undefined, `Downloaded ${totals.files} files`);
+      },
+    });
+    return { localPath, ...totals };
+  }
+
+  private async downloadFolder(
+    connection: Connection,
+    folder: ResolvedNode,
+    localPath: string,
+    {
+      overwrite,
+      signal: callerSignal,
+      onFile,
+    }: {
+      overwrite: boolean;
+      signal?: AbortSignal;
+      onFile(size: number): void;
+    },
+  ): Promise<void> {
+    const stop = new AbortController();
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, stop.signal])
+      : stop.signal;
+    const room = new WeightedSemaphore(DOWNLOAD_WEIGHT);
+    // Two names can stand for one local file, for example when only their case
+    // differs. Such files are written one after the other.
+    const writing = new Map<string, Promise<void>>();
+    const files = this.withPlans(
+      connection,
+      this.localFiles(connection, folder, localPath, signal),
+      () => true,
+      signal,
+    );
+    const downloads: Promise<void>[] = [];
+    try {
+      for await (const { file, plan, plannedAt } of files) {
+        const release = await room.acquire(
+          Math.min(
+            DOWNLOAD_WEIGHT,
+            1 + Math.floor((file.size ?? 0) / DOWNLOAD_BYTES_PER_WEIGHT),
+          ),
+          signal,
+        );
+        const key = file.localPath.normalize("NFC").toLowerCase();
+        const download = (writing.get(key) ?? Promise.resolve())
+          .then(() =>
+            this.downloadFile(connection, file.id, file.localPath, {
+              overwrite,
+              signal,
+              // Behind large files a plan's storage address can run out.
+              plan: Date.now() - plannedAt < PLAN_USE_MS ? plan : undefined,
+              onBytes: () => undefined,
+            }),
+          )
+          .then(() => onFile(file.size ?? 0))
+          .finally(release);
+        // The first failure ends the download; the rest only follow from it.
+        download.catch((failure) => stop.abort(failure));
+        writing.set(key, download);
+        downloads.push(download);
+      }
+      await Promise.all(downloads);
+    } catch (failure) {
+      stop.abort(failure);
+      await Promise.allSettled(downloads);
+      callerSignal?.throwIfAborted();
+      throw stop.signal.reason;
+    }
+  }
+
+  /** Creates the local folders and yields the files that go into them. */
+  private async *localFiles(
+    connection: Connection,
+    folder: ResolvedNode,
+    localPath: string,
+    signal: AbortSignal,
+  ): AsyncGenerator<
+    { id: string; size: number | null; localPath: string },
+    void,
+    undefined
+  > {
+    const directories = new Map([[folder.id, localPath]]);
+    let count = 0;
+    for await (const listing of this.walk(connection, folder, signal)) {
+      const directory = directories.get(listing.folderId) as string;
+      directories.delete(listing.folderId);
       if (listing.truncated) {
         throw new Error("A folder holds too many items to download at once.");
       }
       await mkdir(directory, { recursive: true });
       for (const entry of listing.entries) {
-        signal?.throwIfAborted();
         const childPath = path.join(directory, localNameFor(entry.name));
         if (entry.type === "folder") {
-          // Folders are walked one at a time to keep the request rate modest.
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop
-          await walk(entry.id, childPath);
+          directories.set(entry.id, childPath);
           continue;
         }
         if (entry.unreadable) {
@@ -403,24 +672,15 @@ export class VaultOperations {
             `An item in ${directory} could not be decrypted: ${entry.unreadable}`,
           );
         }
-        if (totals.files >= MAX_DOWNLOAD_FILES) {
+        if (count >= MAX_DOWNLOAD_FILES) {
           throw new Error(
             `The folder holds more than ${MAX_DOWNLOAD_FILES} files.`,
           );
         }
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop
-        await this.downloadFile(connection, entry.id, childPath, {
-          overwrite,
-          signal,
-          onBytes: () => undefined,
-        });
-        totals.files += 1;
-        totals.bytes += entry.size ?? 0;
-        progress(totals.files, undefined, `Downloaded ${totals.files} files`);
+        count += 1;
+        yield { id: entry.id, size: entry.size, localPath: childPath };
       }
-    };
-    await walk(node.id, localPath);
-    return { localPath, ...totals };
+    }
   }
 
   private async downloadFile(
@@ -430,16 +690,21 @@ export class VaultOperations {
     {
       overwrite,
       signal,
+      plan: fetchedPlan,
       onBytes,
     }: {
       overwrite: boolean;
       signal?: AbortSignal;
+      plan?: VaultDownloadPlan;
       onBytes(bytes: number): void;
     },
   ): Promise<void> {
-    const { plan, manifest } = await this.session.describe(
+    const plan =
+      fetchedPlan ?? (await this.session.plan(connection, nodeId, signal));
+    const manifest = await this.session.openNode(
       connection,
       nodeId,
+      plan,
       signal,
     );
     if (manifest.entryType !== "file")
@@ -522,7 +787,9 @@ export class VaultOperations {
           : "Nothing to upload.",
       );
     }
-    const folder = await this.ensureFolder(connection, destination, signal);
+    const folder = await this.ensureFolder(connection, destination, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+    });
     await this.uploadSelections(connection, selections, folder.id, {
       overwrite,
       signal,
@@ -568,6 +835,7 @@ export class VaultOperations {
       connection,
       { path: `/${segments.join("/")}` },
       signal,
+      { listing: MAX_FOLDER_ENTRIES },
     );
     const file = new File([bytes], name, {
       type: mimeType ?? guessMimeType(name),
@@ -594,14 +862,16 @@ export class VaultOperations {
     connection: Connection,
     target: Target,
     signal: AbortSignal | undefined,
+    ahead: Ahead = {},
   ): Promise<ResolvedNode & { created: number }> {
     if (target.id !== undefined) {
-      const node = await this.resolve(connection, target, signal);
+      const node = await this.resolve(connection, target, signal, ahead);
       if (node.type !== "folder")
         throw new Error(`${node.name} is not a folder.`);
       return { ...node, created: 0 };
     }
     const segments = splitVaultPath(target.path ?? "/");
+    this.requestPath(connection, segments, ahead, signal);
     let node: ResolvedNode = {
       id: null,
       type: "folder",
@@ -638,6 +908,7 @@ export class VaultOperations {
           parentId: node.id,
           csrfToken: connection.csrfToken,
           client: connection.client,
+          openNode: this.nodeOpener(connection),
           signal: signal ?? new AbortController().signal,
         });
         id = folder.nodeId;
@@ -663,12 +934,14 @@ export class VaultOperations {
     signal?: AbortSignal,
   ): Promise<{ from: string; to: string; path: string | null }> {
     const name = checkedName(newName);
-    const node = await this.resolve(connection, target, signal);
+    const node = await this.resolve(connection, target, signal, {
+      plan: "always",
+    });
     if (!node.id) throw new Error("The root folder cannot be renamed.");
     const siblings = await this.session.list(connection, {
       folderId: node.parentId,
       signal,
-      maxEntries: 100_000,
+      maxEntries: MAX_FOLDER_ENTRIES,
     });
     if (
       siblings.entries.some(
@@ -683,12 +956,12 @@ export class VaultOperations {
       {
         client: connection.client,
         csrfToken: connection.csrfToken,
-        openNode: (nodeId, plan, nodeSignal) =>
-          this.session.openNode(connection, nodeId, plan, nodeSignal),
+        openNode: this.nodeOpener(connection),
       },
       node.id,
       name,
       signal,
+      this.session.plan(connection, node.id, signal),
     );
     const parentPath =
       node.path === null ? null : path.posix.dirname(node.path);
@@ -701,43 +974,149 @@ export class VaultOperations {
     destination: Target,
     signal?: AbortSignal,
   ): Promise<{ from: string; to: string | null }> {
-    const node = await this.resolve(connection, target, signal);
-    if (!node.id) throw new Error("The root folder cannot be moved.");
-    const folder = await this.resolve(connection, destination, signal);
-    if (folder.type !== "folder") {
-      throw new Error(`${folder.path ?? folder.name} is not a folder.`);
-    }
-    if (folder.id === node.parentId) {
-      throw new Error(`${node.name} is already in that folder.`);
-    }
-    if (folder.id === node.id) {
-      throw new Error("A folder cannot be moved into itself.");
-    }
-    const siblings = await this.session.list(connection, {
-      folderId: folder.id,
-      signal,
-      maxEntries: 100_000,
-    });
-    if (siblings.entries.some((entry) => entry.name === node.name)) {
-      throw new Error(
-        `Something named “${node.name}” already exists in that folder.`,
-      );
-    }
-    await moveVaultNode(
-      {
-        client: connection.client,
-        csrfToken: connection.csrfToken,
-        openNode: (nodeId, plan, nodeSignal) =>
-          this.session.openNode(connection, nodeId, plan, nodeSignal),
-      },
-      node.id,
-      folder.id,
+    const { moved, failed } = await this.moveMany(
+      connection,
+      [target],
+      destination,
       signal,
     );
-    return {
-      from: node.path ?? node.name,
-      to: joinVaultPath(folder.path ?? siblings.path, node.name),
-    };
+    if (failed.length > 0) throw failed[0].cause;
+    return moved[0];
+  }
+
+  /**
+   * Moves items into one folder, reporting each one that cannot be moved.
+   * Name clashes are checked against a listing read for every batch, in the
+   * order the items were given.
+   */
+  async moveMany(
+    connection: Connection,
+    targets: Target[],
+    destination: Target,
+    signal?: AbortSignal,
+  ): Promise<{
+    moved: Array<{ from: string; to: string | null }>;
+    failed: Array<ItemFailure & { cause: unknown }>;
+  }> {
+    const folderLookup = this.resolve(connection, destination, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+      plan: "always",
+    });
+    folderLookup.catch(() => undefined);
+    const found = await this.lookUp(connection, targets, signal, {
+      plan: targets.length === 1 ? "always" : undefined,
+    });
+    const results = new Map<
+      number,
+      { from: string; to: string | null } | { cause: unknown }
+    >();
+    const seen = new Set<string>();
+    for (let offset = 0; offset < targets.length; offset += MOVE_BATCH) {
+      const batch: Array<{ index: number; node: ResolvedNode; id: string }> =
+        [];
+      let names: Set<string> | null = null;
+      let listedPath: string | null = null;
+      for (
+        let index = offset;
+        index < Math.min(targets.length, offset + MOVE_BATCH);
+        index += 1
+      ) {
+        try {
+          const lookup = found[index];
+          if ("cause" in lookup) throw lookup.cause;
+          const { node } = lookup;
+          if (!node.id) throw new Error("The root folder cannot be moved.");
+          const folder = await folderLookup;
+          if (folder.type !== "folder") {
+            throw new Error(`${folder.path ?? folder.name} is not a folder.`);
+          }
+          if (folder.id === node.parentId) {
+            throw new Error(`${node.name} is already in that folder.`);
+          }
+          if (folder.id === node.id) {
+            throw new Error("A folder cannot be moved into itself.");
+          }
+          if (seen.has(node.id)) {
+            throw new Error(`${node.name} was named more than once.`);
+          }
+          if (!names) {
+            // Read again for every batch, after the moves of the last one.
+            // react-doctor-disable-next-line react-doctor/async-await-in-loop
+            const siblings = await this.session.list(connection, {
+              folderId: folder.id,
+              signal,
+              maxEntries: MAX_FOLDER_ENTRIES,
+            });
+            names = new Set(siblings.entries.map((entry) => entry.name));
+            listedPath = siblings.path;
+          }
+          if (names.has(node.name)) {
+            throw new Error(
+              `Something named “${node.name}” already exists in that folder.`,
+            );
+          }
+          names.add(node.name);
+          seen.add(node.id);
+          batch.push({ index, node, id: node.id });
+        } catch (cause) {
+          if (signal?.aborted) throw cause;
+          results.set(index, { cause });
+        }
+      }
+      if (batch.length === 0) continue;
+      const folder = await folderLookup;
+      const ids = batch.map((item) => item.id);
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const plans = await this.session.plans(
+        connection,
+        folder.id ? [...ids, folder.id] : ids,
+        signal,
+      );
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      await mapWithConcurrency(
+        batch,
+        MOVE_CONCURRENCY,
+        async ({ index, node, id }) => {
+          try {
+            await moveVaultNode(
+              {
+                client: connection.client,
+                csrfToken: connection.csrfToken,
+                openNode: this.nodeOpener(connection),
+              },
+              id,
+              folder.id,
+              signal,
+              {
+                plan: plans.get(id),
+                destinationPlan: folder.id ? plans.get(folder.id) : undefined,
+              },
+            );
+            results.set(index, {
+              from: node.path ?? node.name,
+              to: joinVaultPath(folder.path ?? listedPath, node.name),
+            });
+          } catch (cause) {
+            if (signal?.aborted) throw cause;
+            results.set(index, { cause });
+          }
+        },
+      );
+    }
+    const moved: Array<{ from: string; to: string | null }> = [];
+    const failed: Array<ItemFailure & { cause: unknown }> = [];
+    for (const [index, target] of targets.entries()) {
+      const result = results.get(index);
+      if (!result) continue;
+      if ("cause" in result) {
+        failed.push({
+          item: target.path ?? target.id ?? "?",
+          error: messageOf(result.cause),
+          cause: result.cause,
+        });
+      } else moved.push(result);
+    }
+    return { moved, failed };
   }
 
   async moveToTrash(
@@ -768,22 +1147,44 @@ export class VaultOperations {
   ): Promise<{ nodes: ResolvedNode[]; failed: ItemFailure[] }> {
     const nodes: ResolvedNode[] = [];
     const failed: ItemFailure[] = [];
-    for (const target of targets) {
-      try {
-        // Paths share folder listings, so they resolve one after another.
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop
-        const node = await this.resolve(connection, target, signal);
-        if (!node.id) throw new Error("The top level cannot be changed here.");
-        nodes.push(node);
-      } catch (error) {
-        if (signal?.aborted) throw error;
+    const found = await this.lookUp(connection, targets, signal);
+    for (const [index, lookup] of found.entries()) {
+      if ("node" in lookup && lookup.node.id) nodes.push(lookup.node);
+      else {
         failed.push({
-          item: target.path ?? target.id ?? "?",
-          error: messageOf(error),
+          item: targets[index].path ?? targets[index].id ?? "?",
+          error:
+            "cause" in lookup
+              ? messageOf(lookup.cause)
+              : "The top level cannot be changed here.",
         });
       }
     }
     return { nodes, failed };
+  }
+
+  /**
+   * Looks up targets side by side, in order. Paths share the call's folder
+   * listings and ids are asked for in batches.
+   */
+  private async lookUp(
+    connection: Connection,
+    targets: Target[],
+    signal: AbortSignal | undefined,
+    ahead: Ahead = {},
+  ): Promise<Array<{ node: ResolvedNode } | { cause: unknown }>> {
+    const ids = targets.flatMap((target) =>
+      target.id !== undefined && target.path === undefined ? [target.id] : [],
+    );
+    if (ids.length > 1) this.session.requestPlans(connection, ids, signal);
+    return mapWithConcurrency(targets, LOOKUP_CONCURRENCY, async (target) => {
+      try {
+        return { node: await this.resolve(connection, target, signal, ahead) };
+      } catch (cause) {
+        if (signal?.aborted) throw cause;
+        return { cause };
+      }
+    });
   }
 
   /**
@@ -916,7 +1317,7 @@ export class VaultOperations {
       siblings = await this.session.list(connection, {
         folderId: node.parentId,
         signal,
-        maxEntries: 100_000,
+        maxEntries: MAX_FOLDER_ENTRIES,
       });
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -963,7 +1364,9 @@ export class VaultOperations {
       throw new Error("The top level cannot be copied; copy its folders.");
     }
     const copyName = checkedName(name ?? node.name);
-    const folder = await this.ensureFolder(connection, destination, signal);
+    const folder = await this.ensureFolder(connection, destination, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+    });
     const existing = await this.findChild(
       connection,
       folder,
@@ -994,12 +1397,15 @@ export class VaultOperations {
             parentId: folder.id,
             csrfToken: connection.csrfToken,
             client: connection.client,
+            openNode: this.nodeOpener(connection),
             signal,
           });
         }
         return { from: node.path ?? node.name, to, files: 0, bytes: 0 };
       }
-      await this.upload(connection, {
+      // The download took a while, so the destination is read afresh.
+      const upload = { ...connection, scope: new CallScope(false) };
+      await this.upload(upload, {
         source: local,
         destination: folder.id === null ? { path: "/" } : { id: folder.id },
         name: copyName,
@@ -1038,65 +1444,82 @@ export class VaultOperations {
       signal: AbortSignal;
     },
   ): Promise<{ path: string; bytes: number; replacements: number }> {
-    const node = await this.resolve(connection, target, signal);
+    const node = await this.resolve(connection, target, signal, {
+      plan: "file",
+    });
     if (node.type !== "file" || !node.id) {
       throw new Error(`${node.path ?? node.name} is a folder, not a file.`);
     }
-    const { plan, manifest } = await this.session.describe(
+    const tooLarge = `${node.name} is larger than ${MAX_EDIT_BYTES / 1024 / 1024} MB; download, edit and upload it instead.`;
+    if ((node.size ?? 0) > MAX_EDIT_BYTES) throw new Error(tooLarge);
+    this.session.prefetch(connection, node.parentId, signal);
+    const { plan, manifest, bytes, size } = await this.readContent(
       connection,
       node.id,
+      MAX_EDIT_BYTES,
       signal,
     );
-    if (manifest.plaintextBytes > MAX_EDIT_BYTES) {
-      throw new Error(
-        `${manifest.name} is larger than ${MAX_EDIT_BYTES / 1024 / 1024} MB; download, edit and upload it instead.`,
-      );
-    }
-    let original = "";
-    if (manifest.plaintextBytes > 0) {
-      const { blob } = await readEncryptedFilePrefix({
-        plan,
-        manifest,
-        client: connection.client,
-        maxPlaintextBytes: manifest.plaintextBytes,
-        signal,
-      });
-      const decoded = decodeText(new Uint8Array(await blob.arrayBuffer()));
-      if (decoded === null) {
-        throw new Error(`${manifest.name} is not a text file.`);
-      }
-      original = decoded;
+    // It may have grown since the listing; never write back a cut-off text.
+    if (bytes.length < size) throw new Error(tooLarge);
+    const original = decodeText(bytes);
+    if (original === null) {
+      throw new Error(`${manifest.name} is not a text file.`);
     }
     const { text: edited, replacements } = applyTextEdits(original, edits);
     const updated = `${prepend ?? ""}${edited}${append ?? ""}`;
     const parent = await this.session.list(connection, {
       folderId: node.parentId,
       signal,
-      maxEntries: 100_000,
+      maxEntries: MAX_FOLDER_ENTRIES,
     });
     const filePath =
       node.path ?? joinVaultPath(parent.path, manifest.name) ?? manifest.name;
     if (updated === original) {
-      return { path: filePath, bytes: manifest.plaintextBytes, replacements };
+      return { path: filePath, bytes: size, replacements };
     }
+    const changed = `${filePath} changed while it was being edited. Read it again and retry.`;
     const current = parent.entries.find((entry) => entry.id === node.id);
     if (!current || current.record?.hash !== plan.recordHash) {
-      throw new Error(
-        `${filePath} changed while it was being edited. Read it again and retry.`,
-      );
+      throw new Error(changed);
     }
-    const bytes = Buffer.from(updated, "utf8");
-    const file = new File([bytes], manifest.name, {
+    const content = Buffer.from(updated, "utf8");
+    const file = new File([content], manifest.name, {
       type: manifest.mimeType || guessMimeType(manifest.name),
       lastModified: Date.now(),
     });
-    await this.uploadSelections(
-      connection,
-      [{ file, relativePath: manifest.name }],
-      node.parentId,
-      { overwrite: true, signal, progress: () => undefined },
-    );
-    return { path: filePath, bytes: bytes.length, replacements };
+    try {
+      await this.uploadSelections(
+        connection,
+        [{ file, relativePath: manifest.name }],
+        node.parentId,
+        {
+          overwrite: true,
+          signal,
+          progress: () => undefined,
+          replaces: { id: node.id, recordHash: plan.recordHash },
+        },
+      );
+    } catch (failure) {
+      // The server replaces no version but the one named here. Whichever way
+      // it refused, the file itself tells whether that was the reason.
+      if (signal.aborted) throw failure;
+      const now = await this.session
+        .list(connection, {
+          folderId: node.parentId,
+          signal,
+          maxEntries: MAX_FOLDER_ENTRIES,
+        })
+        .catch(() => null);
+      const record = now?.entries.find((entry) => entry.id === node.id)?.record;
+      if (
+        isStaleHead(failure) ||
+        (now !== null && record?.hash !== plan.recordHash)
+      ) {
+        throw new Error(changed);
+      }
+      throw failure;
+    }
+    return { path: filePath, bytes: content.length, replacements };
   }
 
   /**
@@ -1133,103 +1556,108 @@ export class VaultOperations {
     skipped: number;
     complete: boolean;
   }> {
-    const start = await this.resolve(connection, target, signal);
+    const start = await this.resolve(connection, target, signal, {
+      listing: MAX_FOLDER_ENTRIES,
+      plan: "content",
+    });
     const matcher = lineMatcher(pattern, { regex, caseSensitive });
     const nameFilter = fileGlob ? globMatcher(fileGlob) : null;
-    const matches: GrepMatch[] = [];
-    let filesSearched = 0;
-    let skipped = 0;
-    const searchFile = async (entry: {
-      id: string;
-      name: string;
-      size: number | null;
-      mimeType: string | null;
-      path: string | null;
-    }) => {
-      if (nameFilter && !nameFilter(entry.name)) return;
-      const type = entry.mimeType || guessMimeType(entry.name);
-      if (
-        (entry.size ?? 0) > maxFileBytes ||
-        BINARY_TYPES.has(type) ||
-        BINARY_TYPE_PREFIXES.some((prefix) => type.startsWith(prefix))
-      ) {
-        skipped += 1;
-        return;
-      }
-      filesSearched += 1;
-      if (entry.size === 0) return;
-      const { plan, manifest } = await this.session.describe(
-        connection,
-        entry.id,
-        signal,
-      );
-      const { blob } = await readEncryptedFilePrefix({
-        plan,
-        manifest,
-        client: connection.client,
-        maxPlaintextBytes: Math.min(maxFileBytes, manifest.plaintextBytes),
-        signal,
-      });
-      const text = decodeText(new Uint8Array(await blob.arrayBuffer()));
-      if (text === null) return;
-      const lines = text.split(/\r?\n/);
-      for (const [index, line] of lines.entries()) {
+    const read = async (entry: GrepFile, plan?: VaultDownloadPlan) => {
+      if (entry.size === 0) return [];
+      const bytes =
+        this.session.contents.get(entry.id, entry.generationId) ??
+        (
+          await this.readContent(
+            connection,
+            entry.id,
+            maxFileBytes,
+            signal,
+            plan,
+          )
+        ).bytes;
+      const text = decodeText(bytes);
+      if (text === null) return [];
+      const found: GrepMatch[] = [];
+      for (const [index, line] of text.split(/\r?\n/).entries()) {
         if (!matcher(line)) continue;
-        matches.push({
+        found.push({
           path: entry.path ?? entry.name,
           id: entry.id,
           line: index + 1,
           text: line.length > 400 ? `${line.slice(0, 400)}…` : line,
         });
-        if (matches.length >= maxMatches) return;
+        if (found.length >= maxMatches) break;
       }
+      return found;
+    };
+    // Counts what was left out before each file, since files are read ahead.
+    let left = 0;
+    const isWanted = (file: Omit<GrepFile, "skippedBefore">) => {
+      if (nameFilter && !nameFilter(file.name)) return false;
+      const type = file.mimeType || guessMimeType(file.name);
+      const wanted =
+        (file.size ?? 0) <= maxFileBytes &&
+        !BINARY_TYPES.has(type) &&
+        !BINARY_TYPE_PREFIXES.some((prefix) => type.startsWith(prefix));
+      if (!wanted) left += 1;
+      return wanted;
     };
     if (start.type === "file") {
-      await searchFile({
-        id: start.id as string,
-        name: start.name,
-        size: start.size,
-        mimeType: start.mimeType,
-        path: start.path,
-      });
-      return { matches, filesSearched, skipped, complete: true };
-    }
-    const queue: Array<{ id: string | null; path: string | null }> = [
-      { id: start.id, path: start.path },
-    ];
-    while (queue.length > 0) {
-      const folder = queue.shift() as {
-        id: string | null;
-        path: string | null;
+      const file = { ...start, id: start.id as string, skippedBefore: 0 };
+      const wanted = isWanted(file);
+      return {
+        matches: wanted ? await read(file) : [],
+        filesSearched: wanted ? 1 : 0,
+        skipped: left,
+        complete: true,
       };
-      // Breadth first keeps shallow files first and bounds the walk.
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop
-      const listing = await this.session.list(connection, {
-        folderId: folder.id,
-        signal,
-        maxEntries: 100_000,
-      });
-      const folderPath = folder.path ?? listing.path;
-      for (const entry of listing.entries) {
-        const entryPath = joinVaultPath(folderPath, entry.name);
-        if (entry.type === "folder") {
-          queue.push({ id: entry.id, path: entryPath });
-          continue;
+    }
+    const walk = this.walk(connection, start, signal);
+    const files = (async function* (): AsyncGenerator<GrepFile> {
+      for await (const folder of walk) {
+        for (const entry of folder.entries) {
+          if (entry.type === "folder" || entry.unreadable) continue;
+          const file = {
+            id: entry.id,
+            name: entry.name,
+            size: entry.size,
+            mimeType: entry.mimeType,
+            generationId: entry.record?.generationId,
+            path: joinVaultPath(folder.path, entry.name),
+          };
+          if (isWanted(file)) yield { ...file, skippedBefore: left };
         }
-        if (entry.unreadable) continue;
-        if (filesSearched >= maxFiles || matches.length >= maxMatches) {
-          return { matches, filesSearched, skipped, complete: false };
-        }
-        // Files are decrypted one at a time to keep memory and requests low.
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop
-        await searchFile({ ...entry, path: entryPath });
-        progress(filesSearched, undefined, `Searched ${filesSearched} files`);
       }
+    })();
+    const results = inOrder(
+      this.withPlans(
+        connection,
+        files,
+        (file) => file.size !== 0 && !this.session.contents.has(file.id),
+        signal,
+      ),
+      maxFileBytes > LARGE_GREP_BYTES ? 1 : GREP_FILES_AHEAD,
+      async ({ file, plan }) => ({ file, found: await read(file, plan) }),
+    );
+    const matches: GrepMatch[] = [];
+    let filesSearched = 0;
+    for await (const { file, found } of results) {
+      if (filesSearched >= maxFiles || matches.length >= maxMatches) {
+        return {
+          matches,
+          filesSearched,
+          skipped: file.skippedBefore,
+          complete: false,
+        };
+      }
+      filesSearched += 1;
+      matches.push(...found.slice(0, maxMatches - matches.length));
+      progress(filesSearched, undefined, `Searched ${filesSearched} files`);
     }
     return {
       matches,
       filesSearched,
-      skipped,
+      skipped: left,
       complete: matches.length < maxMatches,
     };
   }
@@ -1258,7 +1686,7 @@ export class VaultOperations {
     const listing = await this.session.list(connection, {
       folderId: folder.id,
       signal,
-      maxEntries: 100_000,
+      maxEntries: MAX_FOLDER_ENTRIES,
     });
     const matches = listing.entries.filter((entry) => entry.name === name);
     if (matches.length === 1) return matches[0];
@@ -1270,6 +1698,7 @@ export class VaultOperations {
       );
     }
     if (optional) return null;
+    this.session.forgetHint(folder.id, name);
     const lower = name.toLocaleLowerCase();
     const similar = listing.entries
       .filter((entry) => entry.name.toLocaleLowerCase().includes(lower))
@@ -1290,7 +1719,14 @@ export class VaultOperations {
       overwrite,
       signal,
       progress,
-    }: { overwrite: boolean; signal: AbortSignal; progress: Progress },
+      replaces,
+    }: {
+      overwrite: boolean;
+      signal: AbortSignal;
+      progress: Progress;
+      /** The one version this upload may replace. */
+      replaces?: { id: string; recordHash: string };
+    },
   ): Promise<void> {
     const resolution = await resolveFolderUploadConflicts({
       relativePaths: selections.map((selection) => selection.relativePath),
@@ -1318,6 +1754,17 @@ export class VaultOperations {
       }
       await this.loadReplacementGenerations(connection, resolution, signal);
     }
+    if (replaces) {
+      const [file, ...others] = resolution.replacementFiles.values();
+      if (
+        file?.id !== replaces.id ||
+        file.recordHash !== replaces.recordHash ||
+        others.length > 0
+      ) {
+        // Also when it is gone: the upload would then create another file.
+        throw new VaultApiError("node head changed", 409);
+      }
+    }
     const total = selections.reduce((sum, item) => sum + item.file.size, 0);
     await uploadEncryptedSelections({
       selections,
@@ -1325,11 +1772,21 @@ export class VaultOperations {
       resolution,
       csrfToken: connection.csrfToken,
       client: connection.client,
+      openNode: this.nodeOpener(connection),
       signal,
       onProgress: (processed) => progress(processed, total),
       onFileStart: () => undefined,
       onFileComplete: () => undefined,
     });
+  }
+
+  /**
+   * For writes below a folder: names are remembered longer than the worker
+   * keeps folder keys, so a known folder may have to be opened again.
+   */
+  private nodeOpener(connection: Connection) {
+    return (nodeId: string, plan?: VaultDownloadPlan, signal?: AbortSignal) =>
+      this.session.openNode(connection, nodeId, plan, signal);
   }
 
   private async uploadTreeChildren(
@@ -1340,7 +1797,7 @@ export class VaultOperations {
     const listing = await this.session.list(connection, {
       folderId,
       signal,
-      maxEntries: 100_000,
+      maxEntries: MAX_FOLDER_ENTRIES,
     });
     return listing.entries.map((entry) => {
       if (entry.unreadable) {
@@ -1357,6 +1814,7 @@ export class VaultOperations {
           ? {
               recordVersion: entry.record.version,
               recordHash: entry.record.hash,
+              generationNumber: entry.record.generationNumber,
             }
           : {}),
       };
@@ -1369,7 +1827,9 @@ export class VaultOperations {
     resolution: FolderUploadResolution,
     signal: AbortSignal,
   ): Promise<void> {
-    const files = [...resolution.replacementFiles.values()];
+    const files = [...resolution.replacementFiles.values()].filter(
+      (file) => file.generationNumber === undefined,
+    );
     const byId = new Map(files.map((file) => [file.id, file]));
     for (
       let offset = 0;
@@ -1421,6 +1881,17 @@ export type TextEdit = {
   oldText: string;
   newText: string;
   replaceAll?: boolean;
+};
+
+type GrepFile = {
+  id: string;
+  name: string;
+  size: number | null;
+  mimeType: string | null;
+  path: string | null;
+  generationId?: string;
+  /** Binary and oversized files left out before this one. */
+  skippedBefore: number;
 };
 
 export type GrepMatch = {

@@ -3,14 +3,16 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_config::BehaviorVersion;
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
-use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef;
+use aws_sdk_s3::config::interceptors::{
+    BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+};
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
@@ -60,6 +62,8 @@ const S3_MAINTENANCE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const S3_MAINTENANCE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const S3_MAINTENANCE_OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const S3_MAINTENANCE_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+// The bucket endpoint closes a connection after 75 quiet seconds.
+const S3_CONNECTION_QUIET_AFTER: Duration = Duration::from_secs(60);
 const MULTIPART_LIFECYCLE_RULE_ID: &str = "aeralyth-abort-incomplete-multipart";
 
 const COUNTER_RECONCILIATION_BATCH_SIZE: i64 = 500;
@@ -641,6 +645,54 @@ impl Intercept for S3RetryMetricsInterceptor {
     }
 }
 
+/// When the bucket last answered the request client, which tells whether a
+/// pooled connection to it is still open.
+#[derive(Clone, Debug, Default)]
+pub struct S3ConnectionUse {
+    last_answer: Arc<Mutex<Option<Instant>>>,
+}
+
+impl S3ConnectionUse {
+    fn answered(&self, now: Instant) {
+        *self
+            .last_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(now);
+    }
+
+    /// Whether the caller should open a connection. Only one caller per quiet
+    /// period is told so.
+    fn claim_quiet(&self, now: Instant) -> bool {
+        let mut last_answer = self
+            .last_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let quiet =
+            last_answer.is_none_or(|last| now.duration_since(last) >= S3_CONNECTION_QUIET_AFTER);
+        if quiet {
+            *last_answer = Some(now);
+        }
+        quiet
+    }
+}
+
+impl Intercept for S3ConnectionUse {
+    fn name(&self) -> &'static str {
+        "S3ConnectionUse"
+    }
+
+    // Presigning never transmits, so it does not count as use.
+    fn read_after_transmit(
+        &self,
+        _context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        self.answered(Instant::now());
+        Ok(())
+    }
+}
+
 fn multipart_lifecycle_rule(days: u64) -> Result<LifecycleRule, StorageError> {
     let days = i32::try_from(days)
         .map_err(|_| storage_message("multipart lifecycle age exceeds S3 limits"))?;
@@ -792,6 +844,7 @@ pub enum Storage {
     },
     S3 {
         client: aws_sdk_s3::Client,
+        connection_use: S3ConnectionUse,
         maintenance_client: aws_sdk_s3::Client,
         maintenance_budget: Arc<Semaphore>,
         namespace: String,
@@ -930,6 +983,7 @@ impl Storage {
             .credentials_provider(credentials)
             .load()
             .await;
+        let connection_use = S3ConnectionUse::default();
         let s3_config = aws_sdk_s3::config::Builder::from(&shared_config)
             .endpoint_url(endpoint.clone())
             .force_path_style(config.s3_force_path_style)
@@ -939,6 +993,7 @@ impl Storage {
                 metrics: metrics.clone(),
                 policy: S3RequestPolicy::Request,
             })
+            .interceptor(connection_use.clone())
             .build();
         let namespace = format!("{endpoint}|{bucket}");
         let maintenance_s3_config = aws_sdk_s3::config::Builder::from(&shared_config)
@@ -959,6 +1014,7 @@ impl Storage {
 
         Ok(Self::S3 {
             client,
+            connection_use,
             maintenance_client,
             maintenance_budget: Arc::new(Semaphore::new(
                 config.storage_maintenance_concurrency.max(1),
@@ -973,6 +1029,30 @@ impl Storage {
             multipart_orphan_grace_seconds: config.storage_multipart_orphan_grace_seconds,
             lifecycle_backstop_enabled: config.s3_abort_incomplete_multipart_days.is_some(),
         })
+    }
+
+    /// Opens a bucket connection in the background if the last one has probably
+    /// been closed. Call it when an upload starts: the request that stores or
+    /// checks the object then finds the name resolved and TLS negotiated. The
+    /// answer does not matter, and a request that comes sooner does not wait.
+    pub fn warm_connection(&self) {
+        let Self::S3 {
+            client,
+            connection_use,
+            bucket,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if connection_use.claim_quiet(Instant::now()) {
+            let request = client.head_bucket().bucket(bucket);
+            tokio::spawn(async move {
+                if let Err(failure) = request.send().await {
+                    log::debug!("bucket connection was not warmed: {failure}");
+                }
+            });
+        }
     }
 
     /// Each permit covers exactly one provider operation, including its SDK retries.
@@ -4384,6 +4464,94 @@ mod tests {
     }
 
     #[test]
+    fn one_caller_per_quiet_period_opens_a_bucket_connection() {
+        let connection = S3ConnectionUse::default();
+        let start = Instant::now();
+        assert!(connection.claim_quiet(start), "nothing is open at first");
+        assert!(!connection.claim_quiet(start), "it is being opened");
+        connection.answered(start + Duration::from_secs(30));
+        let still_open = start + Duration::from_secs(30) + S3_CONNECTION_QUIET_AFTER;
+        assert!(!connection.claim_quiet(still_open - Duration::from_millis(1)));
+        assert!(connection.claim_quiet(still_open));
+        assert!(!connection.claim_quiet(still_open));
+    }
+
+    #[actix_web::test]
+    async fn warming_sends_one_bucket_request_and_real_answers_replace_it() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let observed = calls.clone();
+        let server = actix_web::HttpServer::new(move || {
+            let observed = observed.clone();
+            actix_web::App::new().default_service(actix_web::web::to(
+                move |request: actix_web::HttpRequest| {
+                    let observed = observed.clone();
+                    async move {
+                        observed.lock().unwrap().push(format!(
+                            "{} {}",
+                            request.method(),
+                            request.path()
+                        ));
+                        actix_web::HttpResponse::Ok().finish()
+                    }
+                },
+            ))
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        let task = actix_web::rt::spawn(server);
+        let mut config = Config::from_env().unwrap();
+        config.storage_backend = "s3".to_owned();
+        config.s3_bucket = Some("test".to_owned());
+        config.s3_endpoint = Some(endpoint);
+        config.s3_access_key_id = Some("test".to_owned());
+        config.s3_secret_access_key = Some("test".to_owned());
+        config.s3_force_path_style = true;
+        config.s3_abort_incomplete_multipart_days = None;
+        let storage = Storage::create(&config, Metrics::new(&config))
+            .await
+            .unwrap();
+        let Storage::S3 { connection_use, .. } = &storage else {
+            panic!("the test storage must be S3");
+        };
+
+        storage
+            .presign_single_upload("users/a", "application/octet-stream", "AA==", 1)
+            .await
+            .unwrap();
+        assert!(
+            connection_use.last_answer.lock().unwrap().is_none(),
+            "presigning does not open a connection"
+        );
+        storage.warm_connection();
+        storage.warm_connection();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while calls.lock().unwrap().is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the connection must be opened in the background");
+        assert_eq!(*calls.lock().unwrap(), ["HEAD /test/"]);
+
+        let quiet = Instant::now() - S3_CONNECTION_QUIET_AFTER;
+        connection_use.answered(quiet);
+        storage
+            .put_vault_object("users/a", bytes::Bytes::from_static(b"a"), "AA==")
+            .await
+            .unwrap();
+        storage.warm_connection();
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.lock().unwrap().len(), 2, "the stored object was use");
+        handle.stop(false).await;
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
     fn s3_retry_interceptor_counts_only_attempts_after_the_first() {
         let config = Config::from_env().expect("test configuration should load");
         let metrics = Metrics::new(&config);
@@ -4627,6 +4795,7 @@ mod tests {
         let config = Config::from_env().unwrap();
         let storage = Storage::S3 {
             client: client.clone(),
+            connection_use: S3ConnectionUse::default(),
             maintenance_client: client,
             maintenance_budget: Arc::new(Semaphore::new(4)),
             namespace: endpoint,
@@ -5224,6 +5393,7 @@ mod tests {
         let metrics = Metrics::new(&config);
         let storage = Storage::S3 {
             client: client.clone(),
+            connection_use: S3ConnectionUse::default(),
             maintenance_client: client,
             maintenance_budget: Arc::new(Semaphore::new(3)),
             namespace: endpoint,
@@ -5325,6 +5495,7 @@ mod tests {
         );
         let storage = Storage::S3 {
             client: client.clone(),
+            connection_use: S3ConnectionUse::default(),
             maintenance_client: client,
             maintenance_budget: Arc::new(Semaphore::new(2)),
             namespace: endpoint.clone(),

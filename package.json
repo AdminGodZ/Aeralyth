@@ -93,6 +93,7 @@
     "perf:mixed": "node performance/mixed-load.mjs",
     "perf:mixed:fault": "node performance/mixed-load-self-test.mjs",
     "perf:inline-upload": "node performance/profile-inline-upload.mjs",
+    "perf:vault-writes": "node performance/profile-vault-writes.mjs",
     "perf:page-load": "node performance/page-load.mjs",
     "test:performance:arrival": "node --test performance/arrival-load.node-test.mjs",
     "db:migrate:bounded-hierarchy-updates": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/037_bounded_hierarchy_updates.sql",
@@ -104,6 +105,7 @@
     "db:migrate:remove-repositories": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/044_remove_repositories.sql",
     "db:migrate:vault-share-links": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/045_vault_share_links.sql",
     "db:migrate:vault-write-paths": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/046_vault_write_paths.sql",
+    "db:migrate:realtime-dispatch-plans": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/048_realtime_dispatch_plans.sql",
     "db:test:quiet-maintenance-notifications": "python3 database/tests/quiet_maintenance_notifications.py"
   },
   "dependencies": {

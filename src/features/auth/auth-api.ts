@@ -1,3 +1,4 @@
+import type { VaultUnlockMaterial } from "@/features/vault/protocol";
 import type { CurrentUser } from "@/lib/api";
 
 export const INVALID_CREDENTIALS_MESSAGE = "Invalid username or password.";
@@ -11,6 +12,8 @@ export type AccountLoginResult = {
   user: CurrentUser;
   csrfToken: string;
   next: string;
+  /** Absent without a vault, and from an API that predates the field. */
+  unlockMaterial?: VaultUnlockMaterial;
 };
 
 export async function getAccountAuthInfo(

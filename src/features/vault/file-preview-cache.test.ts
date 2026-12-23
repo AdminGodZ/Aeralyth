@@ -4,6 +4,7 @@ import { readEncryptedFileBlob } from "@/features/vault/encrypted-download";
 import {
   cachedPreviewForDownload,
   clearPreviewCache,
+  MAX_PREVIEW_REST_BYTES,
   type PreviewTarget,
   type PreviewVault,
   prefetchPreview,
@@ -131,13 +132,37 @@ describe("readPreview", () => {
 
   it("uses the plan a resting pointer fetched", async () => {
     const opening = vault();
-    warmPreview(target("fil_a"), opening);
+    warmPreview(target("fil_a"), opening, MAX_PREVIEW_REST_BYTES + 1);
     await settle();
     expect(opening.openNode).toHaveBeenCalledTimes(1);
     expect(readBlob).not.toHaveBeenCalled();
 
     await readPreview(target("fil_a"), opening);
     expect(planOf).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads a small file whole while the pointer rests on it", async () => {
+    warmPreview(target("fil_a"), vault(), MAX_PREVIEW_REST_BYTES);
+    await settle();
+    expect(readBlob).toHaveBeenCalledTimes(1);
+
+    const opened = await readPreview(target("fil_a"), vault());
+    expect(await opened.blob.text()).toBe("contents");
+    expect(planOf).toHaveBeenCalledTimes(1);
+    expect(readBlob).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads through a share link when it is given one", async () => {
+    const getPlan = vi.fn(
+      async (nodeId: string) =>
+        ({ nodeId, recordHash: "hash-1" }) as unknown as VaultDownloadPlan,
+    );
+    const link = { ...vault(), getPlan };
+    await readPreview(target("fil_a"), link);
+
+    expect(getPlan).toHaveBeenCalledTimes(1);
+    expect(planOf).not.toHaveBeenCalled();
+    expect(readBlob.mock.calls[0][0].renewPlan).toBe(getPlan);
   });
 
   it("holds only the two newest reads started ahead of a click", async () => {

@@ -1,4 +1,4 @@
-import ignore, { type Ignore } from "ignore";
+import type { Ignore } from "ignore";
 import {
   baseName,
   parentDirectory,
@@ -57,6 +57,9 @@ export async function partitionGitIgnoredSelections<
     return depth || left.directory.localeCompare(right.directory);
   });
 
+  // Only a folder with rules needs their parser, so it is not part of what
+  // every dashboard visit downloads.
+  const ignore = ignoreFiles.length > 0 ? await loadRulesParser() : null;
   const matchers: IgnoreMatcher[] = [];
   // Rules only apply below their own directory and are read shallowest first,
   // so a directory decided while loading is never changed by rules read later.
@@ -64,7 +67,7 @@ export async function partitionGitIgnoredSelections<
     testPath(directory, true, matchers),
   );
   for (const { selection, directory } of ignoreFiles) {
-    if (ignoredDirectory(directory) !== null) {
+    if (!ignore || ignoredDirectory(directory) !== null) {
       continue;
     }
 
@@ -105,6 +108,16 @@ export async function partitionGitIgnoredSelections<
     gitIgnoreFileCount: ignoreFiles.length,
     rootRelativePaths,
   };
+}
+
+async function loadRulesParser() {
+  try {
+    return (await import("ignore")).default;
+  } catch {
+    throw new Error(
+      "The .gitignore rules could not be applied. Reload the page, then choose the folder again.",
+    );
+  }
 }
 
 function normalizeSelections<T extends GitIgnoreSelection>(

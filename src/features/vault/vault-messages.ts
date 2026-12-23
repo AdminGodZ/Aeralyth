@@ -142,6 +142,8 @@ export type VaultWorkerRequest =
       id: number;
       type: "startDecryption";
       plan: VaultDownloadPlan;
+      /** Accept each chunk once in any order, for playback that seeks. */
+      anyOrder?: boolean;
     }
   | {
       id: number;

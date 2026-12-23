@@ -40,68 +40,137 @@ const nameCollator = new Intl.Collator(undefined, {
   sensitivity: "base",
 });
 
+export type FolderListing = {
+  /**
+   * The path and the subfolders. The server lists folders first, so this
+   * settles at the first page that reaches a file.
+   */
+  readonly folders: Promise<FolderContents>;
+  /** `folders` once it has settled, for rendering without a loading state. */
+  readonly settledFolders: FolderContents | null;
+  /**
+   * Every entry in the folder. Continues after the pages `folders` read, so
+   * asking for both costs no page twice.
+   */
+  all(): Promise<FolderContents>;
+};
+
 /**
  * Lists one of the owner's folders (null for the top level) with every name
- * decrypted. With `foldersOnly`, paging stops at the first file, because the
- * server lists folders first.
+ * decrypted. Each page's names are opened while the next page is fetched.
  */
-export async function listFolderContents(
+export function openFolderListing(
   folderId: string | null,
   resolveMetadata: ResolveMetadata,
-  {
-    foldersOnly = false,
-    signal,
-  }: { foldersOnly?: boolean; signal?: AbortSignal } = {},
-): Promise<FolderContents> {
-  const entries: FileEntry[] = [];
-  const plans: VaultMetadataPlan[] = [];
-  let breadcrumbs: FolderBreadcrumb[] | null = null;
+  signal?: AbortSignal,
+): FolderListing {
+  const pages: Array<Promise<NamedPage>> = [];
   let cursor: string | null = null;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
-    const search = new URLSearchParams({
-      view: "files",
-      sort: "name",
-      direction: "asc",
-      limit: String(PAGE_SIZE),
-      includePlans: "true",
-      ...(folderId ? { folder: folderId } : {}),
-      ...(cursor ? { cursor } : {}),
-    });
-    // Each cursor comes from the page before it.
-    // react-doctor-disable-next-line react-doctor/async-await-in-loop
-    const response = await fetch(`/api/files?${search}`, {
-      credentials: "same-origin",
-      cache: "no-store",
-      signal,
-    });
-    if (!response.ok) {
-      throw new Error(
-        response.status === 404
-          ? "This folder no longer exists."
-          : "The folder could not be opened.",
-      );
+  let finished = false;
+
+  async function readPages(untilFile: boolean): Promise<void> {
+    while (!finished) {
+      // Each cursor comes from the page before it.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const page = await fetchPage(folderId, cursor, signal);
+      const named = namePage(page, resolveMetadata, signal);
+      // A failure is reported by whoever awaits the names below.
+      named.catch(() => undefined);
+      pages.push(named);
+      cursor = page.hasMore ? page.nextCursor : null;
+      finished = !cursor || pages.length >= MAX_PAGES;
+      if (
+        untilFile &&
+        page.entries.some(({ entryType }) => entryType === "file")
+      )
+        return;
     }
-    const body = (await response.json()) as FilesPage;
-    breadcrumbs ??= body.breadcrumbs;
-    entries.push(...body.entries);
-    plans.push(...(body.metadataPlans ?? []));
-    const reachedFiles = body.entries.some(
-      (entry) => entry.entryType === "file",
-    );
-    cursor = body.hasMore ? body.nextCursor : null;
-    if (!cursor || (foldersOnly && reachedFiles)) break;
   }
 
-  const crumbs = breadcrumbs ?? [];
+  async function contents(foldersOnly: boolean): Promise<FolderContents> {
+    const named = await Promise.all(pages);
+    return {
+      path: named[0].path,
+      entries: named
+        .flatMap((page) => page.entries)
+        .filter((entry) => !foldersOnly || entry.entryType === "folder")
+        .sort((left, right) => nameCollator.compare(left.name, right.name)),
+    };
+  }
+
+  let settledFolders: FolderContents | null = null;
+  const folders = readPages(true)
+    .then(() => contents(true))
+    .then((result) => {
+      settledFolders = result;
+      return result;
+    });
+  folders.catch(() => undefined);
+  let all: Promise<FolderContents> | null = null;
+
+  return {
+    folders,
+    get settledFolders() {
+      return settledFolders;
+    },
+    all() {
+      if (!all) {
+        all = folders.then(() => readPages(false)).then(() => contents(false));
+        all.catch(() => undefined);
+      }
+      return all;
+    },
+  };
+}
+
+async function fetchPage(
+  folderId: string | null,
+  cursor: string | null,
+  signal?: AbortSignal,
+): Promise<FilesPage> {
+  const search = new URLSearchParams({
+    view: "files",
+    sort: "name",
+    direction: "asc",
+    limit: String(PAGE_SIZE),
+    includePlans: "true",
+    ...(folderId ? { folder: folderId } : {}),
+    ...(cursor ? { cursor } : {}),
+  });
+  const response = await fetch(`/api/files?${search}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(
+      response.status === 404
+        ? "This folder no longer exists."
+        : "The folder could not be opened.",
+    );
+  }
+  return (await response.json()) as FilesPage;
+}
+
+type NamedPage = FolderContents;
+
+async function namePage(
+  { breadcrumbs, entries, metadataPlans }: FilesPage,
+  resolveMetadata: ResolveMetadata,
+  signal?: AbortSignal,
+): Promise<NamedPage> {
   const references = [
-    ...crumbs.flatMap((crumb, index) =>
-      referenceOf(crumb, index > 0 ? crumbs[index - 1].id : null),
+    ...breadcrumbs.flatMap((crumb, index) =>
+      referenceOf(crumb, index > 0 ? breadcrumbs[index - 1].id : null),
     ),
     ...entries.flatMap((entry) => referenceOf(entry, entry.parentId)),
   ];
   const results =
     references.length > 0
-      ? await resolveMetadata(references, { signal, plans })
+      ? await resolveMetadata(references, {
+          signal,
+          plans: metadataPlans ?? [],
+        })
       : [];
   const names = new Map(
     results.flatMap((result) =>
@@ -112,19 +181,16 @@ export async function listFolderContents(
     node.e2eeState === "encrypted" ? (names.get(node.id) ?? null) : node.name;
 
   return {
-    path: crumbs.map((crumb) => ({
+    path: breadcrumbs.map((crumb) => ({
       id: crumb.id,
       name: nameOf(crumb) ?? "Encrypted folder",
     })),
-    entries: entries
-      .filter((entry) => !foldersOnly || entry.entryType === "folder")
-      .flatMap((entry) => {
-        const name = nameOf(entry);
-        return name === null
-          ? []
-          : [{ id: entry.id, name, entryType: entry.entryType }];
-      })
-      .sort((left, right) => nameCollator.compare(left.name, right.name)),
+    entries: entries.flatMap((entry) => {
+      const name = nameOf(entry);
+      return name === null
+        ? []
+        : [{ id: entry.id, name, entryType: entry.entryType }];
+    }),
   };
 }
 

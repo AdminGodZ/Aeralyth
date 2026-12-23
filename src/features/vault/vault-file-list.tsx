@@ -41,7 +41,11 @@ import {
   DownloadProgressPanel,
 } from "@/features/files/download-progress-panel";
 import { applyFileListOverlay } from "@/features/realtime/file-list-overlay";
-import { useRealtimeMutation } from "@/features/realtime/realtime-provider";
+import {
+  useFolderWatch,
+  useRealtimeMutation,
+} from "@/features/realtime/realtime-provider";
+import { mapWithConcurrency } from "@/features/vault/bounded-async";
 import {
   clipboardWriteSupported,
   copyFileToClipboard,
@@ -58,6 +62,7 @@ import {
   type PreviewKind,
   prefetchPreview,
   previewKindOf,
+  previewStreams,
   readPreview,
   warmPreview,
 } from "@/features/vault/file-preview";
@@ -72,11 +77,9 @@ import { RenameDialog } from "@/features/vault/rename-dialog";
 import {
   type FileTreeMutation,
   getVaultDownloadPlan,
-  MAX_VAULT_DOWNLOAD_PLAN_BATCH,
   mutateFileTree,
   mutateFileTrees,
 } from "@/features/vault/vault-api";
-import { listFolderContents } from "@/features/vault/vault-folder-listing";
 import { removeEncryptedSelections } from "@/features/vault/vault-list-selection";
 import type { VaultMetadataOpenResult } from "@/features/vault/vault-messages";
 import {
@@ -92,6 +95,7 @@ import {
   readMoveDrag,
   writeMoveDrag,
 } from "@/features/vault/vault-move-drag";
+import { MovePreparation } from "@/features/vault/vault-move-preparation";
 import {
   getVaultNamePresentation,
   type VaultNamePresentation,
@@ -163,6 +167,13 @@ type DownloadSession = {
   progress: DownloadProgress;
 };
 
+/**
+ * Moves published at once. The server admits a few vault writes per user and
+ * takes an owner's moves one by one, so this only hides the round trips. It
+ * matches the publish lane in vault-api.
+ */
+const MOVE_CONCURRENCY = 2;
+
 /** How long the pointer rests on a file before its plan is fetched. */
 const PREVIEW_REST_MS = 80;
 
@@ -222,6 +233,17 @@ function useVaultFileListController({
 }: VaultFileListProps) {
   const vault = useVault();
   const beginRealtimeMutation = useRealtimeMutation();
+  const watchFolder = useFolderWatch();
+  const movePreparation = useMemo(
+    () =>
+      new MovePreparation(
+        vault.resolveMetadata,
+        vault.getDownloadPlans,
+        watchFolder,
+      ),
+    [vault.getDownloadPlans, vault.resolveMetadata, watchFolder],
+  );
+  useEffect(() => () => movePreparation.clear(), [movePreparation]);
   const optimisticRemoved = useRef(new Set<string>());
   const optimisticFavorites = useRef(new Map<string, boolean>());
   const [localEntries, setLocalEntries] = useState(entries);
@@ -830,15 +852,11 @@ function useVaultFileListController({
     try {
       // One batched request reads every item's plan and the destination's,
       // while the destination is listed: names are encrypted, so only this
-      // browser can spot a clash.
-      const [destination, plans] = await Promise.all([
-        listFolderContents(destinationId, vault.resolveMetadata),
-        readMovePlans(
-          vault.getDownloadPlans,
-          movable.map((entry) => entry.id),
-          destinationId,
-        ),
-      ]);
+      // browser can spot a clash. The dialog starts both ahead of the click.
+      const { destination, plans } = await movePreparation.ready(
+        movable.map((entry) => entry.id),
+        destinationId,
+      );
       const taken = new Set(
         destination.entries.map((entry) => entry.name.toLocaleLowerCase()),
       );
@@ -849,11 +867,9 @@ function useVaultFileListController({
         failed.push(...movable);
         reason = `An item named “${clash.name}” is already in that folder.`;
       } else {
-        for (const entry of movable) {
+        await mapWithConcurrency(movable, MOVE_CONCURRENCY, async (entry) => {
+          // Each item reports its own failure and never stops the others.
           try {
-            // The server serializes an owner's moves; one at a time keeps
-            // every failure attributable to its item.
-            // react-doctor-disable-next-line react-doctor/async-await-in-loop
             await moveVaultNode(
               { client, csrfToken, openNode: vault.openNode },
               entry.id,
@@ -873,7 +889,7 @@ function useVaultFileListController({
                 ? failure.message
                 : null;
           }
-        }
+        });
       }
     } catch (failure) {
       // Nothing was published: the listing or the plans could not be read.
@@ -881,6 +897,8 @@ function useVaultFileListController({
       reason ??=
         failure instanceof Error && failure.message ? failure.message : null;
     } finally {
+      // The destination has new entries now, and the plans are spent.
+      movePreparation.clear();
       mutationBusyRef.current = false;
       setMutationBusy(false);
       endRealtimeMutation();
@@ -903,6 +921,17 @@ function useVaultFileListController({
         ? (reason ?? "The item could not be moved.")
         : `${failed.length} items could not be moved.${reason ? ` ${reason}` : ""}`,
     );
+  }
+
+  function changeMoveTargets(targets: ResolvedEntry[] | null): void {
+    setMoveTargets(targets);
+    if (!targets) movePreparation.clear();
+  }
+
+  /** The dialog opens on this folder; intent on the action reads it ahead. */
+  function prepareMove(targets: ResolvedEntry[]): void {
+    if (vault.state !== "unlocked") return;
+    movePreparation.prefetch(moveStartFolder(targets, currentFolderId));
   }
 
   function moveByDrop(ids: readonly string[], destinationId: string | null) {
@@ -1010,9 +1039,9 @@ function useVaultFileListController({
   );
 
   /**
-   * Gets a head start on opening a file. Resting the pointer on it fetches
-   * its download plan and opens its key, which is one request and no file
-   * bytes; pressing it starts the download, a moment before the click lands.
+   * Gets a head start on opening a file. Resting the pointer on it reads a
+   * small file, and fetches the download plan and opens the key of a larger
+   * one; pressing it starts the download, a moment before the click lands.
    */
   const previewIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -1035,16 +1064,19 @@ function useVaultFileListController({
     }
     if (stage === "press") {
       // A press can also begin a drag, so only a modest file is read ahead.
-      if (entry.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES) {
+      if (
+        entry.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES &&
+        !previewStreams(entry.previewKind, entry.sizeBytes)
+      ) {
         prefetchPreview(entry, vault);
       } else {
-        warmPreview(entry, vault);
+        warmPreview(entry, vault, entry.sizeBytes);
       }
       return;
     }
     previewIntentTimerRef.current = setTimeout(() => {
       previewIntentTimerRef.current = null;
-      warmPreview(entry, vault);
+      warmPreview(entry, vault, entry.sizeBytes);
     }, PREVIEW_REST_MS);
   }
   useEffect(
@@ -1275,7 +1307,9 @@ function useVaultFileListController({
       moveError,
       copyNotice,
       onCopy: copyEntry,
-      onMoveTargetsChange: setMoveTargets,
+      onMoveTargetsChange: changeMoveTargets,
+      onMoveIntent: prepareMove,
+      movePreparation,
       onMove: moveEntries,
       dropTargetId,
       onDragStart: startDrag,
@@ -1329,6 +1363,8 @@ function VaultFileListView({
   copyNotice,
   onCopy,
   onMoveTargetsChange,
+  onMoveIntent,
+  movePreparation,
   onMove,
   dropTargetId,
   onDragStart,
@@ -1376,6 +1412,8 @@ function VaultFileListView({
   copyNotice: { tone: "status" | "alert"; text: string } | null;
   onCopy(entry: ResolvedEntry): void;
   onMoveTargetsChange(entries: ResolvedEntry[] | null): void;
+  onMoveIntent(entries: ResolvedEntry[]): void;
+  movePreparation: MovePreparation;
   onMove(entries: ResolvedEntry[], destinationId: string | null): Promise<void>;
   dropTargetId: string | null;
   onDragStart(entry: ResolvedEntry, dataTransfer: DataTransfer): void;
@@ -1468,6 +1506,8 @@ function VaultFileListView({
                   size="sm"
                   disabled={mutationBusy}
                   onClick={() => onMoveTargetsChange(selectedEntries)}
+                  onFocus={() => onMoveIntent(selectedEntries)}
+                  onPointerEnter={() => onMoveIntent(selectedEntries)}
                 >
                   <FolderInput className="size-4" aria-hidden="true" />
                   <span className={selectionActionLabel}>Move</span>
@@ -1666,6 +1706,7 @@ function VaultFileListView({
                 ? () => onMoveTargetsChange([entry])
                 : undefined
             }
+            onMoveIntent={() => onMoveIntent([entry])}
             drag={
               sectionKey === "files" && isMovable(entry, sectionKey)
                 ? {
@@ -1722,14 +1763,8 @@ function VaultFileListView({
             entryType: entry.entryType,
             parentId: entry.parentId,
           }))}
-          startFolderId={
-            moveTargets.every(
-              (entry) => entry.parentId === moveTargets[0].parentId,
-            )
-              ? moveTargets[0].parentId
-              : currentFolderId
-          }
-          resolveMetadata={vault.resolveMetadata}
+          startFolderId={moveStartFolder(moveTargets, currentFolderId)}
+          preparation={movePreparation}
           onMove={(destinationId) => onMove(moveTargets, destinationId)}
           onClose={() => onMoveTargetsChange(null)}
         />
@@ -1831,6 +1866,7 @@ function VaultFileRow({
   onShare,
   onRename,
   onMove,
+  onMoveIntent,
   onPreview,
   onPreviewIntent,
   onCopy,
@@ -1859,6 +1895,8 @@ function VaultFileRow({
   onPreviewIntent(stage: "rest" | "press" | "leave"): void;
   /** Present for items the current user can move. */
   onMove?(): void;
+  /** Signs that the move dialog is about to open. */
+  onMoveIntent(): void;
   /** Present for image and text files that can go on the clipboard. */
   onCopy?(): void;
   /** Present for rows that can be dragged into a folder. */
@@ -2140,6 +2178,8 @@ function VaultFileRow({
                       <DropdownMenuItem
                         disabled={mutationBusy}
                         onSelect={onMove}
+                        // The menu focuses the item under the pointer.
+                        onFocus={onMoveIntent}
                       >
                         <FolderInput className="size-4" aria-hidden="true" />
                         Move to…
@@ -2206,39 +2246,14 @@ function ActionMenuForm({
   );
 }
 
-/**
- * Download plans for a move's items and its destination folder in as few
- * requests as the batch route allows. A node whose plan could not be read is
- * left out; the move then reads it alone and reports that node's own error.
- */
-async function readMovePlans(
-  getDownloadPlans: ReturnType<typeof useVault>["getDownloadPlans"],
-  itemIds: readonly string[],
-  destinationId: string | null,
-): Promise<Map<string, VaultDownloadPlan>> {
-  const nodeIds = [
-    ...new Set([...itemIds, ...(destinationId ? [destinationId] : [])]),
-  ];
-  const plans = new Map<string, VaultDownloadPlan>();
-  try {
-    const batches: string[][] = [];
-    for (
-      let start = 0;
-      start < nodeIds.length;
-      start += MAX_VAULT_DOWNLOAD_PLAN_BATCH
-    ) {
-      batches.push(nodeIds.slice(start, start + MAX_VAULT_DOWNLOAD_PLAN_BATCH));
-    }
-    const results = await Promise.all(
-      batches.map((batch) => getDownloadPlans(batch)),
-    );
-    for (const result of results.flat()) {
-      if (!(result instanceof Error)) plans.set(result.nodeId, result);
-    }
-  } catch {
-    // Each move falls back to reading its own plan.
-  }
-  return plans;
+/** The folder the items share, or the open one when they come from several. */
+function moveStartFolder(
+  targets: readonly ResolvedEntry[],
+  currentFolderId: string | null,
+): string | null {
+  return targets.every((entry) => entry.parentId === targets[0].parentId)
+    ? targets[0].parentId
+    : currentFolderId;
 }
 
 /** Owners rename encrypted items once their names are revealed. */

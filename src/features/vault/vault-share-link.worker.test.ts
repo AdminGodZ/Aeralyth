@@ -247,6 +247,68 @@ async function decryptAll(
   };
 }
 
+/** A two-chunk file, its owner's plan and a fresh session that seeks. */
+async function seekableFile() {
+  const plaintext = new Uint8Array(VAULT_CRYPTO_CHUNK_BYTES + 9).fill(3);
+  plaintext.fill(4, VAULT_CRYPTO_CHUNK_BYTES);
+  const file = await encryptNode({
+    parentId: null,
+    entryType: "file",
+    name: "clip.mp4",
+    plaintext,
+  });
+  const plan = await ownerPlan(file.complete, "file", file.complete.record);
+  const chunk = (index: number) => file.ciphertext[index].slice();
+  const start = (anyOrder: boolean) =>
+    send<VaultDecryptionStart>({ type: "startDecryption", plan, anyOrder });
+  const decrypt = (sessionId: string, chunkIndex: number, bytes: Uint8Array) =>
+    send<VaultDecryptedChunk>({
+      type: "decryptChunk",
+      sessionId,
+      chunkIndex,
+      ciphertext: bytes.buffer,
+    });
+  return { chunk, start, decrypt };
+}
+
+describe("decrypting for playback", () => {
+  it("takes each chunk once in any order and still verifies the whole file", async () => {
+    const { chunk, start, decrypt } = await seekableFile();
+    const { sessionId } = await start(true);
+    const tail = await decrypt(sessionId, 1, chunk(1));
+    expect(new Uint8Array(tail.plaintext)[0]).toBe(4);
+    await expect(decrypt(sessionId, 1, chunk(1))).rejects.toThrow(
+      "exactly once",
+    );
+    await expect(
+      send({ type: "finalizeDecryption", sessionId }),
+    ).rejects.toThrow("Not all ciphertext chunks were decrypted.");
+    const head = await decrypt(sessionId, 0, chunk(0));
+    expect(new Uint8Array(head.plaintext)[0]).toBe(3);
+    await send({ type: "finalizeDecryption", sessionId });
+  }, 60_000);
+
+  it("ends the session at the first chunk that was altered", async () => {
+    const { chunk, start, decrypt } = await seekableFile();
+    const { sessionId } = await start(true);
+    const forged = chunk(0);
+    forged[0] ^= 1;
+    await expect(decrypt(sessionId, 0, forged)).rejects.toMatchObject({
+      code: "AUTHENTICATION_FAILED",
+    });
+    // The session ends with the first forgery.
+    await expect(decrypt(sessionId, 1, chunk(1))).rejects.toThrow(
+      "no longer available",
+    );
+  }, 60_000);
+
+  it("keeps ordinary downloads in order", async () => {
+    const { chunk, start, decrypt } = await seekableFile();
+    const { sessionId } = await start(false);
+    await expect(decrypt(sessionId, 1, chunk(1))).rejects.toThrow("in order");
+  }, 60_000);
+});
+
 describe("share links", () => {
   it("lets a viewer holding only the link key open the shared folder and file", async () => {
     const folder = await encryptNode({

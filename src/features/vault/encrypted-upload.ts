@@ -49,7 +49,10 @@ import {
   type VaultUploadPlan,
   type VaultUploadUrl,
 } from "@/features/vault/vault-api";
-import type { VaultCryptoClient } from "@/features/vault/vault-client";
+import {
+  type VaultCryptoClient,
+  VaultWorkerError,
+} from "@/features/vault/vault-client";
 import { VAULT_INLINE_UPLOAD_MAX_BYTES } from "@/features/vault/vault-wire";
 import { baseName, parentDirectory } from "@/lib/paths";
 
@@ -59,7 +62,13 @@ const VAULT_PRESIGN_FLUSH_MS = 4;
 // Every storage PUT of this tab shares the multipart ceiling, so concurrent
 // files never take the connections previews and downloads need.
 const vaultStoragePutSlots = new WeightedSemaphore(VAULT_UPLOAD_CONCURRENCY);
-const VAULT_DIRECT_FILE_CONCURRENCY_MAX = 4;
+// Client-driven files in flight. Most of a photo's time goes into its init,
+// preflight and publish round trips, so on a fast uplink more files than PUT
+// slots keep those slots busy.
+const VAULT_DIRECT_FILE_CONCURRENCY_MAX = 8;
+// The API stages inline files sixteen at a time and leaves four of the
+// owner's pending uploads to files like these.
+const VAULT_DIRECT_FILE_CONCURRENCY_BESIDE_INLINE = 4;
 const MEBIBYTE = 1024 * 1024;
 const VAULT_BUFFER_PART_BYTES = 32 * MEBIBYTE;
 // Ciphertext the client-driven files in flight may hold together: the four
@@ -69,11 +78,14 @@ const VAULT_DIRECT_BUFFER_MEBIBYTES =
   ((VAULT_UPLOAD_CONCURRENCY + 1) * VAULT_BUFFER_PART_BYTES) / MEBIBYTE;
 // Files this small cost more in round trips than in bytes, so they publish
 // through inline batches instead of one init, storage PUT and publish each.
-// Padmé pads sizes below 2 MiB to multiples of 64 KiB, so this is the largest
-// file whose padding and one chunk tag stay inside the inline wire limit; one
-// byte more pads to the full 2 MiB and its tag would overflow it.
-export const VAULT_INLINE_FILE_MAX_BYTES =
-  VAULT_INLINE_UPLOAD_MAX_BYTES - 64 * 1024;
+export const VAULT_INLINE_FILE_MAX_BYTES = 2 * MEBIBYTE - 64 * 1024;
+// A few files up to one crypto chunk, such as a photo or two, still wait
+// longer for those round trips than an inline request takes to pass their
+// bytes on. With more of them the uplink is the limit and storage takes the
+// bytes directly. The total keeps their requests within the API's body
+// deadline on an uplink of 1 Mbit/s.
+export const VAULT_INLINE_LARGE_FILE_MAX_BYTES = VAULT_CRYPTO_CHUNK_BYTES;
+export const VAULT_INLINE_LARGE_TOTAL_BYTES = 6 * MEBIBYTE;
 // Enough files in flight to fill every batch request, bounded by the
 // ciphertext they keep in memory.
 const VAULT_INLINE_ACTIVE_FILES = 128;
@@ -89,6 +101,13 @@ type MultipartUploadPipeline = BoundedRollingPipeline<
   VaultCompletedPart
 >;
 
+/** Loads a folder's key into the vault worker, fetching its plan if needed. */
+type OpenNode = (
+  nodeId: string,
+  plan?: undefined,
+  signal?: AbortSignal,
+) => Promise<unknown>;
+
 export type EncryptedUploadSelection = {
   file: File;
   relativePath: string;
@@ -100,6 +119,7 @@ export async function uploadEncryptedSelections({
   resolution,
   csrfToken,
   client,
+  openNode,
   signal,
   onProgress,
   onFileStart,
@@ -111,6 +131,8 @@ export async function uploadEncryptedSelections({
   resolution?: FolderUploadResolution;
   csrfToken: string;
   client: VaultCryptoClient;
+  /** Called only when the worker does not hold a parent folder's key. */
+  openNode?: OpenNode;
   signal: AbortSignal;
   onProgress(
     processedBytes: number,
@@ -152,6 +174,10 @@ export async function uploadEncryptedSelections({
   // file never holds back the small ones and neither starves the other.
   const inlineSupported =
     VAULT_SINGLE_UPLOAD_MAX_CIPHERTEXT_BYTES >= VAULT_INLINE_UPLOAD_MAX_BYTES;
+  const inlineFileLimit = inlineFileSizeLimit(selections);
+  // Plaintext bytes already shown as sent. A file that moves from the inline
+  // to the client-driven lane starts over without counting any of them twice.
+  const reportedBytes = new Map<number, number>();
   const ready: number[] = [];
   const inlineReady: number[] = [];
   let nextReady = 0;
@@ -193,12 +219,16 @@ export async function uploadEncryptedSelections({
       parentId: parentId || null,
       csrfToken,
       client,
+      openNode,
       signal: operation.signal,
       replacement: resolution?.replacementFiles.get(path),
       shareSyncBatchId,
       onChunk: (sourceBytes: number) => {
-        processedBytes += sourceBytes;
         fileProcessedBytes += sourceBytes;
+        const reported = reportedBytes.get(fileIndex) ?? 0;
+        if (fileProcessedBytes <= reported) return;
+        reportedBytes.set(fileIndex, fileProcessedBytes);
+        processedBytes += fileProcessedBytes - reported;
         onProgress(processedBytes, totalBytes, fileIndex, fileProcessedBytes);
       },
     };
@@ -256,6 +286,13 @@ export async function uploadEncryptedSelections({
   const pump = () => {
     while (!operation.signal.aborted) {
       const inlineWaiting = nextInlineReady < inlineReady.length;
+      const directLimit =
+        inlineLane.available && (inlineActive > 0 || inlineWaiting)
+          ? Math.min(
+              fileConcurrency,
+              VAULT_DIRECT_FILE_CONCURRENCY_BESIDE_INLINE,
+            )
+          : fileConcurrency;
       if (
         inlineWaiting &&
         inlineLane.available &&
@@ -263,10 +300,10 @@ export async function uploadEncryptedSelections({
         inlineActiveBytes < VAULT_INLINE_ACTIVE_BYTES
       ) {
         start(inlineReady[nextInlineReady++], true);
-      } else if (directActive < fileConcurrency && nextReady < ready.length) {
+      } else if (directActive < directLimit && nextReady < ready.length) {
         start(ready[nextReady++], false);
       } else if (
-        directActive < fileConcurrency &&
+        directActive < directLimit &&
         inlineWaiting &&
         !inlineLane.available
       ) {
@@ -282,8 +319,7 @@ export async function uploadEncryptedSelections({
     filesByParent.delete(path);
     for (const index of indices) {
       const inline =
-        inlineSupported &&
-        selections[index].file.size <= VAULT_INLINE_FILE_MAX_BYTES;
+        inlineSupported && selections[index].file.size <= inlineFileLimit;
       (inline ? inlineReady : ready).push(index);
     }
     pump();
@@ -298,6 +334,8 @@ export async function uploadEncryptedSelections({
         existingFolders: resolution?.existingFolders,
         csrfToken,
         client,
+        withParentKey: (parentId, wrapKey) =>
+          withParentKey(parentId, openNode, operation.signal, wrapKey),
         signal: operation.signal,
         shareSyncBatchId,
         priorityParents: new Set(filesByParent.keys()),
@@ -333,12 +371,14 @@ export async function createEncryptedFolder({
   parentId = null,
   csrfToken,
   client,
+  openNode,
   signal,
 }: {
   name: string;
   parentId?: string | null;
   csrfToken: string;
   client: VaultCryptoClient;
+  openNode?: OpenNode;
   signal: AbortSignal;
 }): Promise<{ nodeId: string }> {
   return uploadEncryptedEntry({
@@ -347,6 +387,7 @@ export async function createEncryptedFolder({
     parentId,
     csrfToken,
     client,
+    openNode,
     signal,
     onChunk: () => undefined,
   });
@@ -473,6 +514,7 @@ async function uploadInlineEntry({
   parentId,
   csrfToken,
   client,
+  openNode,
   signal,
   replacement,
   shareSyncBatchId,
@@ -484,6 +526,7 @@ async function uploadInlineEntry({
   parentId: string | null;
   csrfToken: string;
   client: VaultCryptoClient;
+  openNode?: OpenNode;
   signal: AbortSignal;
   replacement?: ExistingUploadNode;
   shareSyncBatchId?: string;
@@ -491,41 +534,52 @@ async function uploadInlineEntry({
   onChunk(bytes: number): void;
 }): Promise<void> {
   const replacementVersion = getEncryptedReplacementVersion(replacement);
-  const plaintext = await file.slice(0, file.size).arrayBuffer();
-  let prepared: Awaited<ReturnType<VaultCryptoClient["encryptInline"]>>;
-  try {
-    assertNotAborted(signal);
-    prepared = await client.encryptInline(
-      {
-        ...(replacementVersion
-          ? {
-              nodeId: replacementVersion.nodeId,
-              generationNumber: replacementVersion.generationNumber + 1,
-              recordVersion: replacementVersion.recordVersion + 1,
-              previousRecordHash: replacementVersion.recordHash,
-            }
-          : {}),
-        parentId,
-        entryType: "file",
-        name,
-        mimeType: file.type || null,
-        plaintextBytes: file.size,
-        lastModified: file.lastModified,
-      },
-      plaintext,
-    );
-  } finally {
-    if (plaintext.byteLength) new Uint8Array(plaintext).fill(0);
-  }
+  const prepared = await withParentKey(parentId, openNode, signal, async () => {
+    // The worker takes the plaintext, so a second attempt reads it again.
+    const plaintext = await file.slice(0, file.size).arrayBuffer();
+    try {
+      assertNotAborted(signal);
+      return await client.encryptInline(
+        {
+          ...(replacementVersion
+            ? {
+                nodeId: replacementVersion.nodeId,
+                generationNumber: replacementVersion.generationNumber + 1,
+                recordVersion: replacementVersion.recordVersion + 1,
+                previousRecordHash: replacementVersion.recordHash,
+              }
+            : {}),
+          parentId,
+          entryType: "file",
+          name,
+          mimeType: file.type || null,
+          plaintextBytes: file.size,
+          lastModified: file.lastModified,
+        },
+        plaintext,
+      );
+    } finally {
+      if (plaintext.byteLength) new Uint8Array(plaintext).fill(0);
+    }
+  });
   const { sessionId, complete: completed, ciphertext } = prepared;
   const content = new Uint8Array(ciphertext);
   try {
-    const published = await lane.submit({
-      parentId,
-      chunkCount: completed.chunkCount,
-      record: completed.record,
-      content,
-    });
+    const progress = createUploadProgress(
+      content.byteLength,
+      file.size,
+      onChunk,
+    );
+    const published = await lane.submit(
+      {
+        parentId,
+        chunkCount: completed.chunkCount,
+        record: completed.record,
+        content,
+      },
+      // The request frames the ciphertext with its signed record.
+      (sentBytes) => progress(1, Math.min(content.byteLength, sentBytes)),
+    );
     if (
       published.nodeId !== completed.nodeId ||
       published.generationNumber !== completed.generationNumber ||
@@ -534,7 +588,7 @@ async function uploadInlineEntry({
     ) {
       throw new Error("The encrypted upload publication response is invalid.");
     }
-    onChunk(file.size);
+    progress(1, content.byteLength);
     syncPublishedShares({
       published,
       csrfToken,
@@ -551,6 +605,52 @@ async function uploadInlineEntry({
     throw error;
   } finally {
     content.fill(0);
+  }
+}
+
+/** The largest file this selection sends inline. */
+function inlineFileSizeLimit(selections: EncryptedUploadSelection[]): number {
+  let largeBytes = 0;
+  for (const { file } of selections) {
+    if (
+      file.size > VAULT_INLINE_FILE_MAX_BYTES &&
+      file.size <= VAULT_INLINE_LARGE_FILE_MAX_BYTES
+    ) {
+      largeBytes += file.size;
+    }
+  }
+  return largeBytes <= VAULT_INLINE_LARGE_TOTAL_BYTES
+    ? VAULT_INLINE_LARGE_FILE_MAX_BYTES
+    : VAULT_INLINE_FILE_MAX_BYTES;
+}
+
+/**
+ * Wraps a new key under a parent folder's. The folder being uploaded into is
+ * open on screen, so the worker nearly always holds its key; asking the server
+ * for its plan first would cost every upload a round trip. Only a key the
+ * worker reports missing is loaded, and the work then runs once more.
+ */
+async function withParentKey<T>(
+  parentId: string | null,
+  openNode: OpenNode | undefined,
+  signal: AbortSignal,
+  wrapKey: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await wrapKey();
+  } catch (error) {
+    if (
+      !parentId ||
+      !openNode ||
+      !(error instanceof VaultWorkerError) ||
+      error.code !== "PARENT_KEY_REQUIRED"
+    ) {
+      throw error;
+    }
+    assertNotAborted(signal);
+    await openNode(parentId, undefined, signal);
+    assertNotAborted(signal);
+    return wrapKey();
   }
 }
 
@@ -596,6 +696,7 @@ async function uploadEncryptedEntry({
   parentId,
   csrfToken,
   client,
+  openNode,
   signal,
   replacement,
   shareSyncBatchId,
@@ -607,6 +708,7 @@ async function uploadEncryptedEntry({
   parentId: string | null;
   csrfToken: string;
   client: VaultCryptoClient;
+  openNode?: OpenNode;
   signal: AbortSignal;
   replacement?: ExistingUploadNode;
   shareSyncBatchId?: string;
@@ -614,22 +716,24 @@ async function uploadEncryptedEntry({
   onChunk(bytes: number): void;
 }): Promise<{ nodeId: string }> {
   const replacementVersion = getEncryptedReplacementVersion(replacement);
-  const started = await client.startEncryption({
-    ...(replacementVersion
-      ? {
-          nodeId: replacementVersion.nodeId,
-          generationNumber: replacementVersion.generationNumber + 1,
-          recordVersion: replacementVersion.recordVersion + 1,
-          previousRecordHash: replacementVersion.recordHash,
-        }
-      : {}),
-    parentId,
-    entryType: file ? "file" : "folder",
-    name,
-    mimeType: file?.type || null,
-    plaintextBytes: file?.size ?? 0,
-    lastModified: file?.lastModified ?? Date.now(),
-  });
+  const started = await withParentKey(parentId, openNode, signal, () =>
+    client.startEncryption({
+      ...(replacementVersion
+        ? {
+            nodeId: replacementVersion.nodeId,
+            generationNumber: replacementVersion.generationNumber + 1,
+            recordVersion: replacementVersion.recordVersion + 1,
+            previousRecordHash: replacementVersion.recordHash,
+          }
+        : {}),
+      parentId,
+      entryType: file ? "file" : "folder",
+      name,
+      mimeType: file?.type || null,
+      plaintextBytes: file?.size ?? 0,
+      lastModified: file?.lastModified ?? Date.now(),
+    }),
+  );
   if (started.ciphertextLength > VAULT_MAX_CIPHERTEXT_BYTES) {
     await client
       .abortEncryption(started.sessionId, started.nodeId)

@@ -125,4 +125,38 @@ describe("createApiFetch", () => {
       /Protocol-relative/,
     );
   });
+
+  it("announces requests that may change the vault, before and after", async () => {
+    const events: string[] = [];
+    const send = createApiFetch({
+      origin: "https://vault.example.com",
+      userAgent: "test",
+      onApiChange: () => events.push("change"),
+      fetch: (async (input: RequestInfo | URL) => {
+        const { pathname } = new URL(String(input));
+        events.push(pathname);
+        if (pathname === "/api/lost") throw new TypeError("fetch failed");
+        return new Response("{}");
+      }) as typeof fetch,
+    }).fetch;
+    await send("/api/files");
+    await send("/api/vault/nodes/download-plans", { method: "POST" });
+    await send("https://storage.example.com/part", { method: "PUT" });
+    expect(events).toEqual([
+      "/api/files",
+      "/api/vault/nodes/download-plans",
+      "/part",
+    ]);
+    events.length = 0;
+    await send("/api/files/fil_a/trash", { method: "POST" });
+    await expect(send("/api/lost", { method: "DELETE" })).rejects.toThrow();
+    expect(events).toEqual([
+      "change",
+      "/api/files/fil_a/trash",
+      "change",
+      "change",
+      "/api/lost",
+      "change",
+    ]);
+  });
 });

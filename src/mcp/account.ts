@@ -2,6 +2,7 @@ import { openAsBlob } from "node:fs";
 import path from "node:path";
 
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
+import { mapWithConcurrency } from "@/features/vault/bounded-async";
 import { randomBytes, toBase64Url } from "@/features/vault/protocol";
 import { getUnlockMaterial } from "@/features/vault/vault-api";
 import type { CurrentUser } from "@/lib/api";
@@ -84,6 +85,7 @@ export type ChangeSummary = {
   changes: Array<{ scope: string; folders: string[] }>;
 };
 
+const FOLDER_LOOKUPS = 4;
 const PROFILE_MESSAGES: Record<string, string> = {
   "invalid-image":
     "The profile picture must be a PNG, JPEG, GIF or WebP image.",
@@ -280,12 +282,12 @@ export class VaultAccount {
     }>(`/api/events/sync${cursor ? `?cursor=${cursor}` : ""}`, signal);
     const changes: ChangeSummary["changes"] = [];
     for (const change of sync.changes) {
-      const folders: string[] = [];
-      for (const id of change.folderIds.slice(0, 50)) {
-        // Few folders change at once; each name is decrypted on its own.
-        // react-doctor-disable-next-line react-doctor/async-await-in-loop
-        folders.push(await describeFolder(id).catch(() => id));
-      }
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const folders = await mapWithConcurrency(
+        change.folderIds.slice(0, 50),
+        FOLDER_LOOKUPS,
+        (id) => describeFolder(id).catch(() => id),
+      );
       if (change.folderIds.length > 50) {
         folders.push(`… and ${change.folderIds.length - 50} more`);
       }

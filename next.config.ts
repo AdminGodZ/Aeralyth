@@ -30,6 +30,12 @@ const nextConfig: NextConfig = {
         headers: [{ key: "Cache-Control", value: "no-cache" }],
       },
       {
+        // Next revalidates files in public/ on every use, which is a request
+        // per navigation. The names carry no hash, so a new logo may take a day.
+        source: "/aeralyth_logo_:theme(light|dark).svg",
+        headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
+      },
+      {
         source: "/workers/:asset*",
         headers: [
           {

@@ -48,6 +48,7 @@ export class RealtimeConnection {
   private disposed = false;
   private cursor: string;
   private source: EventSource | null = null;
+  private heard = false;
   private connectedOnce = false;
   private probe: AbortController | null = null;
   private attempt = 0;
@@ -70,6 +71,11 @@ export class RealtimeConnection {
     ) => void,
   ) {
     this.cursor = validCursor(initialCursor) ? initialCursor : "";
+  }
+
+  /** Whether the stream is open and delivering, so silence means no change. */
+  get live(): boolean {
+    return this.source !== null && this.heard;
   }
 
   setActive(active: boolean): void {
@@ -133,6 +139,7 @@ export class RealtimeConnection {
       `/api/events${query.size ? `?${query}` : ""}`,
     );
     this.source = source;
+    this.heard = false;
     const receive = (
       event: MessageEvent,
       reset: boolean,
@@ -145,6 +152,7 @@ export class RealtimeConnection {
       }
       this.attempt = 0;
       this.retryNotBefore = 0;
+      this.heard = true;
       clearTimeout(this.watchdog);
       // Three five-second heartbeat intervals allow queued/slow first frames.
       this.watchdog = setTimeout(() => this.failed(source), 15_000);

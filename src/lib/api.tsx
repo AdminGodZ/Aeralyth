@@ -3,7 +3,10 @@ import {
   isStorageOverview,
   type StorageOverviewState,
 } from "@/features/dashboard/storage-overview";
-import type { VaultMetadataPlan } from "@/features/vault/protocol";
+import type {
+  VaultMetadataPlan,
+  VaultUnlockMaterial,
+} from "@/features/vault/protocol";
 
 type HeaderSource = {
   get(name: string): string | null;
@@ -396,6 +399,31 @@ export async function getSessionBootstrapState(): Promise<SessionBootstrapState>
     );
   } catch {
     return { status: "unavailable" };
+  }
+}
+
+/**
+ * The signed-in user's encrypted unlock material, as the browser would fetch
+ * it. Null when there is no vault or the read failed; the browser then asks
+ * for it itself.
+ */
+export async function getVaultUnlockMaterial(): Promise<VaultUnlockMaterial | null> {
+  const requestHeaders = await headers();
+  const cookie = requestHeaders.get("cookie");
+  if (!cookie) return null;
+
+  try {
+    return await requestApi<VaultUnlockMaterial | null>(
+      `${getApiOrigin()}/api/vault/unlock-material`,
+      {
+        headers: getForwardedHeaders(requestHeaders, cookie),
+        cache: "no-store",
+      },
+      async (response) =>
+        response.ok ? ((await response.json()) as VaultUnlockMaterial) : null,
+    );
+  } catch {
+    return null;
   }
 }
 

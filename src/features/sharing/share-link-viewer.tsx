@@ -19,24 +19,28 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { formatShareExpiration } from "@/features/sharing/share-dates";
+import { takeEarlyLinkRoot } from "@/features/sharing/share-link-early-start";
 import {
   getVaultLinkChildren,
   getVaultLinkDownloadPlan,
   getVaultLinkRoot,
+  type VaultLinkChildrenPage,
   VaultLinkError,
   type VaultLinkFailure,
   type VaultLinkRoot,
 } from "@/features/sharing/vault-link-api";
+import { downloadEncryptedFile } from "@/features/vault/encrypted-download";
 import {
-  downloadEncryptedFile,
-  readEncryptedFileBlob,
-} from "@/features/vault/encrypted-download";
-import { canPreview, previewKindOf } from "@/features/vault/file-preview";
+  canPreview,
+  clearPreviewCache,
+  type PreviewVault,
+  previewKindOf,
+  warmPreview,
+} from "@/features/vault/file-preview";
 import {
   FilePreviewDialog,
   type FilePreviewEntry,
-  type FilePreviewReader,
-  FilePreviewReaderContext,
+  PreviewVaultContext,
 } from "@/features/vault/file-preview-dialog";
 import { toBase64Url, type VaultManifest } from "@/features/vault/protocol";
 import {
@@ -47,6 +51,9 @@ import {
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 import { isAbortError } from "@/lib/abort";
 import { formatBytes } from "@/lib/format";
+
+/** How long the pointer rests on a file before its preview is prepared. */
+const PREVIEW_REST_MS = 80;
 
 /** Holds a link's key across the sign-in redirect, which drops the fragment. */
 const PENDING_KEY_STORAGE_PREFIX = "aeralyth:share-link-key:";
@@ -61,6 +68,8 @@ type LinkSession = {
   root: VaultLinkRoot;
   manifest: VaultManifest;
   client: VaultCryptoClient;
+  /** A shared folder's first page, requested while its name was decrypted. */
+  firstPage: Promise<VaultLinkChildrenPage> | null;
 };
 
 type SessionState =
@@ -106,6 +115,8 @@ function useLinkSession(shareId: string): SessionState {
         return;
       }
       try {
+        // The worker compiles while the item is requested.
+        client = new VaultCryptoClient();
         const token = await deriveShareLinkAccessToken(linkKey, shareId);
         const accessToken = toBase64Url(token);
         token.fill(0);
@@ -113,8 +124,21 @@ function useLinkSession(shareId: string): SessionState {
           shareId,
           accessToken,
           controller.signal,
+          takeEarlyLinkRoot(shareId),
         );
-        client = new VaultCryptoClient();
+        controller.signal.throwIfAborted();
+        const firstPage =
+          root.entryType === "folder"
+            ? getVaultLinkChildren(
+                shareId,
+                accessToken,
+                root.rootNodeId,
+                null,
+                controller.signal,
+              )
+            : null;
+        // The listing reports a failure when it asks for this page.
+        firstPage?.catch(() => undefined);
         await client.openLinkSession({
           shareId,
           epoch: root.epoch,
@@ -138,6 +162,7 @@ function useLinkSession(shareId: string): SessionState {
             root,
             manifest: opened.manifest,
             client,
+            firstPage,
           },
         });
       } catch (failure) {
@@ -211,7 +236,7 @@ function SharedItem({ session }: { session: LinkSession }) {
   const transfers = useTransfers(session);
 
   return (
-    <FilePreviewReaderContext.Provider value={transfers.previewReader}>
+    <PreviewVaultContext.Provider value={transfers.previewVault}>
       <section className="overflow-hidden rounded-3xl bg-card/90 shadow-2xl shadow-black/10 backdrop-blur-xl dark:bg-card/80 dark:shadow-black/30">
         <header className="min-w-0 px-5 py-6 sm:px-8 sm:py-7">
           <div className="flex items-center gap-3">
@@ -283,7 +308,7 @@ function SharedItem({ session }: { session: LinkSession }) {
           }}
         />
       ) : null}
-    </FilePreviewReaderContext.Provider>
+    </PreviewVaultContext.Provider>
   );
 }
 
@@ -300,19 +325,28 @@ function useTransfers(session: LinkSession) {
 
   useEffect(() => () => downloadControllerRef.current?.abort(), []);
 
-  const openFile = useCallback(
-    async (entryId: string, signal?: AbortSignal) => {
-      const plan = await getVaultLinkDownloadPlan(
-        shareId,
-        accessToken,
-        entryId,
-        signal,
-      );
-      const { manifest } = await client.openPlan(plan);
-      return { plan, manifest };
-    },
-    [accessToken, client, shareId],
+  // Previews and interrupted downloads get their plans through the link.
+  const getPlan = useCallback(
+    (nodeId: string, signal?: AbortSignal) =>
+      getVaultLinkDownloadPlan(shareId, accessToken, nodeId, signal),
+    [accessToken, shareId],
   );
+  const previewVault = useMemo<PreviewVault>(
+    () => ({
+      client,
+      getPlan,
+      async openNode(nodeId, plan, signal) {
+        const opened = await client.openPlan(
+          plan ?? (await getPlan(nodeId, signal)),
+        );
+        signal?.throwIfAborted();
+        return opened.manifest;
+      },
+    }),
+    [client, getPlan],
+  );
+  // Decrypted previews go with the link they came through.
+  useEffect(() => clearPreviewCache, []);
 
   const download = useCallback(
     async (entry: LinkEntry) => {
@@ -323,11 +357,13 @@ function useTransfers(session: LinkSession) {
       setProgress(0);
       setError(null);
       try {
-        const { plan, manifest } = await openFile(entry.id, controller.signal);
+        const plan = await getPlan(entry.id, controller.signal);
+        const { manifest } = await client.openPlan(plan);
         await downloadEncryptedFile({
           plan,
           manifest,
           client,
+          renewPlan: getPlan,
           signal: controller.signal,
           onProgress: setProgress,
         });
@@ -347,23 +383,25 @@ function useTransfers(session: LinkSession) {
         }
       }
     },
-    [client, openFile],
+    [client, getPlan],
   );
 
-  const previewReader = useCallback<FilePreviewReader>(
-    async (entryId, { signal, onProgress }) => {
-      const { plan, manifest } = await openFile(entryId, signal);
-      const blob = await readEncryptedFileBlob({
-        plan,
-        manifest,
-        client,
-        signal,
-        onProgress,
-      });
-      return { blob, mimeType: manifest.mimeType };
+  /** The pointer reached what opens this file's preview, or left it (null). */
+  const previewIntentTimerRef =
+    useRef<ReturnType<typeof setTimeout>>(undefined);
+  const previewIntent = useCallback(
+    (entry: LinkEntry | null) => {
+      clearTimeout(previewIntentTimerRef.current);
+      const [target] = entry ? previewEntriesOf([entry]) : [];
+      if (!target) return;
+      previewIntentTimerRef.current = setTimeout(
+        () => warmPreview(target, previewVault, target.sizeBytes),
+        PREVIEW_REST_MS,
+      );
     },
-    [client, openFile],
+    [previewVault],
   );
+  useEffect(() => () => clearTimeout(previewIntentTimerRef.current), []);
 
   const preview = useCallback((entries: LinkEntry[], id: string) => {
     setPreviewEntries(previewEntriesOf(entries));
@@ -377,7 +415,8 @@ function useTransfers(session: LinkSession) {
     progress,
     error,
     download,
-    previewReader,
+    previewVault,
+    previewIntent,
     preview,
     previewId,
     previewEntries,
@@ -486,6 +525,8 @@ function FileCard({
           <Button
             type="button"
             variant="outline"
+            onPointerEnter={() => transfers.previewIntent(entry)}
+            onPointerLeave={() => transfers.previewIntent(null)}
             onClick={() => transfers.preview([entry], entry.id)}
           >
             <Eye className="size-4" aria-hidden="true" />
@@ -672,6 +713,8 @@ function EntryRow({
       <button
         type="button"
         className="flex min-w-0 items-center gap-3 text-left"
+        onPointerEnter={() => transfers.previewIntent(entry)}
+        onPointerLeave={() => transfers.previewIntent(null)}
         onClick={isFolder ? onOpenFolder : previewable ? onPreview : undefined}
         disabled={!isFolder && !previewable}
       >
@@ -707,6 +750,8 @@ function EntryRow({
                 type="button"
                 variant="ghost"
                 size="sm"
+                onPointerEnter={() => transfers.previewIntent(entry)}
+                onPointerLeave={() => transfers.previewIntent(null)}
                 onClick={onPreview}
                 aria-label={`Preview ${entry.name}`}
               >
@@ -726,7 +771,9 @@ function EntryRow({
 }
 
 function useFolderListing(session: LinkSession, folderId: string) {
-  const { client, shareId, accessToken } = session;
+  const { client, shareId, accessToken, root } = session;
+  // Used once: going back to the top folder lists it again.
+  const firstPageRef = useRef(session.firstPage);
   const [tagged, setTagged] = useState<{
     folderId: string;
     listing: FolderListing;
@@ -736,13 +783,13 @@ function useFolderListing(session: LinkSession, folderId: string) {
 
   const loadPage = useCallback(
     async (cursor: string | null, signal: AbortSignal) => {
-      const page = await getVaultLinkChildren(
-        shareId,
-        accessToken,
-        folderId,
-        cursor,
-        signal,
-      );
+      const early =
+        folderId === root.rootNodeId && cursor === null
+          ? firstPageRef.current
+          : null;
+      firstPageRef.current = null;
+      const page = await (early ??
+        getVaultLinkChildren(shareId, accessToken, folderId, cursor, signal));
       const results =
         page.entries.length === 0
           ? []
@@ -776,7 +823,7 @@ function useFolderListing(session: LinkSession, folderId: string) {
         pendingCount: page.pendingCount + unreadable,
       };
     },
-    [accessToken, client, folderId, shareId],
+    [accessToken, client, folderId, root.rootNodeId, shareId],
   );
 
   useEffect(() => {

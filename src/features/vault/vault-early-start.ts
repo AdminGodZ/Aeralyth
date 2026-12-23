@@ -14,7 +14,7 @@ type VaultEarlyStart = {
   at: number;
   worker?: Worker;
   workerFailed?: boolean;
-  material?: Promise<Response>;
+  material?: VaultUnlockMaterial | Promise<Response>;
 };
 
 declare global {
@@ -30,13 +30,60 @@ const EARLY_WORKER_MAX_AGE_MS = 120_000;
 
 /**
  * The inline script. It only starts work the provider would start anyway: it
- * decides nothing, and anything it cannot do is done later as before.
+ * decides nothing, and anything it cannot do is done later as before. The page
+ * carries the unlock material when the server could read it along with the
+ * session; without it the script asks for it.
  */
-export const VAULT_EARLY_START_SCRIPT = `(function(){try{var k=${JSON.stringify(
-  VAULT_RESUME_STORAGE_KEY,
-)};var m=null;try{m=sessionStorage.getItem(k)||localStorage.getItem(k)}catch(_){}if(!m)return;var s={at:Date.now()};window.__aeralythVaultEarlyStart=s;try{s.material=fetch("/api/vault/unlock-material",{cache:"no-store",credentials:"same-origin"});s.material.catch(function(){})}catch(_){}try{var w=new Worker(${JSON.stringify(
-  VAULT_WORKER_URL,
-)},{type:"module",name:"aeralyth-vault"});w.addEventListener("error",function(){s.workerFailed=true});s.worker=w}catch(_){}}catch(_){}})();`;
+export function vaultEarlyStartScript(
+  material: VaultUnlockMaterial | null,
+): string {
+  return `(function(){try{var k=${inlineJson(
+    VAULT_RESUME_STORAGE_KEY,
+  )};var m=null;try{m=sessionStorage.getItem(k)||localStorage.getItem(k)}catch(_){}if(!m)return;var s={at:Date.now()};window.__aeralythVaultEarlyStart=s;${
+    material
+      ? `s.material=${inlineJson(material)};`
+      : 'try{s.material=fetch("/api/vault/unlock-material",{cache:"no-store",credentials:"same-origin"});s.material.catch(function(){})}catch(_){}'
+  }try{var w=new Worker(${inlineJson(
+    VAULT_WORKER_URL,
+  )},{type:"module",name:"aeralyth-vault"});w.addEventListener("error",function(){s.workerFailed=true});s.worker=w}catch(_){}}catch(_){}})();`;
+}
+
+/** JSON that cannot end the script element it is written into. */
+function inlineJson(value: unknown): string {
+  return JSON.stringify(value).replaceAll("<", "\\u003c");
+}
+
+/**
+ * Does for the dashboard this page is about to open what the inline script
+ * does for one that loads as a document: compiles its worker and keeps the
+ * unlock material, so the vault resumes as soon as the dashboard renders. The
+ * returned function takes both back.
+ */
+export function startVaultForDashboard(
+  material: VaultUnlockMaterial,
+): () => void {
+  const start: VaultEarlyStart = { at: Date.now(), material };
+  try {
+    const worker = new Worker(VAULT_WORKER_URL, {
+      type: "module",
+      name: "aeralyth-vault",
+    });
+    worker.addEventListener("error", () => {
+      start.workerFailed = true;
+    });
+    start.worker = worker;
+  } catch {
+    // The provider starts its own worker and reports a browser without one.
+  }
+  window.__aeralythVaultEarlyStart = start;
+  return () => {
+    if (window.__aeralythVaultEarlyStart === start)
+      window.__aeralythVaultEarlyStart = undefined;
+    start.worker?.terminate();
+    start.worker = undefined;
+    start.material = undefined;
+  };
+}
 
 function earlyStart(): VaultEarlyStart | null {
   return typeof window === "undefined"
@@ -61,7 +108,7 @@ export function takeEarlyVaultWorker(): Worker | null {
 }
 
 /**
- * The unlock material the inline script requested, once. Null when there is
+ * The unlock material the page came with or requested early, once. Null when there is
  * none or it cannot be used; the caller then requests it as usual, which also
  * reports the failure a caller needs to see.
  */
@@ -71,6 +118,7 @@ export async function takeEarlyUnlockMaterial(): Promise<VaultUnlockMaterial | n
   if (!start || !material) return null;
   start.material = undefined;
   if (Date.now() - start.at > EARLY_MATERIAL_MAX_AGE_MS) return null;
+  if (!(material instanceof Promise)) return material;
   try {
     const response = await material;
     if (!response.ok) return null;

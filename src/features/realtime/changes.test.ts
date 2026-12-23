@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  affectsFolder,
   affectsRoute,
   mergeChanges,
   parseChanges,
@@ -346,6 +347,19 @@ describe("server snapshot reconciliation", () => {
     ]);
   });
 
+  it("covers everything after the cursor a folder watch started from", () => {
+    const history = new SnapshotHistory("10");
+    history.record([{ scope: "files", folderIds: ["A"] }], false, "11");
+    history.checkpoint("12");
+    const started = history.cursor;
+    expect(started).toBe("12");
+    expect(history.since(started)).toEqual({ changes: [], reset: false });
+    history.record([{ scope: "files", folderIds: ["B"] }], false, "13");
+    expect(history.since(started).changes).toEqual([
+      { scope: "files", folderIds: ["B"] },
+    ]);
+  });
+
   it("resets when a page predates retained changes or a server replay gap", () => {
     const history = new SnapshotHistory("10", 2);
     history.record([{ scope: "files", folderIds: ["A"] }], false, "11");
@@ -355,6 +369,23 @@ describe("server snapshot reconciliation", () => {
     expect(history.since("12")).toEqual({ changes: [], reset: true });
     expect(history.since("13")).toEqual({ changes: [], reset: false });
   });
+});
+
+it("knows which changes may alter one folder's entries", () => {
+  const files = (...folderIds: string[]) => [
+    { scope: "files" as const, folderIds },
+  ];
+  expect(affectsFolder(files("A"), "A")).toBe(true);
+  expect(affectsFolder(files("B"), "A")).toBe(false);
+  expect(affectsFolder(files("", "B"), null)).toBe(true);
+  expect(affectsFolder(files("B"), null)).toBe(false);
+  // No folder ids means the change was too broad to list them.
+  expect(affectsFolder(files(), "A")).toBe(true);
+  expect(affectsFolder([{ scope: "vault", folderIds: [] }], "A")).toBe(true);
+  expect(affectsFolder([{ scope: "security", folderIds: [] }], null)).toBe(
+    true,
+  );
+  expect(affectsFolder([{ scope: "shared", folderIds: [] }], "A")).toBe(false);
 });
 
 it("does not mistake changes to a parent listing for renamed ancestor metadata", () => {

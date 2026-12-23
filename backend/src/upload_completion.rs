@@ -1094,15 +1094,20 @@ mod tests {
         );
 
         let vault = include_str!("routes/vault.rs");
-        let finalize_ciphertext = source_between(
+        let complete_ciphertext = source_between(
             vault,
-            "async fn finalize_ciphertext_object(",
+            "async fn complete_multipart_object(",
             "fn verify_object_metadata(",
         );
-        assert!(
-            finalize_ciphertext.contains("Ok(metadata) => completed_metadata = Some(metadata)")
+        let (completed, uncertain) = complete_ciphertext
+            .split_once("Ok(metadata) => return verify_object_metadata(upload, metadata)")
+            .expect("a completion answers with the metadata it returned");
+        assert!(!completed.contains(".object_metadata("));
+        assert_eq!(
+            uncertain.matches(".object_metadata(").count(),
+            1,
+            "only a failed completion may ask whether the object exists"
         );
-        assert!(finalize_ciphertext.contains("Some(metadata) => metadata"));
     }
 
     #[test]
@@ -1138,7 +1143,7 @@ mod tests {
             "async fn publish_record_transaction(",
             "async fn decode_and_verify_node_record(",
         );
-        assert!(encrypted_completion.contains("touch_ancestor_collections("));
+        assert!(encrypted_completion.contains("ancestor_collections_touch("));
     }
 
     #[test]

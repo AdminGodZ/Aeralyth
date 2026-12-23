@@ -404,7 +404,7 @@ export function createFileTools(
                 : `${folder.path} already exists (id ${folder.id}).`,
             );
           },
-          { repeatable: true },
+          { repeatable: true, readOnly: false },
         ),
     },
     {
@@ -507,27 +507,15 @@ export function createFileTools(
                 `Moved ${moved.from} to ${moved.to ?? "the folder"}.`,
               );
             }
-            const lines: string[] = [];
-            const failed: Array<{ item: string; error: string }> = [];
-            for (const target of targets) {
-              try {
-                // Each move checks the destination for name clashes first.
-                // react-doctor-disable-next-line react-doctor/async-await-in-loop
-                const moved = await operations.move(
-                  connection,
-                  target,
-                  destination,
-                  signal,
-                );
-                lines.push(`- ${moved.from} → ${moved.to ?? "the folder"}`);
-              } catch (error) {
-                if (signal.aborted) throw error;
-                failed.push({
-                  item: target.path ?? target.id ?? "?",
-                  error: error instanceof Error ? error.message : String(error),
-                });
-              }
-            }
+            const { moved, failed } = await operations.moveMany(
+              connection,
+              targets,
+              destination,
+              signal,
+            );
+            const lines = moved.map(
+              (item) => `- ${item.from} → ${item.to ?? "the folder"}`,
+            );
             return batchResult(lines.length, failed, [
               `Moved ${lines.length} of ${targets.length} item(s).`,
               ...lines,

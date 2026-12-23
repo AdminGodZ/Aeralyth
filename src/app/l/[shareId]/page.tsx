@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { AeralythLogo } from "@/components/aeralyth-logo";
 import { DottedSurface } from "@/components/dotted-surface";
+import { ShareLinkEarlyStartScript } from "@/features/sharing/share-link-early-start-script";
 import { ShareLinkViewer } from "@/features/sharing/share-link-viewer";
 import { isShareLinkId } from "@/features/vault/share-link-key";
 
@@ -27,11 +29,14 @@ type ShareLinkPageProps = {
  * everything about the item is fetched and decrypted in the browser.
  */
 export default async function ShareLinkPage({ params }: ShareLinkPageProps) {
-  const { shareId } = await params;
+  const [{ shareId }, requestHeaders] = await Promise.all([params, headers()]);
   if (!isShareLinkId(shareId)) notFound();
 
   return (
     <main className="relative isolate min-h-dvh overflow-hidden bg-background px-4 py-8 text-foreground sm:px-6">
+      <ShareLinkEarlyStartScript
+        nonce={requestHeaders.get("x-nonce") ?? undefined}
+      />
       <DottedSurface className="opacity-35" />
       <div className="relative z-10 mx-auto w-full max-w-5xl">
         <Link href="/login" className="mb-7 flex w-fit items-center gap-3">

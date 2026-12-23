@@ -7,13 +7,17 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use bytes::Bytes;
+use deadpool_postgres::GenericClient;
 use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio_postgres::IsolationLevel;
 
-use crate::auth::{SessionPrincipal, parse_json_body, require_header_csrf, require_principal};
-use crate::collection_timestamps::touch_ancestor_collections;
+use crate::auth::{
+    SessionPrincipal, SessionRecheck, decode_json_body, parse_json_body, require_header_csrf,
+    require_principal,
+};
+use crate::collection_timestamps::ancestor_collections_touch;
 use crate::config::E2eeMode;
 use crate::db::{execute_cached, query_cached, query_one_cached, query_opt_cached};
 use crate::e2ee::{
@@ -26,9 +30,12 @@ use crate::e2ee::{
     verify_wrapper_set_proof, wrapper_set_commitment,
 };
 use crate::passwords::PasswordError;
+use crate::pipeline::{Outcome, Statement, pipeline, pipeline_all, statement};
 use crate::routes::pagination::{decode_cursor, encode_cursor, row_limit};
 use crate::routes::tree_walk::{TREE_MUTATION_BATCH_SIZE, TreeWalkScope, walk_subtree};
-use crate::routes::upload_reservations::{reservation_amount, reserve_upload_capacity};
+use crate::routes::upload_reservations::{
+    reservation_amount, reservation_refusal, reservation_write,
+};
 use crate::state::{AppState, LoadShedError, VaultValidationError};
 use crate::storage::{ObjectMetadata, UploadedPart};
 use crate::timestamps;
@@ -485,7 +492,7 @@ struct VaultMutationResponse {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UnlockMaterialResponse {
+pub(super) struct UnlockMaterialResponse {
     format_version: i16,
     vault_version: i64,
     kdf: KdfResponse,
@@ -1134,15 +1141,19 @@ struct DecodedNodeRecord {
 
 pub async fn status(state: web::Data<AppState>, request: HttpRequest) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    let configured = state
-        .db
-        .query_opt(
-            "SELECT vault_version FROM user_vaults WHERE user_id = $1",
-            &[&user.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    let migration = migration_summary(&state, &user).await?;
+    let (configured, migration) = futures_util::try_join!(
+        async {
+            state
+                .db
+                .query_opt(
+                    "SELECT vault_version FROM user_vaults WHERE user_id = $1",
+                    &[&user.id],
+                )
+                .await
+                .map_err(crate::db::http_error)
+        },
+        migration_summary(&state, &user),
+    )?;
 
     Ok(HttpResponse::Ok().json(VaultStatusResponse {
         mode: state.config.e2ee_mode.as_str().to_owned(),
@@ -1460,7 +1471,36 @@ pub async fn unlock_material(
     request: HttpRequest,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
-    let row = state
+    let Some(row) = unlock_material_row(&state, &user.id).await? else {
+        return Ok(HttpResponse::NotFound().body("vault is not configured"));
+    };
+    state.db.release_request_connection().await;
+    let response = run_metadata_decode(&state, &user.id, move || {
+        encode_json_response(&unlock_material_from_row(&row))
+    })
+    .await?;
+
+    Ok(HttpResponse::Ok()
+        .content_type("application/json")
+        .body(response))
+}
+
+/// The unlock material a sign-in needs next, for the login response. Only for
+/// a caller whose password was just verified. A failed read leaves it out and
+/// the browser asks for it the usual way, so it never fails a sign-in.
+pub(super) async fn login_unlock_material(
+    state: &AppState,
+    user_id: &str,
+) -> Option<UnlockMaterialResponse> {
+    let row = unlock_material_row(state, user_id).await.ok().flatten()?;
+    Some(unlock_material_from_row(&row))
+}
+
+async fn unlock_material_row(
+    state: &AppState,
+    user_id: &str,
+) -> Result<Option<tokio_postgres::Row>> {
+    state
         .db
         .query_opt(
             "
@@ -1482,58 +1522,48 @@ pub async fn unlock_material(
                 WHERE vault.user_id = $1
                 LIMIT 1
             ",
-            &[&user.id],
+            &[&user_id],
         )
         .await
-        .map_err(crate::db::http_error)?;
-    let Some(row) = row else {
-        return Ok(HttpResponse::NotFound().body("vault is not configured"));
-    };
-    state.db.release_request_connection().await;
-    let response = run_metadata_decode(&state, &user.id, move || {
-        encode_json_response(&UnlockMaterialResponse {
-            format_version: row.get("format_version"),
-            vault_version: row.get("vault_version"),
-            kdf: KdfResponse {
-                algorithm: row.get("kdf_algorithm"),
-                salt: encode_bytes(row.get::<_, Vec<u8>>("kdf_salt")),
-                operations: row.get("kdf_operations"),
-                memory_bytes: row.get("kdf_memory_bytes"),
-                output_bytes: row.get("kdf_output_bytes"),
-            },
-            password_wrapper: RootWrapperResponse {
-                id: encode_bytes(row.get::<_, Vec<u8>>("password_wrapper_id")),
-                ciphertext: encode_bytes(row.get::<_, Vec<u8>>("password_root_ciphertext")),
-            },
-            recovery_wrapper: RecoveryWrapperResponse {
-                salt: encode_bytes(row.get::<_, Vec<u8>>("recovery_salt")),
-                id: encode_bytes(row.get::<_, Vec<u8>>("recovery_wrapper_id")),
-                ciphertext: encode_bytes(row.get::<_, Vec<u8>>("recovery_root_ciphertext")),
-            },
-            identity: IdentityMaterialResponse {
-                key_version: row.get("key_version"),
-                x25519_public_key: encode_bytes(row.get::<_, Vec<u8>>("x25519_public_key")),
-                ed25519_public_key: encode_bytes(row.get::<_, Vec<u8>>("ed25519_public_key")),
-                fingerprint_sha256: encode_bytes(row.get::<_, Vec<u8>>("fingerprint_sha256")),
-                private_record_id: encode_bytes(row.get::<_, Vec<u8>>("identity_record_id")),
-                private_ciphertext: encode_bytes(
-                    row.get::<_, Vec<u8>>("identity_private_ciphertext"),
-                ),
-            },
-            account_state: row
-                .get::<_, Option<Vec<u8>>>("account_state_record_id")
-                .map(|record_id| AccountStateManifestResponse {
-                    record_id: encode_bytes(record_id),
-                    version: row.get("vault_version"),
-                    ciphertext_bytes: row.get("account_state_ciphertext_bytes"),
-                }),
-        })
-    })
-    .await?;
+        .map_err(crate::db::http_error)
+}
 
-    Ok(HttpResponse::Ok()
-        .content_type("application/json")
-        .body(response))
+fn unlock_material_from_row(row: &tokio_postgres::Row) -> UnlockMaterialResponse {
+    UnlockMaterialResponse {
+        format_version: row.get("format_version"),
+        vault_version: row.get("vault_version"),
+        kdf: KdfResponse {
+            algorithm: row.get("kdf_algorithm"),
+            salt: encode_bytes(row.get::<_, Vec<u8>>("kdf_salt")),
+            operations: row.get("kdf_operations"),
+            memory_bytes: row.get("kdf_memory_bytes"),
+            output_bytes: row.get("kdf_output_bytes"),
+        },
+        password_wrapper: RootWrapperResponse {
+            id: encode_bytes(row.get::<_, Vec<u8>>("password_wrapper_id")),
+            ciphertext: encode_bytes(row.get::<_, Vec<u8>>("password_root_ciphertext")),
+        },
+        recovery_wrapper: RecoveryWrapperResponse {
+            salt: encode_bytes(row.get::<_, Vec<u8>>("recovery_salt")),
+            id: encode_bytes(row.get::<_, Vec<u8>>("recovery_wrapper_id")),
+            ciphertext: encode_bytes(row.get::<_, Vec<u8>>("recovery_root_ciphertext")),
+        },
+        identity: IdentityMaterialResponse {
+            key_version: row.get("key_version"),
+            x25519_public_key: encode_bytes(row.get::<_, Vec<u8>>("x25519_public_key")),
+            ed25519_public_key: encode_bytes(row.get::<_, Vec<u8>>("ed25519_public_key")),
+            fingerprint_sha256: encode_bytes(row.get::<_, Vec<u8>>("fingerprint_sha256")),
+            private_record_id: encode_bytes(row.get::<_, Vec<u8>>("identity_record_id")),
+            private_ciphertext: encode_bytes(row.get::<_, Vec<u8>>("identity_private_ciphertext")),
+        },
+        account_state: row
+            .get::<_, Option<Vec<u8>>>("account_state_record_id")
+            .map(|record_id| AccountStateManifestResponse {
+                record_id: encode_bytes(record_id),
+                version: row.get("vault_version"),
+                ciphertext_bytes: row.get("account_state_ciphertext_bytes"),
+            }),
+    }
 }
 
 pub async fn account_state(
@@ -1962,38 +1992,75 @@ pub async fn init_upload(
         .upload_control_limiter
         .try_acquire(&user.id)
         .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
-    let body =
-        parse_json_body::<VaultUploadInitRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
+    // Staging checks the session again in the transaction that reserves.
+    let body = decode_json_body::<VaultUploadInitRequest>(
+        &request,
+        body.into_inner(),
+        VAULT_CONTROL_JSON_LIMIT,
+    )
+    .await?;
     require_configured_vault(&user)?;
+    if body.entry_type == "file" {
+        state.storage.warm_connection();
+    }
     let content_checksum = body
         .checksum_sha256
         .as_deref()
         .map(validate_sha256_checksum)
         .transpose()?;
-    let (upload, created) = stage_vault_upload(&state, &user, &body).await?;
+    let staged =
+        stage_vault_upload(&state, &request, &user, &body, content_checksum.as_deref()).await?;
+    if staged.created {
+        let mut plan = upload_plan(&staged.upload);
+        plan.content_url = staged.content_url;
+        return Ok(HttpResponse::Created().json(plan));
+    }
     let plan = upload_plan_with_content_url(
         &state,
         &request,
         &user,
-        &upload,
+        &staged.upload,
         content_checksum.as_deref(),
     )
     .await?;
-    if created {
-        return Ok(HttpResponse::Created().json(plan));
-    }
     state.db.release_request_connection().await;
     Ok(HttpResponse::Ok().json(plan))
 }
 
+struct StagedUpload {
+    upload: VaultUpload,
+    /// True when this call created the upload, false when it resumed one.
+    created: bool,
+    /// The signed PUT of a new single-object upload staged with its checksum.
+    content_url: Option<UploadUrlResponse>,
+}
+
 /// Reserves capacity for one encrypted generation and stages its storage
-/// target, or resumes the pending upload of that same generation. The flag is
-/// true when this call created the upload.
+/// target, or resumes the pending upload of that same generation. With a
+/// checksum, a new single-object upload is bound to it and its PUT is signed.
+/// An upload keeps its generation for good, so a request that lost the race for
+/// one finds it taken even after the winner published.
+fn upload_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
+    let generation_taken = failure.as_db_error().is_some_and(|failure| {
+        *failure.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+            && failure.constraint().is_some_and(|constraint| {
+                constraint.starts_with("vault_uploads_owner_id_node_id_generation_")
+            })
+    });
+    if generation_taken {
+        error::ErrorConflict("node generation changed; regenerate the upload")
+    } else {
+        error::ErrorInternalServerError(failure)
+    }
+}
+
 async fn stage_vault_upload(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
     body: &VaultUploadInitRequest,
-) -> Result<(VaultUpload, bool)> {
+    checksum: Option<&str>,
+) -> Result<StagedUpload> {
     validate_node_id(&body.node_id)?;
     let generation_id = decode_fixed::<16>(&body.generation_id, "generation id")?.to_vec();
     let generation_number = i64::try_from(body.generation_number)
@@ -2009,7 +2076,7 @@ async fn stage_vault_upload(
         body.ciphertext_length,
         u64::from(body.chunk_count),
     )?;
-    let parent_id = validate_encrypted_parent(state, user, body.parent_id.as_deref()).await?;
+    let parent_id = requested_parent_id(body.parent_id.as_deref())?.map(str::to_owned);
     let migration_expected_size = if body.migration {
         if state.config.e2ee_mode != E2eeMode::Migrate || generation_number != 1 {
             return Err(error::ErrorBadRequest(
@@ -2049,30 +2116,6 @@ async fn stage_vault_upload(
         None
     };
 
-    if let Some(row) = state
-        .db
-        .query_opt(
-            "
-                UPDATE vault_uploads
-                SET expires_at = now() + interval '1 hour'
-                WHERE owner_id = $1 AND node_id = $2
-                  AND generation_number = $3 AND generation_id = $4
-                  AND status = 'pending'
-                  AND expires_at > now()
-                RETURNING id
-            ",
-            &[&user.id, &body.node_id, &generation_number, &generation_id],
-        )
-        .await
-        .map_err(crate::db::http_error)?
-    {
-        let upload_id: String = row.get("id");
-        let upload = get_upload(state, &user.id, &upload_id)
-            .await?
-            .ok_or_else(|| error::ErrorConflict("upload disappeared"))?;
-        return Ok((upload, false));
-    }
-
     let upload_id = format!("vup_{}", random_id()?);
     let object_key = if body.entry_type == "file" {
         Some(vault_object_key(&user.id, &body.node_id)?)
@@ -2092,128 +2135,178 @@ async fn stage_vault_upload(
         ));
     }
     let part_size_bytes = (mode == "multipart").then_some(UPLOAD_PART_BYTES as i64);
+    let checksum = checksum.filter(|_| mode == "single");
+    // The PUT is signed before anything is reserved: a full signing queue then
+    // costs nothing, and the write lease the transaction opens outlives the
+    // URL. The URL only leaves the server once that transaction committed.
+    let content_url = match (checksum, object_key.as_deref()) {
+        (Some(checksum), Some(object_key)) => Some(UploadUrlResponse {
+            url: state
+                .url_signing
+                .run(
+                    &user.id,
+                    state.storage.presign_single_upload(
+                        object_key,
+                        "application/octet-stream",
+                        checksum,
+                        body.ciphertext_length,
+                    ),
+                )
+                .await?
+                .map_err(error::ErrorBadGateway)?,
+            content_length: body.ciphertext_length,
+        }),
+        _ => None,
+    };
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
     let upload_lock_key = format!("vault-upload:{}:{}", user.id, body.node_id);
-    query_one_cached(
+    let recheck = SessionRecheck::new(state, request, user)?;
+    let [_, session, parent, existing_node, resumed, competing_upload] = pipeline(
         &transaction,
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&upload_lock_key],
+        [
+            statement("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&upload_lock_key),
+            recheck.statement(),
+            statement(
+                "
+                    SELECT 1 FROM visible_files AS files
+                    WHERE id = $1 AND owner_id = $2 AND entry_type = 'folder'
+                      AND state = 'active' AND e2ee_state = 'encrypted'
+                ",
+            )
+            .bind(&parent_id)
+            .bind(&user.id),
+            statement(
+                "
+                    SELECT entry_type, size_bytes, e2ee_state
+                    FROM visible_files AS files
+                    WHERE id = $1 AND owner_id = $2 AND state = 'active'
+                    FOR UPDATE
+                ",
+            )
+            .bind(&body.node_id)
+            .bind(&user.id),
+            statement(
+                "
+                    UPDATE vault_uploads
+                    SET expires_at = now() + interval '1 hour'
+                    WHERE owner_id = $1 AND node_id = $2
+                      AND generation_number = $3 AND generation_id = $4
+                      AND status = 'pending'
+                    RETURNING id, node_id, parent_id, entry_type,
+                              generation_number, generation_id, object_key,
+                              ciphertext_length, chunk_count, upload_mode,
+                              part_size_bytes, multipart_upload_id, status,
+                              checksum_sha256
+                ",
+            )
+            .bind(&user.id)
+            .bind(&body.node_id)
+            .bind(generation_number)
+            .bind(&generation_id),
+            statement(
+                "
+                    SELECT id FROM vault_uploads
+                    WHERE owner_id = $1 AND node_id = $2
+                      AND status IN ('initializing', 'pending', 'completing', 'aborting')
+                    LIMIT 1
+                ",
+            )
+            .bind(&user.id)
+            .bind(&body.node_id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
-    let existing_node = query_opt_cached(
-        &transaction,
-        "
-            SELECT entry_type, size_bytes, e2ee_state
-            FROM visible_files AS files
-            WHERE id = $1 AND owner_id = $2 AND state = 'active'
-            FOR UPDATE
-        ",
-        &[&body.node_id, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    if let Some(existing_node) = existing_node.as_ref()
+    recheck.confirm(&session)?;
+    if parent_id.is_some() && parent.first().is_none() {
+        return Err(error::ErrorBadRequest("encrypted parent folder is invalid"));
+    }
+    let existing_node = existing_node.first();
+    if let Some(existing_node) = existing_node
         && existing_node.get::<_, String>("entry_type") != body.entry_type
     {
         return Err(error::ErrorConflict("encrypted node type changed"));
     }
     if let Some(expected_size) = migration_expected_size
-        && existing_node.as_ref().is_none_or(|node| {
+        && existing_node.is_none_or(|node| {
             node.get::<_, String>("e2ee_state") != "staged"
                 || node.get::<_, i64>("size_bytes") != expected_size
         })
     {
         return Err(error::ErrorConflict("legacy node changed during migration"));
     }
-    let concurrent_upload = query_opt_cached(
-        &transaction,
-        "
-            UPDATE vault_uploads
-            SET expires_at = now() + interval '1 hour'
-            WHERE owner_id = $1 AND node_id = $2
-              AND generation_number = $3 AND generation_id = $4
-              AND status = 'pending'
-            RETURNING id
-        ",
-        &[&user.id, &body.node_id, &generation_number, &generation_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    if let Some(row) = concurrent_upload {
-        let existing_upload_id: String = row.get("id");
+    if let Some(row) = resumed.first() {
+        let upload = vault_upload_from_row(row);
         transaction
             .commit()
             .await
             .map_err(error::ErrorInternalServerError)?;
         drop(client);
         state.db.release_request_connection().await;
-        let upload = get_upload(state, &user.id, &existing_upload_id)
-            .await?
-            .ok_or_else(|| error::ErrorConflict("upload disappeared"))?;
-        return Ok((upload, false));
+        return Ok(StagedUpload {
+            upload,
+            created: false,
+            content_url: None,
+        });
     }
-    let competing_upload = query_opt_cached(
-        &transaction,
-        "
-            SELECT id FROM vault_uploads
-            WHERE owner_id = $1 AND node_id = $2
-              AND status IN ('initializing', 'pending', 'completing', 'aborting')
-            LIMIT 1
-        ",
-        &[&user.id, &body.node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    if competing_upload.is_some() {
+    if competing_upload.first().is_some() {
         return Err(error::ErrorConflict(
             "another encrypted generation is already uploading",
         ));
     }
     let replacement_credit = existing_node
-        .as_ref()
         .filter(|node| node.get::<_, String>("entry_type") == "file")
         .map_or(0, |node| node.get::<_, i64>("size_bytes"));
     let reservation = reservation_amount(ciphertext_length, replacement_credit)?;
-    reserve_upload_capacity(
+    let quota_bytes = state.config.storage_quota_bytes;
+    let [reserved, _] = pipeline(
         &transaction,
-        &user.id,
-        None,
-        reservation,
-        state.config.storage_quota_bytes,
+        [
+            reservation_write(&user.id, reservation, quota_bytes)?,
+            statement(
+                "
+                    INSERT INTO vault_uploads (
+                      id, node_id, owner_id, parent_id, entry_type,
+                      generation_number, generation_id, object_key,
+                      ciphertext_length, chunk_count, upload_mode,
+                      part_size_bytes, reservation_bytes, status,
+                      checksum_sha256, write_expires_at, expires_at
+                    )
+                    VALUES (
+                      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                      CASE WHEN $11 = 'multipart' THEN 'initializing' ELSE 'pending' END,
+                      $14::text,
+                      CASE WHEN $14::text IS NOT NULL THEN now() + interval '1 hour' END,
+                      now() + interval '1 hour'
+                    )
+                ",
+            )
+            .bind(&upload_id)
+            .bind(&body.node_id)
+            .bind(&user.id)
+            .bind(&parent_id)
+            .bind(&body.entry_type)
+            .bind(generation_number)
+            .bind(&generation_id)
+            .bind(&object_key)
+            .bind(ciphertext_length)
+            .bind(chunk_count)
+            .bind(mode)
+            .bind(part_size_bytes)
+            .bind(reservation.ledger_bytes)
+            .bind(checksum),
+        ],
     )
-    .await?;
-    execute_cached(&transaction, "
-                INSERT INTO vault_uploads (
-                  id, node_id, owner_id, parent_id, entry_type,
-                  generation_number, generation_id, object_key,
-                  ciphertext_length, chunk_count, upload_mode,
-                  part_size_bytes, reservation_bytes, status, expires_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $11 = 'multipart' THEN 'initializing' ELSE 'pending' END, now() + interval '1 hour')
-            ",
-            &[
-                &upload_id,
-                &body.node_id,
-                &user.id,
-                &parent_id,
-                &body.entry_type,
-                &generation_number,
-                &generation_id,
-                &object_key,
-                &ciphertext_length,
-                &chunk_count,
-                &mode,
-                &part_size_bytes,
-                &reservation.ledger_bytes,
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .await
+    .map_err(upload_insert_error)?;
+    if reserved.affected != 1 {
+        return Err(reservation_refusal(&transaction, &user.id, reservation, quota_bytes).await);
+    }
     transaction
         .commit()
         .await
@@ -2221,29 +2314,31 @@ async fn stage_vault_upload(
     drop(client);
     state.db.release_request_connection().await;
 
+    let mut upload = VaultUpload {
+        id: upload_id,
+        node_id: body.node_id.clone(),
+        parent_id,
+        entry_type: body.entry_type.clone(),
+        generation_number,
+        generation_id,
+        object_key,
+        ciphertext_length,
+        chunk_count,
+        mode: mode.to_owned(),
+        part_size_bytes,
+        multipart_upload_id: None,
+        status: "pending".to_owned(),
+        checksum_sha256: checksum.map(str::to_owned),
+    };
     if mode != "multipart" {
-        return Ok((
-            VaultUpload {
-                id: upload_id,
-                node_id: body.node_id.clone(),
-                parent_id,
-                entry_type: body.entry_type.clone(),
-                generation_number,
-                generation_id,
-                object_key,
-                ciphertext_length,
-                chunk_count,
-                mode: mode.to_owned(),
-                part_size_bytes,
-                multipart_upload_id: None,
-                status: "pending".to_owned(),
-                checksum_sha256: None,
-            },
-            true,
-        ));
+        return Ok(StagedUpload {
+            upload,
+            created: true,
+            content_url,
+        });
     }
 
-    let prepared = if let Some(object_key) = object_key.as_deref() {
+    let prepared = if let Some(object_key) = upload.object_key.as_deref() {
         match state
             .storage_operations
             .run(
@@ -2276,7 +2371,7 @@ async fn stage_vault_upload(
                                 EXCLUDED.available_at
                               )
                         ",
-                        &[&upload_id],
+                        &[&upload.id],
                     )
                     .await;
                 return Err(error::ErrorBadGateway(storage_error));
@@ -2334,7 +2429,7 @@ async fn stage_vault_upload(
                 )
                 SELECT EXISTS (SELECT 1 FROM initialized) AS initialized
             ",
-            &[&multipart_upload_id, &upload_id],
+            &[&multipart_upload_id, &upload.id],
         )
         .await
         .map_err(crate::db::http_error)?
@@ -2344,11 +2439,13 @@ async fn stage_vault_upload(
             "upload was canceled during storage initialization",
         ));
     }
-    let upload = get_upload(state, &user.id, &upload_id)
-        .await?
-        .ok_or_else(|| error::ErrorInternalServerError("upload was not persisted"))?;
+    upload.multipart_upload_id = multipart_upload_id;
 
-    Ok((upload, true))
+    Ok(StagedUpload {
+        upload,
+        created: true,
+        content_url: None,
+    })
 }
 
 /// A fresh bucket key for one generation of an owner's encrypted file.
@@ -2517,7 +2614,10 @@ pub async fn presign_part(
         .url_signing
         .run(&user.id, async {
             crate::auth::revalidate_principal(&state, &request).await?;
-            if !renew_vault_upload_idle_lease(&state, &user.id, &upload.id).await? {
+            if renew_vault_upload_idle_lease(&state, &user.id, &upload.id)
+                .await?
+                .is_none()
+            {
                 return Err(error::ErrorConflict("upload lease changed"));
             }
             state.db.release_request_connection().await;
@@ -2554,15 +2654,13 @@ pub async fn presign_parts(
         .try_acquire(&principal.id)
         .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let upload_id = path.into_inner();
-    let upload = get_upload(&state, &principal.id, &upload_id)
-        .await?
-        .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
-    if upload.mode != "multipart" || upload.status != "pending" {
-        return Ok(HttpResponse::Conflict().finish());
-    }
-    state.db.release_request_connection().await;
-    let body =
-        parse_json_body::<PartChecksumsRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
+    // Signing checks the session and the upload once the batch is admitted.
+    let body = decode_json_body::<PartChecksumsRequest>(
+        &request,
+        body.into_inner(),
+        VAULT_CONTROL_JSON_LIMIT,
+    )
+    .await?;
     if body.parts.is_empty() || body.parts.len() > MAX_PRESIGN_PARTS {
         return Err(error::ErrorBadRequest(
             "multipart presign batch must contain 1 to 32 parts",
@@ -2576,10 +2674,17 @@ pub async fn presign_parts(
         .run(&principal.id, async {
             let principal = crate::auth::revalidate_principal(&state, &request).await?;
             require_header_csrf(&state, &request).await?;
-            let upload = get_upload(&state, &principal.id, &upload_id)
-                .await?
-                .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
-            if upload.mode != "multipart" || upload.status != "pending" {
+            // Renewing first returns the upload, so a live one takes a single
+            // round trip. The lease only ever extends the caller's own upload.
+            let Some(upload) =
+                renew_vault_upload_idle_lease(&state, &principal.id, &upload_id).await?
+            else {
+                return match get_upload(&state, &principal.id, &upload_id).await? {
+                    Some(_) => Ok(HttpResponse::Conflict().finish()),
+                    None => Err(error::ErrorNotFound("upload not found")),
+                };
+            };
+            if upload.mode != "multipart" {
                 return Ok(HttpResponse::Conflict().finish());
             }
             let total = u64::try_from(upload.ciphertext_length)
@@ -2611,9 +2716,6 @@ pub async fn presign_parts(
             parts.sort_by_key(|(part_number, _, _)| *part_number);
             if parts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                 return Err(error::ErrorBadRequest("upload part is duplicated"));
-            }
-            if !renew_vault_upload_idle_lease(&state, &principal.id, &upload.id).await? {
-                return Ok(HttpResponse::Conflict().finish());
             }
             let object_key = upload
                 .object_key
@@ -2679,15 +2781,19 @@ pub async fn publish_upload(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let upload = get_upload(&state, &user.id, &path.into_inner())
-        .await?
-        .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
+    let upload_id = path.into_inner();
+    let (upload, identities) = tokio::join!(
+        get_upload(&state, &user.id, &upload_id),
+        active_signing_identities(&state, &user),
+    );
+    let upload = upload?.ok_or_else(|| error::ErrorNotFound("upload not found"))?;
     if upload.status == "published" {
         return current_publish_response(&state, &user, &upload.node_id).await;
     }
     if !matches!(upload.status.as_str(), "pending" | "completing") {
         return Ok(HttpResponse::Conflict().body("upload cannot be published"));
     }
+    let identities = identities?;
     state.db.release_request_connection().await;
     let _mutation_permit = state
         .upload_control_limiter
@@ -2702,26 +2808,48 @@ pub async fn publish_upload(
             .map_err(portable_publication_error)
     })
     .await?;
-    let decoded = decode_and_verify_node_record(&state, &user, body).await?;
+    let decoded = decode_and_verify_node_record(&state, &user, body, &identities).await?;
     validate_record_for_upload(&decoded, &upload)?;
-    crate::auth::revalidate_principal(&state, &request).await?;
-    let upload = get_upload(&state, &user.id, &upload.id)
-        .await?
-        .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
-    if upload.status == "published" {
-        return current_publish_response(&state, &user, &upload.node_id).await;
-    }
-    if !matches!(upload.status.as_str(), "pending" | "completing") {
-        return Ok(HttpResponse::Conflict().body("upload cannot be published"));
-    }
-    validate_record_for_upload(&decoded, &upload)?;
-    let metadata = finalize_ciphertext_object(&state, &user, &upload, &completed_parts).await?;
+    let (upload, metadata) = if upload.mode == "multipart" {
+        // Completing the object changes the bucket, so it needs the current
+        // session and the upload claimed against an abort first.
+        crate::auth::revalidate_principal(&state, &request).await?;
+        let upload = get_upload(&state, &user.id, &upload.id)
+            .await?
+            .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
+        if upload.status == "published" {
+            return current_publish_response(&state, &user, &upload.node_id).await;
+        }
+        if !matches!(upload.status.as_str(), "pending" | "completing") {
+            return Ok(HttpResponse::Conflict().body("upload cannot be published"));
+        }
+        validate_record_for_upload(&decoded, &upload)?;
+        let metadata = complete_multipart_object(&state, &user, &upload, &completed_parts).await?;
+        (upload, Some(metadata))
+    } else {
+        // Reading what a single PUT stored changes nothing. The publishing
+        // transaction locks the upload and rechecks it with the session, and
+        // an object is only ever deleted after its upload left that state.
+        let metadata = stored_object_metadata(&state, &user, &upload).await?;
+        (upload, metadata)
+    };
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
-    crate::auth::revalidate_principal(&state, &request).await?;
-    let response =
-        publish_record_transaction(&state, &user, &upload, &decoded, metadata.as_ref()).await?;
+    let published = publish_record_transaction(
+        &state,
+        &request,
+        &user,
+        &upload,
+        &identities,
+        &decoded,
+        metadata.as_ref(),
+    )
+    .await?;
 
-    Ok(HttpResponse::Created().json(response))
+    match published {
+        Some(published) => Ok(HttpResponse::Created().json(published)),
+        // A repeated request lost the race to its first attempt.
+        None => current_publish_response(&state, &user, &upload.node_id).await,
+    }
 }
 
 pub async fn publish_folders_batch(
@@ -2737,6 +2865,7 @@ pub async fn publish_folders_batch(
             "folder batches require the vault binary publication format",
         ));
     }
+    let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
     let _mutation_permit = state
         .upload_control_limiter
@@ -2747,10 +2876,11 @@ pub async fn publish_folders_batch(
         vault_wire::decode_folder_batch(bytes).map_err(|failure| (400_u16, failure.to_string()))
     })
     .await?;
-    let decoded = decode_and_verify_folder_batch(&state, &user, publication.records).await?;
+    let decoded =
+        decode_and_verify_folder_batch(&state, &user, publication.records, &identities).await?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
-    crate::auth::revalidate_principal(&state, &request).await?;
-    let folders = publish_folder_batch_transaction(&state, &user, &decoded).await?;
+    let folders =
+        publish_folder_batch_transaction(&state, &request, &user, &identities, &decoded).await?;
 
     Ok(HttpResponse::Created().json(FolderBatchResponse { folders }))
 }
@@ -2763,49 +2893,57 @@ pub async fn publish_record(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
+    let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
     let _mutation_permit = state
         .upload_control_limiter
         .try_acquire(&user.id)
         .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body = parse_node_publication(&state, &user.id, &request, body, false).await?;
-    let decoded = decode_and_verify_node_record(&state, &user, body).await?;
+    let decoded = decode_and_verify_node_record(&state, &user, body, &identities).await?;
     let node_id = path.into_inner();
     if decoded.verified.bootstrap.node_id != node_id {
         return Err(error::ErrorBadRequest("node record targets another node"));
     }
 
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
-    crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    lock_share_topology(&transaction, &user.id).await?;
-    let file = query_opt_cached(
+    let recheck = SessionRecheck::new(&state, &request, &user)?;
+    let [_, session, active_identities, file, head, shares] = pipeline(
         &transaction,
-        "
-                SELECT owner_id, parent_id, current_generation_number,
-                       current_generation_id, size_bytes, entry_type
-                FROM visible_files AS files
-                WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
-                FOR UPDATE
-            ",
-        &[&node_id, &user.id],
+        [
+            share_topology_lock(&user.id),
+            recheck.statement(),
+            signing_identities(&user.id),
+            statement(
+                "
+                    SELECT owner_id, parent_id, current_generation_number,
+                           current_generation_id, size_bytes, entry_type
+                    FROM visible_files AS files
+                    WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
+                    FOR UPDATE
+                ",
+            )
+            .bind(&node_id)
+            .bind(&user.id),
+            locked_node_head(&node_id),
+            node_shares(&decoded, &node_id, None, &user.id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
-    let Some(file) = file else {
+    recheck.confirm(&session)?;
+    confirm_signing_identities(&identities, &active_identities)?;
+    let Some(file) = file.first() else {
         return Ok(HttpResponse::NotFound().finish());
     };
-    let head = query_one_cached(
-        &transaction,
-        "SELECT record_version, record_hash FROM vault_node_heads WHERE node_id = $1 FOR UPDATE",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    let head = head
+        .first()
+        .ok_or_else(|| error::ErrorInternalServerError("node head is missing"))?;
     validate_head_cas(
         head.get("record_version"),
         head.get::<_, Vec<u8>>("record_hash").as_slice(),
@@ -2821,47 +2959,30 @@ pub async fn publish_record(
             "node generation changed; regenerate the record",
         ));
     }
-    reject_fenced_share_write(&transaction, &node_id, None, &user.id).await?;
+    reject_fenced_share_write(&shares)?;
     validate_owner_wrappers(
         &decoded,
         file.get::<_, Option<String>>("parent_id").as_deref(),
     )?;
-    let (committed_share_wrappers, share_sync_required) = publication_share_wrappers(
-        &transaction,
+    let (committed_share_wrappers, share_sync_required) =
+        publication_share_wrappers(&shares, &decoded, &node_id, false)?;
+    let mut writes = node_record_writes(
+        &user.id,
         &decoded,
-        &node_id,
-        file.get::<_, Option<String>>("parent_id").as_deref(),
-        &user.id,
-        false,
-    )
-    .await?;
-    insert_node_record(&transaction, &user.id, &decoded).await?;
-    update_share_sync_job(
-        &transaction,
-        &node_id,
-        &user.id,
-        i64::try_from(decoded.verified.bootstrap.record_version)
-            .map_err(|_| error::ErrorBadRequest("record version is invalid"))?,
+        &committed_share_wrappers,
         share_sync_required,
-    )
-    .await?;
-    replace_owner_wrappers(&transaction, &user.id, &decoded).await?;
-    insert_share_wrappers(&transaction, committed_share_wrappers.iter().copied(), None).await?;
-    update_node_head(&transaction, &user.id, &decoded).await?;
-    execute_cached(
-        &transaction,
-        "UPDATE files SET updated_at = now() WHERE id = $1",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    )?;
+    writes.push(statement("UPDATE files SET updated_at = now() WHERE id = $1").bind(&node_id));
+    pipeline_all(&transaction, &writes)
+        .await
+        .map_err(error::ErrorInternalServerError)?;
     transaction
         .commit()
         .await
         .map_err(error::ErrorInternalServerError)?;
 
     Ok(HttpResponse::Ok().json(PublishResponse {
-        node_id,
+        node_id: node_id.clone(),
         generation_number: current_generation_number,
         generation_id: encode_bytes(current_generation_id),
         record_version: decoded.verified.bootstrap.record_version as i64,
@@ -2897,7 +3018,8 @@ pub async fn metadata_plans(
 
     let page = {
         let _interactive_permit = state.acquire_interactive_operation(&user.id).await?;
-        metadata_paging::load_page(&state, &user, &body, MAX_METADATA_PLAN_RESPONSE_BYTES).await?
+        metadata_paging::load_page(&state, &user, &body, MAX_METADATA_PLAN_RESPONSE_BYTES, true)
+            .await?
     };
     let metadata_paging::Page {
         owned_rows,
@@ -2975,11 +3097,12 @@ pub(crate) fn listing_metadata_plan_request(
 /// metadata-plans route's: the same identity, share and trash rules select
 /// the rows. Plans are opportunistic, so any failure, such as a node revoked
 /// or changed since the listing was read, omits them and the browser fetches
-/// plans itself.
+/// plans itself. `owned` says whether the listing shows the user's own nodes.
 pub(crate) async fn listing_metadata_plans(
     state: &AppState,
     user: &SessionPrincipal,
     request: &MetadataPlansRequest,
+    owned: bool,
 ) -> Option<Vec<MetadataPlanResponse>> {
     let plans: Result<Vec<MetadataPlanResponse>> = async {
         require_configured_vault(user)?;
@@ -2988,8 +3111,14 @@ pub(crate) async fn listing_metadata_plans(
             shared_rows,
             order,
             ..
-        } = metadata_paging::load_page(state, user, request, MAX_LISTING_METADATA_PLAN_BYTES)
-            .await?;
+        } = metadata_paging::load_page(
+            state,
+            user,
+            request,
+            MAX_LISTING_METADATA_PLAN_BYTES,
+            owned,
+        )
+        .await?;
         let plans = load_metadata_plan_payloads(state, user, owned_rows, shared_rows).await?;
         metadata_paging::order_plans(plans, &order).map_err(publication_body_error)
     }
@@ -3095,33 +3224,24 @@ pub async fn download_plans(
             .filter(|node_id| !owned.contains_key(*node_id))
             .cloned()
             .collect::<Vec<_>>();
-        state.db.release_request_connection().await;
         let shared = if unowned.is_empty() {
             HashMap::new()
         } else {
-            let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-            let transaction = client
-                .transaction()
+            // As for a single shared plan, the statement is its own transaction:
+            // the rows own the consistent snapshot and the share locks end with it.
+            state
+                .db
+                .query(
+                    &metadata_paging::SHARED_PAYLOAD_BATCH_QUERY,
+                    &[&unowned, &user.id],
+                )
                 .await
-                .map_err(error::ErrorInternalServerError)?;
-            let rows = query_cached(
-                &transaction,
-                &metadata_paging::SHARED_PAYLOAD_BATCH_QUERY,
-                &[&unowned, &user.id],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-            // As for a single shared plan, the rows own the consistent snapshot;
-            // share locks end before any decoding or URL signing.
-            transaction
-                .commit()
-                .await
-                .map_err(error::ErrorInternalServerError)?;
-            drop(client);
-            rows.into_iter()
+                .map_err(crate::db::http_error)?
+                .into_iter()
                 .map(|row| (row.get::<_, String>("requested_node_id"), row))
                 .collect::<HashMap<_, _>>()
         };
+        state.db.release_request_connection().await;
         (owned, shared)
     };
     let sources = body
@@ -5506,61 +5626,96 @@ fn share_record_hash(
     hasher.finalize().into()
 }
 
-async fn committed_share_wrappers<'a>(
-    transaction: &deadpool_postgres::Transaction<'_>,
+/// The live shares over a node: rooted at it or at one of its ancestors. A
+/// node that does not exist yet is covered through the parent it is created
+/// in. `$lock` closes the statement.
+macro_rules! node_shares_query {
+    ($lock:literal) => {
+        concat!(
+            "
+                WITH RECURSIVE ancestors AS (
+                  SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids,
+                         0::integer AS depth FROM visible_files AS files
+                  WHERE id = COALESCE(
+                      (SELECT existing.id FROM visible_files AS existing WHERE existing.id = $1),
+                      $3::text
+                    )
+                    AND owner_id = $2
+                  UNION ALL
+                  SELECT parent.id, parent.parent_id,
+                         child.visited_ids || parent.id, child.depth + 1
+                  FROM visible_files AS parent
+                  INNER JOIN ancestors AS child ON child.parent_id = parent.id
+                  WHERE parent.owner_id = $2
+                    AND child.depth < 100
+                    AND NOT parent.id = ANY(child.visited_ids)
+                )
+                SELECT shares.id, shares.active_epoch,
+                       shares.status = 'rotating' OR shares.publication_fenced AS blocked
+                FROM vault_shares AS shares
+                INNER JOIN ancestors ON ancestors.id = shares.root_node_id
+                WHERE shares.owner_id = $2
+                  AND (shares.status IN ('active', 'rotating') OR shares.publication_fenced)
+                ORDER BY shares.id
+            ",
+            $lock
+        )
+    };
+}
+const NODE_SHARES_QUERY: &str = node_shares_query!("");
+const LOCKED_NODE_SHARES_QUERY: &str = node_shares_query!("FOR SHARE OF shares");
+
+fn has_inline_share_wrappers(decoded: &DecodedNodeRecord) -> bool {
+    decoded
+        .wrappers
+        .iter()
+        .any(|wrapper| matches!(wrapper.record.kind, 3 | 4))
+}
+
+/// Reads what `publication_share_wrappers` checks. Shares whose wrappers the
+/// record already carries are locked until those wrappers are stored.
+fn node_shares<'a>(
+    decoded: &DecodedNodeRecord,
+    node_id: &'a str,
+    parent_id: Option<&'a str>,
+    owner_id: &'a str,
+) -> Statement<'a> {
+    let query = if has_inline_share_wrappers(decoded) {
+        LOCKED_NODE_SHARES_QUERY
+    } else {
+        NODE_SHARES_QUERY
+    };
+    statement(query)
+        .bind(node_id)
+        .bind(owner_id)
+        .bind(parent_id)
+}
+
+fn reject_fenced_share_write(shares: &Outcome) -> Result<()> {
+    if shares.rows.iter().any(|share| share.get("blocked")) {
+        return Err(share_rotation_conflict());
+    }
+    Ok(())
+}
+
+fn share_rotation_conflict() -> actix_web::Error {
+    error::ErrorConflict("a share epoch rotation is publishing; regenerate after it completes")
+}
+
+/// The share wrappers the record carries, and whether active shares still
+/// need theirs. Wrappers sent with the record must match the active shares
+/// exactly.
+fn publication_share_wrappers<'a>(
+    shares: &Outcome,
     decoded: &'a DecodedNodeRecord,
     node_id: &str,
-    parent_id: Option<&str>,
-    owner_id: &str,
     include_generation: bool,
-) -> Result<Vec<&'a ShareWrapperMaterial>> {
-    let node_exists = query_opt_cached(
-        transaction,
-        "SELECT 1 FROM visible_files AS files WHERE id = $1",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .is_some();
-    let anchor = if node_exists {
-        Some(node_id)
-    } else {
-        parent_id
-    };
-    let shares = if let Some(anchor) = anchor {
-        query_cached(
-            transaction,
-            "
-                    WITH RECURSIVE ancestors AS (
-                      SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids,
-                             0::integer AS depth FROM visible_files AS files
-                      WHERE id = $1 AND owner_id = $2
-                      UNION ALL
-                      SELECT parent.id, parent.parent_id,
-                             child.visited_ids || parent.id, child.depth + 1
-                      FROM visible_files AS parent
-                      INNER JOIN ancestors AS child ON child.parent_id = parent.id
-                      WHERE parent.owner_id = $2
-                        AND child.depth < 100
-                        AND NOT parent.id = ANY(child.visited_ids)
-                    )
-                    SELECT shares.id, shares.active_epoch
-                    FROM vault_shares AS shares
-                    INNER JOIN ancestors ON ancestors.id = shares.root_node_id
-                    WHERE shares.owner_id = $2 AND shares.status = 'active'
-                      AND shares.publication_fenced = FALSE
-                    ORDER BY shares.id
-                    FOR SHARE OF shares
-                ",
-            &[&anchor, &owner_id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?
-    } else {
-        Vec::new()
-    };
+) -> Result<(Vec<&'a ShareWrapperMaterial>, bool)> {
+    if !has_inline_share_wrappers(decoded) {
+        return Ok((Vec::new(), !shares.rows.is_empty()));
+    }
     let mut expected = HashSet::new();
-    for share in shares {
+    for share in &shares.rows {
         let share_id: String = share.get("id");
         let epoch: i64 = share.get("active_epoch");
         expected.insert((share_id.clone(), epoch, 4_u64, None));
@@ -5607,94 +5762,48 @@ async fn committed_share_wrappers<'a>(
             "active shares changed; regenerate the node record with current share-epoch wrappers",
         ));
     }
-    Ok(material)
+    Ok((material, false))
 }
 
-async fn publication_share_wrappers<'a>(
-    transaction: &deadpool_postgres::Transaction<'_>,
+/// The writes every new node record makes, in the order the record's foreign
+/// keys need.
+fn node_record_writes<'a>(
+    owner_id: &'a str,
     decoded: &'a DecodedNodeRecord,
-    node_id: &str,
-    parent_id: Option<&str>,
-    owner_id: &str,
-    include_generation: bool,
-) -> Result<(Vec<&'a ShareWrapperMaterial>, bool)> {
-    let has_inline_share_wrappers = decoded
-        .wrappers
-        .iter()
-        .any(|wrapper| matches!(wrapper.record.kind, 3 | 4));
-    if has_inline_share_wrappers {
-        return Ok((
-            committed_share_wrappers(
-                transaction,
-                decoded,
-                node_id,
-                parent_id,
-                owner_id,
-                include_generation,
-            )
-            .await?,
-            false,
-        ));
+    share_wrappers: &[&ShareWrapperMaterial],
+    share_sync_required: bool,
+) -> Result<Vec<Statement<'a>>> {
+    let record_version = i64::try_from(decoded.verified.bootstrap.record_version)
+        .map_err(|_| error::ErrorBadRequest("record version is invalid"))?;
+    let mut writes = vec![
+        node_record_insert(owner_id, decoded, record_version)?,
+        share_sync_job_write(
+            &decoded.verified.bootstrap.node_id,
+            owner_id,
+            record_version,
+            share_sync_required,
+        ),
+    ];
+    for material in &decoded.wrappers {
+        if matches!(material.record.kind, 1 | 2) {
+            writes.push(owner_wrapper_insert(owner_id, material)?);
+        }
     }
-
-    let node_exists = query_opt_cached(
-        transaction,
-        "SELECT 1 FROM visible_files AS files WHERE id = $1",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .is_some();
-    let anchor = if node_exists {
-        Some(node_id)
-    } else {
-        parent_id
-    };
-    let Some(anchor) = anchor else {
-        return Ok((Vec::new(), false));
-    };
-    let row = query_one_cached(
-        transaction,
-        "
-                SELECT EXISTS (
-                  WITH RECURSIVE ancestors AS (
-                    SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids,
-                           0::integer AS depth FROM visible_files AS files
-                    WHERE id = $1 AND owner_id = $2
-                    UNION ALL
-                    SELECT parent.id, parent.parent_id,
-                           child.visited_ids || parent.id, child.depth + 1
-                    FROM visible_files AS parent
-                    INNER JOIN ancestors AS child ON child.parent_id = parent.id
-                    WHERE parent.owner_id = $2
-                      AND child.depth < 100
-                      AND NOT parent.id = ANY(child.visited_ids)
-                  )
-                  SELECT 1
-                  FROM vault_shares AS shares
-                  INNER JOIN ancestors ON ancestors.id = shares.root_node_id
-                  WHERE shares.owner_id = $2 AND shares.status = 'active'
-                    AND shares.publication_fenced = FALSE
-                  LIMIT 1
-                ) AS required
-            ",
-        &[&anchor, &owner_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    Ok((Vec::new(), row.get("required")))
+    for wrappers in share_wrappers.chunks(TREE_MUTATION_BATCH_SIZE) {
+        writes.push(share_wrapper_insert(wrappers, None, "bootstrap")?);
+    }
+    writes.push(node_head_write(owner_id, decoded, record_version));
+    Ok(writes)
 }
 
-async fn update_share_sync_job(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    node_id: &str,
-    owner_id: &str,
+fn share_sync_job_write<'a>(
+    node_id: &'a str,
+    owner_id: &'a str,
     record_version: i64,
     required: bool,
-) -> Result<()> {
+) -> Statement<'a> {
     if required {
-        execute_cached(
-            transaction,
+        statement(
             "
                     INSERT INTO vault_share_sync_jobs (
                       node_id, owner_id, record_version
@@ -5706,20 +5815,15 @@ async fn update_share_sync_job(
                       last_error = NULL,
                       updated_at = now()
                 ",
-            &[&node_id, &owner_id, &record_version],
         )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+        .bind(node_id)
+        .bind(owner_id)
+        .bind(record_version)
     } else {
-        execute_cached(
-            transaction,
-            "DELETE FROM vault_share_sync_jobs WHERE node_id = $1 AND owner_id = $2",
-            &[&node_id, &owner_id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+        statement("DELETE FROM vault_share_sync_jobs WHERE node_id = $1 AND owner_id = $2")
+            .bind(node_id)
+            .bind(owner_id)
     }
-    Ok(())
 }
 
 async fn insert_share_wrappers<'a>(
@@ -5728,79 +5832,97 @@ async fn insert_share_wrappers<'a>(
     commitment: Option<(&WrapperSetCommitment, &'static str)>,
 ) -> Result<()> {
     let wrappers = wrappers.into_iter().collect::<Vec<_>>();
-    if wrappers.is_empty() {
-        return Ok(());
-    }
-
-    let proof_indexes = commitment.map(|(value, _)| {
-        value
+    let proofs = commitment.map(|(value, _)| WrapperProofs {
+        commitment: value,
+        indexes: value
             .proofs
             .iter()
             .enumerate()
             .map(|(index, proof)| (proof.wrapper_hash, index))
-            .collect::<HashMap<_, _>>()
+            .collect(),
     });
-    let commitment_value = commitment.map(|(value, _)| value);
     let commitment_source = commitment.map(|(_, source)| source).unwrap_or("bootstrap");
 
     for wrappers in wrappers.chunks(TREE_MUTATION_BATCH_SIZE) {
-        let mut wrapper_ids = Vec::with_capacity(wrappers.len());
-        let mut share_ids = Vec::with_capacity(wrappers.len());
-        let mut epochs = Vec::with_capacity(wrappers.len());
-        let mut node_ids = Vec::with_capacity(wrappers.len());
-        let mut generation_ids = Vec::with_capacity(wrappers.len());
-        let mut wrapper_kinds = Vec::with_capacity(wrappers.len());
-        let mut record_versions = Vec::with_capacity(wrappers.len());
-        let mut canonical_records = Vec::with_capacity(wrappers.len());
-        let mut wrapper_hashes = Vec::with_capacity(wrappers.len());
-        let mut leaf_indices = Vec::with_capacity(wrappers.len());
-        let mut merkle_proofs: Vec<Option<&[u8]>> = Vec::with_capacity(wrappers.len());
-
-        for wrapper in wrappers {
-            let epoch = i64::try_from(wrapper.record.epoch.unwrap_or_default())
-                .map_err(|_| error::ErrorBadRequest("share epoch is invalid"))?;
-            let (leaf_index, merkle_proof) = if let (Some(indexes), Some(commitment)) =
-                (proof_indexes.as_ref(), commitment_value)
-            {
-                let Some(index) = indexes.get(&wrapper.hash) else {
-                    return Err(error::ErrorInternalServerError(
-                        "share wrapper proof is missing",
-                    ));
-                };
-                let proof = &commitment.proofs[*index];
-                (Some(proof.leaf_index), Some(proof.proof.as_slice()))
-            } else {
-                (None, None)
-            };
-
-            wrapper_ids.push(wrapper.record.wrapper_id.to_vec());
-            share_ids.push(
-                wrapper
-                    .record
-                    .share_id
-                    .as_ref()
-                    .map(identifier)
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
-            epochs.push(epoch);
-            node_ids.push(identifier(&wrapper.record.node_id).to_owned());
-            generation_ids.push(wrapper.record.generation_id.map(|value| value.to_vec()));
-            wrapper_kinds.push(if wrapper.record.kind == 3 {
-                "generation_dek".to_owned()
-            } else {
-                "metadata".to_owned()
-            });
-            record_versions.push(wrapper.record.record_version as i64);
-            canonical_records.push(wrapper.canonical.to_vec());
-            wrapper_hashes.push(wrapper.hash.to_vec());
-            leaf_indices.push(leaf_index);
-            merkle_proofs.push(merkle_proof);
-        }
-
-        execute_cached(
+        pipeline(
             transaction,
-            "
+            [share_wrapper_insert(
+                wrappers,
+                proofs.as_ref(),
+                commitment_source,
+            )?],
+        )
+        .await
+        .map_err(error::ErrorInternalServerError)?;
+    }
+    Ok(())
+}
+
+struct WrapperProofs<'a> {
+    commitment: &'a WrapperSetCommitment,
+    indexes: HashMap<[u8; 32], usize>,
+}
+
+/// Stores one bounded chunk of share wrappers.
+fn share_wrapper_insert<'a>(
+    wrappers: &[&ShareWrapperMaterial],
+    proofs: Option<&WrapperProofs<'a>>,
+    commitment_source: &'static str,
+) -> Result<Statement<'a>> {
+    let mut wrapper_ids = Vec::with_capacity(wrappers.len());
+    let mut share_ids = Vec::with_capacity(wrappers.len());
+    let mut epochs = Vec::with_capacity(wrappers.len());
+    let mut node_ids = Vec::with_capacity(wrappers.len());
+    let mut generation_ids = Vec::with_capacity(wrappers.len());
+    let mut wrapper_kinds = Vec::with_capacity(wrappers.len());
+    let mut record_versions = Vec::with_capacity(wrappers.len());
+    let mut canonical_records = Vec::with_capacity(wrappers.len());
+    let mut wrapper_hashes = Vec::with_capacity(wrappers.len());
+    let mut leaf_indices = Vec::with_capacity(wrappers.len());
+    let mut merkle_proofs: Vec<Option<&'a [u8]>> = Vec::with_capacity(wrappers.len());
+
+    for wrapper in wrappers {
+        let epoch = i64::try_from(wrapper.record.epoch.unwrap_or_default())
+            .map_err(|_| error::ErrorBadRequest("share epoch is invalid"))?;
+        let (leaf_index, merkle_proof) = if let Some(proofs) = proofs {
+            let Some(index) = proofs.indexes.get(&wrapper.hash) else {
+                return Err(error::ErrorInternalServerError(
+                    "share wrapper proof is missing",
+                ));
+            };
+            let proof = &proofs.commitment.proofs[*index];
+            (Some(proof.leaf_index), Some(proof.proof.as_slice()))
+        } else {
+            (None, None)
+        };
+
+        wrapper_ids.push(wrapper.record.wrapper_id.to_vec());
+        share_ids.push(
+            wrapper
+                .record
+                .share_id
+                .as_ref()
+                .map(identifier)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        epochs.push(epoch);
+        node_ids.push(identifier(&wrapper.record.node_id).to_owned());
+        generation_ids.push(wrapper.record.generation_id.map(|value| value.to_vec()));
+        wrapper_kinds.push(if wrapper.record.kind == 3 {
+            "generation_dek"
+        } else {
+            "metadata"
+        });
+        record_versions.push(wrapper.record.record_version as i64);
+        canonical_records.push(wrapper.canonical.to_vec());
+        wrapper_hashes.push(wrapper.hash.to_vec());
+        leaf_indices.push(leaf_index);
+        merkle_proofs.push(merkle_proof);
+    }
+
+    Ok(statement(
+        "
             INSERT INTO vault_share_wrappers (
               wrapper_id, share_id, epoch, node_id, generation_id,
               wrapper_kind, record_version, canonical_cbor, wrapper_hash,
@@ -5821,25 +5943,19 @@ async fn insert_share_wrappers<'a>(
               merkle_leaf_index, merkle_proof
             )
             ",
-            &[
-                &wrapper_ids,
-                &share_ids,
-                &epochs,
-                &node_ids,
-                &generation_ids,
-                &wrapper_kinds,
-                &record_versions,
-                &canonical_records,
-                &wrapper_hashes,
-                &leaf_indices,
-                &merkle_proofs,
-                &commitment_source,
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-    }
-    Ok(())
+    )
+    .bind(wrapper_ids)
+    .bind(share_ids)
+    .bind(epochs)
+    .bind(node_ids)
+    .bind(generation_ids)
+    .bind(wrapper_kinds)
+    .bind(record_versions)
+    .bind(canonical_records)
+    .bind(wrapper_hashes)
+    .bind(leaf_indices)
+    .bind(merkle_proofs)
+    .bind(commitment_source))
 }
 
 async fn insert_share_envelopes(
@@ -5978,15 +6094,35 @@ fn share_authorization_version(
     hasher.finalize().into()
 }
 
-async fn finalize_ciphertext_object(
+/// What the bucket stored for a single PUT, checked against the upload. A
+/// folder stores nothing.
+async fn stored_object_metadata(
     state: &AppState,
     user: &SessionPrincipal,
     upload: &VaultUpload,
-    parts: &[UploadedPart],
 ) -> Result<Option<ObjectMetadata>> {
     if upload.mode == "none" {
         return Ok(None);
     }
+    let object_key = upload
+        .object_key
+        .as_deref()
+        .ok_or_else(|| error::ErrorInternalServerError("object key is missing"))?;
+    let metadata = state
+        .storage_operations
+        .run(&user.id, state.storage.object_metadata(object_key))
+        .await?
+        .map_err(error::ErrorBadGateway)?;
+    verify_object_metadata(upload, metadata).map(Some)
+}
+
+/// Claims a multipart upload and assembles its object.
+async fn complete_multipart_object(
+    state: &AppState,
+    user: &SessionPrincipal,
+    upload: &VaultUpload,
+    parts: &[UploadedPart],
+) -> Result<ObjectMetadata> {
     let object_key = upload
         .object_key
         .as_deref()
@@ -6005,68 +6141,56 @@ async fn finalize_ciphertext_object(
         }
     }
     state.db.release_request_connection().await;
-    let mut completed_metadata = None;
-    if upload.mode == "multipart" {
-        let multipart_id = upload
-            .multipart_upload_id
-            .as_deref()
-            .ok_or_else(|| error::ErrorInternalServerError("multipart upload id is missing"))?;
-        match state
-            .storage_operations
-            .run(
-                &user.id,
-                state.storage.complete_multipart(
-                    object_key,
-                    multipart_id,
-                    parts,
-                    u64::try_from(upload.ciphertext_length).map_err(|_| {
-                        error::ErrorInternalServerError("invalid ciphertext length")
-                    })?,
-                ),
-            )
-            .await?
-        {
-            Ok(metadata) => completed_metadata = Some(metadata),
-            Err(complete_error) => match state
-                .storage_operations
-                .run(&user.id, state.storage.object_metadata(object_key))
-                .await?
-            {
-                Ok(metadata) => return verify_object_metadata(upload, metadata).map(Some),
-                Err(metadata_error) if metadata_error.is_not_found() => {
-                    state
-                            .db
-                            .execute(
-                                "UPDATE vault_uploads SET status = 'pending', expires_at = now() + interval '1 hour' WHERE id = $1 AND owner_id = $2 AND status = 'completing'",
-                                &[&upload.id, &user.id],
-                            )
-                            .await
-                            .map_err(crate::db::http_error)?;
-                    return Err(error::ErrorBadGateway(complete_error));
-                }
-                Err(metadata_error) => {
-                    log::warn!(
-                        "encrypted upload {} completion is uncertain: {}; metadata: {}",
-                        upload.id,
-                        complete_error,
-                        metadata_error
-                    );
-                    return Err(error::ErrorServiceUnavailable(
-                        "upload completion is being reconciled; retry shortly",
-                    ));
-                }
-            },
+    let multipart_id = upload
+        .multipart_upload_id
+        .as_deref()
+        .ok_or_else(|| error::ErrorInternalServerError("multipart upload id is missing"))?;
+    let completed = state
+        .storage_operations
+        .run(
+            &user.id,
+            state.storage.complete_multipart(
+                object_key,
+                multipart_id,
+                parts,
+                u64::try_from(upload.ciphertext_length)
+                    .map_err(|_| error::ErrorInternalServerError("invalid ciphertext length"))?,
+            ),
+        )
+        .await?;
+    let complete_error = match completed {
+        Ok(metadata) => return verify_object_metadata(upload, metadata),
+        Err(complete_error) => complete_error,
+    };
+    match state
+        .storage_operations
+        .run(&user.id, state.storage.object_metadata(object_key))
+        .await?
+    {
+        Ok(metadata) => verify_object_metadata(upload, metadata),
+        Err(metadata_error) if metadata_error.is_not_found() => {
+            state
+                .db
+                .execute(
+                    "UPDATE vault_uploads SET status = 'pending', expires_at = now() + interval '1 hour' WHERE id = $1 AND owner_id = $2 AND status = 'completing'",
+                    &[&upload.id, &user.id],
+                )
+                .await
+                .map_err(crate::db::http_error)?;
+            Err(error::ErrorBadGateway(complete_error))
+        }
+        Err(metadata_error) => {
+            log::warn!(
+                "encrypted upload {} completion is uncertain: {}; metadata: {}",
+                upload.id,
+                complete_error,
+                metadata_error
+            );
+            Err(error::ErrorServiceUnavailable(
+                "upload completion is being reconciled; retry shortly",
+            ))
         }
     }
-    let metadata = match completed_metadata {
-        Some(metadata) => metadata,
-        None => state
-            .storage_operations
-            .run(&user.id, state.storage.object_metadata(object_key))
-            .await?
-            .map_err(error::ErrorBadGateway)?,
-    };
-    verify_object_metadata(upload, metadata).map(Some)
 }
 
 fn verify_object_metadata(
@@ -6088,68 +6212,127 @@ fn verify_object_metadata(
     Ok(metadata)
 }
 
+/// Publishes one staged upload, or returns `None` when another request
+/// already did.
 async fn publish_record_transaction(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
     upload: &VaultUpload,
+    identities: &[SigningIdentity],
     decoded: &DecodedNodeRecord,
     metadata: Option<&ObjectMetadata>,
-) -> Result<PublishResponse> {
+) -> Result<Option<PublishResponse>> {
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    lock_share_topology(&transaction, &user.id).await?;
-    let published =
-        publish_record_in_transaction(&transaction, user, upload, decoded, metadata).await?;
+    let recheck = SessionRecheck::new(state, request, user)?;
+    let [staged, node, head, shares] = publication_reads(&user.id, upload, decoded);
+    let [_, session, active_identities, staged, node, head, shares] = pipeline(
+        &transaction,
+        [
+            share_topology_lock(&user.id),
+            recheck.statement(),
+            signing_identities(&user.id),
+            staged,
+            node,
+            head,
+            shares,
+        ],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    recheck.confirm(&session)?;
+    confirm_signing_identities(identities, &active_identities)?;
+    if staged
+        .first()
+        .is_some_and(|staged| staged.get::<_, String>("status") == "published")
+    {
+        return Ok(None);
+    }
+    let published = publish_record_in_transaction(
+        &transaction,
+        user,
+        upload,
+        decoded,
+        metadata,
+        [staged, node, head, shares],
+    )
+    .await?;
     transaction
         .commit()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    Ok(published)
+    Ok(Some(published))
 }
 
-/// Publishes one staged upload inside a transaction that already holds the
-/// owner's share-topology lock.
-async fn publish_record_in_transaction(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    user: &SessionPrincipal,
-    upload: &VaultUpload,
+/// The rows a publication checks and locks, in the order every publication
+/// takes them. The owner's share-topology lock must come first.
+fn publication_reads<'a>(
+    owner_id: &'a str,
+    upload: &'a VaultUpload,
     decoded: &DecodedNodeRecord,
-    metadata: Option<&ObjectMetadata>,
-) -> Result<PublishResponse> {
-    let upload_status = query_opt_cached(
-        transaction,
-        "
-                SELECT status
+) -> [Statement<'a>; 4] {
+    [
+        statement(
+            "
+                SELECT status, status <> 'pending' OR expires_at > now() AS live
                 FROM vault_uploads
                 WHERE id = $1 AND owner_id = $2
                 FOR UPDATE
             ",
-        &[&upload.id, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .map(|row| row.get::<_, String>("status"));
-    if !matches!(upload_status.as_deref(), Some("pending" | "completing")) {
-        return Err(error::ErrorConflict("upload state changed; retry"));
-    }
-    let existing = query_opt_cached(
-        transaction,
-        "
+        )
+        .bind(&upload.id)
+        .bind(owner_id),
+        statement(
+            "
                 SELECT owner_id, parent_id, entry_type, e2ee_state,
                        current_generation_number, current_generation_id,
                        storage_name
                 FROM visible_files AS files WHERE id = $1 FOR UPDATE
             ",
-        &[&upload.node_id],
+        )
+        .bind(&upload.node_id),
+        locked_node_head(&upload.node_id),
+        node_shares(
+            decoded,
+            &upload.node_id,
+            upload.parent_id.as_deref(),
+            owner_id,
+        ),
+    ]
+}
+
+fn locked_node_head(node_id: &str) -> Statement<'_> {
+    statement(
+        "SELECT record_version, record_hash FROM vault_node_heads WHERE node_id = $1 FOR UPDATE",
     )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    .bind(node_id)
+}
+
+/// Publishes one staged upload inside a transaction that already holds the
+/// owner's share-topology lock, from the outcomes of `publication_reads`.
+async fn publish_record_in_transaction(
+    transaction: &impl GenericClient,
+    user: &SessionPrincipal,
+    upload: &VaultUpload,
+    decoded: &DecodedNodeRecord,
+    metadata: Option<&ObjectMetadata>,
+    [staged, node, head, shares]: [Outcome; 4],
+) -> Result<PublishResponse> {
+    let upload_status = staged
+        .first()
+        .filter(|row| row.get("live"))
+        .map(|row| row.get::<_, String>("status"));
+    if !matches!(upload_status.as_deref(), Some("pending" | "completing")) {
+        return Err(error::ErrorConflict("upload state changed; retry"));
+    }
+    let existing = node.first();
 
     let mut is_migration = false;
-    if let Some(existing) = existing.as_ref() {
+    if let Some(existing) = existing {
         if existing.get::<_, String>("owner_id") != user.id
             || existing.get::<_, String>("entry_type") != upload.entry_type
             || existing.get::<_, Option<String>>("parent_id") != upload.parent_id
@@ -6190,14 +6373,7 @@ async fn publish_record_in_transaction(
         ));
     }
 
-    let head = query_opt_cached(
-        transaction,
-        "SELECT record_version, record_hash FROM vault_node_heads WHERE node_id = $1 FOR UPDATE",
-        &[&upload.node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    match head {
+    match head.first() {
         Some(head) => validate_head_cas(
             head.get("record_version"),
             head.get::<_, Vec<u8>>("record_hash").as_slice(),
@@ -6211,7 +6387,7 @@ async fn publish_record_in_transaction(
             ));
         }
     }
-    if let Some(existing) = existing.as_ref()
+    if let Some(existing) = existing
         && !is_migration
     {
         let current_generation: Option<i64> = existing.get("current_generation_number");
@@ -6221,62 +6397,31 @@ async fn publish_record_in_transaction(
             ));
         }
     }
-    reject_fenced_share_write(
-        transaction,
-        &upload.node_id,
-        upload.parent_id.as_deref(),
-        &user.id,
-    )
-    .await?;
+    reject_fenced_share_write(&shares)?;
     validate_owner_wrappers(decoded, upload.parent_id.as_deref())?;
     let (committed_share_wrappers, share_sync_required) = publication_share_wrappers(
-        transaction,
+        &shares,
         decoded,
         &upload.node_id,
-        upload.parent_id.as_deref(),
-        &user.id,
         upload.entry_type == "file",
-    )
-    .await?;
+    )?;
 
     let storage_name = upload
         .object_key
         .clone()
         .unwrap_or_else(|| format!("vault-folder/{}", upload.node_id));
-    let size_bytes = upload.ciphertext_length;
-    let object_checksum = metadata.and_then(|value| value.checksum_sha256.clone());
-    let object_etag = metadata.and_then(|value| value.etag.clone());
-    if existing.is_none() {
-        execute_cached(transaction, "
-                    INSERT INTO files (
-                      id, owner_id, original_name, storage_name, mime_type,
-                      size_bytes, entry_type, parent_id, checksum_sha256,
-                      object_etag, e2ee_state, current_generation_number,
-                      current_generation_id
-                    )
-                    VALUES ($1, $2, $3, $4, 'application/octet-stream', $5, $6, $7, $8, $9, 'encrypted', $10, $11)
-                ",
-                &[
-                    &upload.node_id,
-                    &user.id,
-                    &format!("encrypted-{}", upload.node_id.chars().rev().take(8).collect::<String>()),
-                    &storage_name,
-                    &size_bytes,
-                    &upload.entry_type,
-                    &upload.parent_id,
-                    &object_checksum,
-                    &object_etag,
-                    &upload.generation_number,
-                    &upload.generation_id,
-                ],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-    } else if let Some(existing) = existing.as_ref() {
+    let original_name = format!(
+        "encrypted-{}",
+        upload.node_id.chars().rev().take(8).collect::<String>()
+    );
+    let object_checksum = metadata.and_then(|value| value.checksum_sha256.as_deref());
+    let object_etag = metadata.and_then(|value| value.etag.as_deref());
+    let mut writes = Vec::with_capacity(12);
+    if let Some(existing) = existing {
         let old_storage_name: String = existing.get("storage_name");
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                     UPDATE files
                     SET original_name = $1,
                         storage_name = $2, mime_type = 'application/octet-stream',
@@ -6285,34 +6430,26 @@ async fn publish_record_in_transaction(
                         current_generation_id = $7, updated_at = now()
                     WHERE id = $8 AND owner_id = $9
                 ",
-            &[
-                &format!(
-                    "encrypted-{}",
-                    upload.node_id.chars().rev().take(8).collect::<String>()
-                ),
-                &storage_name,
-                &size_bytes,
-                &object_checksum,
-                &object_etag,
-                &upload.generation_number,
-                &upload.generation_id,
-                &upload.node_id,
-                &user.id,
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+            )
+            .bind(&original_name)
+            .bind(&storage_name)
+            .bind(upload.ciphertext_length)
+            .bind(object_checksum)
+            .bind(object_etag)
+            .bind(upload.generation_number)
+            .bind(&upload.generation_id)
+            .bind(&upload.node_id)
+            .bind(&user.id),
+        );
         if upload.entry_type == "file" && old_storage_name != storage_name {
-            execute_cached(transaction, "UPDATE vault_object_generations SET status = 'retired', retired_at = now() WHERE node_id = $1 AND status = 'published'",
-                    &[&upload.node_id],
-                )
-                .await
-                .map_err(error::ErrorInternalServerError)?;
-            execute_cached(transaction, "INSERT INTO storage_deletion_jobs (object_key) VALUES ($1) ON CONFLICT (object_key) DO NOTHING",
-                    &[&old_storage_name],
-                )
-                .await
-                .map_err(error::ErrorInternalServerError)?;
+            writes.push(
+                statement("UPDATE vault_object_generations SET status = 'retired', retired_at = now() WHERE node_id = $1 AND status = 'published'")
+                    .bind(&upload.node_id),
+            );
+            writes.push(
+                statement("INSERT INTO storage_deletion_jobs (object_key) VALUES ($1) ON CONFLICT (object_key) DO NOTHING")
+                    .bind(old_storage_name),
+            );
         }
         if is_migration {
             let migration_state = if upload.entry_type == "file" {
@@ -6320,43 +6457,58 @@ async fn publish_record_in_transaction(
             } else {
                 "complete"
             };
-            execute_cached(
-                transaction,
-                "
+            writes.push(
+                statement(
+                    "
                         UPDATE vault_migrations
                         SET staged_object_key = $1, state = $2,
                             last_error = NULL, updated_at = now()
                         WHERE node_id = $3 AND owner_id = $4
                     ",
-                &[
-                    &upload.object_key,
-                    &migration_state,
-                    &upload.node_id,
-                    &user.id,
-                ],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+                )
+                .bind(&upload.object_key)
+                .bind(migration_state)
+                .bind(&upload.node_id)
+                .bind(&user.id),
+            );
         }
+    } else {
+        writes.push(
+            statement(
+                "
+                    INSERT INTO files (
+                      id, owner_id, original_name, storage_name, mime_type,
+                      size_bytes, entry_type, parent_id, checksum_sha256,
+                      object_etag, e2ee_state, current_generation_number,
+                      current_generation_id
+                    )
+                    VALUES ($1, $2, $3, $4, 'application/octet-stream', $5, $6, $7, $8, $9, 'encrypted', $10, $11)
+                ",
+            )
+            .bind(&upload.node_id)
+            .bind(&user.id)
+            .bind(&original_name)
+            .bind(&storage_name)
+            .bind(upload.ciphertext_length)
+            .bind(&upload.entry_type)
+            .bind(&upload.parent_id)
+            .bind(object_checksum)
+            .bind(object_etag)
+            .bind(upload.generation_number)
+            .bind(&upload.generation_id),
+        );
     }
 
-    insert_node_record(transaction, &user.id, decoded).await?;
-    update_share_sync_job(
-        transaction,
-        &upload.node_id,
+    writes.extend(node_record_writes(
         &user.id,
-        i64::try_from(decoded.verified.bootstrap.record_version)
-            .map_err(|_| error::ErrorBadRequest("record version is invalid"))?,
+        decoded,
+        &committed_share_wrappers,
         share_sync_required,
-    )
-    .await?;
-    replace_owner_wrappers(transaction, &user.id, decoded).await?;
-    insert_share_wrappers(transaction, committed_share_wrappers.iter().copied(), None).await?;
-    update_node_head(transaction, &user.id, decoded).await?;
+    )?);
     if upload.entry_type == "file" {
-        execute_cached(
-            transaction,
-            "
+        writes.push(
+            statement(
+                "
                     INSERT INTO vault_object_generations (
                       node_id, owner_id, generation_number, generation_id,
                       object_key, ciphertext_length, chunk_count,
@@ -6364,30 +6516,32 @@ async fn publish_record_in_transaction(
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'published')
                 ",
-            &[
-                &upload.node_id,
-                &user.id,
-                &upload.generation_number,
-                &upload.generation_id,
-                &storage_name,
-                &upload.ciphertext_length,
-                &upload.chunk_count,
-                &decoded.verified.bootstrap.ciphertext_merkle_root.as_slice(),
-            ],
-        )
+            )
+            .bind(&upload.node_id)
+            .bind(&user.id)
+            .bind(upload.generation_number)
+            .bind(&upload.generation_id)
+            .bind(&storage_name)
+            .bind(upload.ciphertext_length)
+            .bind(upload.chunk_count)
+            .bind(decoded.verified.bootstrap.ciphertext_merkle_root.as_slice()),
+        );
+    }
+    if upload.entry_type == "file"
+        && !is_migration
+        && let Some(parent_id) = upload.parent_id.as_deref()
+    {
+        writes.push(ancestor_collections_touch(parent_id, &user.id));
+    }
+    writes.push(
+        statement("UPDATE vault_uploads SET status = 'published', published_at = now() WHERE id = $1 AND owner_id = $2 AND status IN ('pending', 'completing')")
+            .bind(&upload.id)
+            .bind(&user.id),
+    );
+    let written = pipeline_all(transaction, &writes)
         .await
         .map_err(error::ErrorInternalServerError)?;
-    }
-    if upload.entry_type == "file" && !is_migration {
-        touch_ancestor_collections(transaction, upload.parent_id.as_deref(), &user.id)
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-    }
-    let published = execute_cached(transaction, "UPDATE vault_uploads SET status = 'published', published_at = now() WHERE id = $1 AND owner_id = $2 AND status IN ('pending', 'completing')",
-            &[&upload.id, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let published = written.last().map_or(0, |outcome| outcome.affected);
     if published != 1 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }
@@ -6402,42 +6556,59 @@ async fn publish_record_in_transaction(
     })
 }
 
+/// A signing key version and its Ed25519 public key.
+type SigningIdentity = (i64, Vec<u8>);
+
+fn signing_identities(user_id: &str) -> Statement<'_> {
+    statement(ACTIVE_SIGNING_IDENTITIES_QUERY).bind(user_id)
+}
+
+fn signing_identity(row: &tokio_postgres::Row) -> SigningIdentity {
+    (row.get("key_version"), row.get("ed25519_public_key"))
+}
+
+/// The keys a record was verified with are read before its body arrives. The
+/// transaction that publishes it asks again.
+fn confirm_signing_identities(verified_with: &[SigningIdentity], active: &Outcome) -> Result<()> {
+    let active = active.rows.iter().map(signing_identity).collect::<Vec<_>>();
+    if verified_with
+        .iter()
+        .any(|identity| !active.contains(identity))
+    {
+        return Err(error::ErrorForbidden("signing identity is not active"));
+    }
+    Ok(())
+}
+
+const ACTIVE_SIGNING_IDENTITIES_QUERY: &str = "
+    SELECT key_version, ed25519_public_key
+    FROM vault_identity_keys
+    WHERE user_id = $1 AND status = 'active'
+";
+
 /// The caller's active signing keys, read before CPU validation so no
 /// database lease is held while records are verified.
 async fn active_signing_identities(
     state: &AppState,
     user: &SessionPrincipal,
-) -> Result<Vec<(i64, Vec<u8>)>> {
-    let identities = state
+) -> Result<Vec<SigningIdentity>> {
+    Ok(state
         .db
-        .query(
-            "
-                SELECT key_version, ed25519_public_key
-                FROM vault_identity_keys
-                WHERE user_id = $1 AND status = 'active'
-            ",
-            &[&user.id],
-        )
+        .query(ACTIVE_SIGNING_IDENTITIES_QUERY, &[&user.id])
         .await
         .map_err(crate::db::http_error)?
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, i64>("key_version"),
-                row.get::<_, Vec<u8>>("ed25519_public_key"),
-            )
-        })
-        .collect::<Vec<_>>();
-    state.db.release_request_connection().await;
-    Ok(identities)
+        .iter()
+        .map(signing_identity)
+        .collect())
 }
 
 async fn decode_and_verify_node_record(
     state: &AppState,
     user: &SessionPrincipal,
     body: NodePublication,
+    identities: &[SigningIdentity],
 ) -> Result<DecodedNodeRecord> {
-    let identities = active_signing_identities(state, user).await?;
+    let identities = identities.to_vec();
     state
         .vault_validation
         .run(&user.id, move || {
@@ -6458,8 +6629,9 @@ async fn decode_and_verify_folder_batch(
     state: &AppState,
     user: &SessionPrincipal,
     records: Vec<NodePublication>,
+    identities: &[SigningIdentity],
 ) -> Result<Vec<DecodedNodeRecord>> {
-    let identities = active_signing_identities(state, user).await?;
+    let identities = identities.to_vec();
     state
         .vault_validation
         .run(&user.id, move || {
@@ -6481,7 +6653,9 @@ async fn decode_and_verify_folder_batch(
 
 async fn publish_folder_batch_transaction(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
+    identities: &[SigningIdentity],
     decoded: &[DecodedNodeRecord],
 ) -> Result<Vec<PublishResponse>> {
     if decoded.is_empty() || decoded.len() > 100 {
@@ -6591,11 +6765,16 @@ async fn publish_folder_batch_transaction(
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    lock_share_topology(&transaction, &user.id).await?;
-
-    let existing = query_cached(
+    let external_parent_ids = external_parent_ids.into_iter().collect::<Vec<_>>();
+    let recheck = SessionRecheck::new(state, request, user)?;
+    let [_, session, active_identities, existing, parents] = pipeline(
         &transaction,
-        "
+        [
+            share_topology_lock(&user.id),
+            recheck.statement(),
+            signing_identities(&user.id),
+            statement(
+                "
                 SELECT files.id, files.owner_id, files.parent_id, files.entry_type,
                        files.state, files.e2ee_state, files.size_bytes,
                        files.current_generation_number, files.current_generation_id,
@@ -6610,10 +6789,24 @@ async fn publish_folder_batch_transaction(
                 WHERE files.id = ANY($1::text[])
                 FOR UPDATE OF files
             ",
-        &[&node_ids],
+            )
+            .bind(&node_ids),
+            statement(
+                "
+                    SELECT id, owner_id, entry_type, state, e2ee_state
+                    FROM visible_files AS files
+                    WHERE id = ANY($1::text[])
+                    FOR SHARE
+                ",
+            )
+            .bind(&external_parent_ids),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
+    recheck.confirm(&session)?;
+    confirm_signing_identities(identities, &active_identities)?;
+    let existing = existing.rows;
     if !existing.is_empty() {
         if existing.len() != node_ids.len() {
             return Err(error::ErrorConflict(
@@ -6662,35 +6855,25 @@ async fn publish_folder_batch_transaction(
         return Ok(response);
     }
 
-    if !external_parent_ids.is_empty() {
-        let external_parent_ids = external_parent_ids.into_iter().collect::<Vec<_>>();
-        let parents = query_cached(
-            &transaction,
-            "
-                    SELECT id, owner_id, entry_type, state, e2ee_state
-                    FROM visible_files AS files
-                    WHERE id = ANY($1::text[])
-                    FOR SHARE
-                ",
-            &[&external_parent_ids],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-        if parents.len() != external_parent_ids.len()
-            || parents.iter().any(|row| {
-                row.get::<_, String>("owner_id") != user.id
-                    || row.get::<_, String>("entry_type") != "folder"
-                    || row.get::<_, String>("state") != "active"
-                    || row.get::<_, Option<String>>("e2ee_state").as_deref() != Some("encrypted")
-            })
-        {
-            return Err(error::ErrorConflict("folder batch parent is unavailable"));
-        }
+    let parents = parents.rows;
+    if parents.len() != external_parent_ids.len()
+        || parents.iter().any(|row| {
+            row.get::<_, String>("owner_id") != user.id
+                || row.get::<_, String>("entry_type") != "folder"
+                || row.get::<_, String>("state") != "active"
+                || row.get::<_, Option<String>>("e2ee_state").as_deref() != Some("encrypted")
+        })
+    {
+        return Err(error::ErrorConflict("folder batch parent is unavailable"));
     }
 
-    execute_cached(
+    // The share states follow the new folders into the pipeline, so they are
+    // read with every ancestor in place. A refusal rolls the writes back.
+    let [_, share_states, _, _, _] = pipeline(
         &transaction,
-        "
+        [
+            statement(
+                "
                 INSERT INTO files (
                   id, owner_id, original_name, storage_name, mime_type,
                   size_bytes, entry_type, parent_id, e2ee_state,
@@ -6705,14 +6888,13 @@ async fn publish_folder_batch_transaction(
                   $1::text[], $2::text[], $3::bytea[]
                 ) AS batch(id, parent_id, generation_id)
             ",
-        &[&node_ids, &parent_ids, &generation_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-
-    let share_states = query_cached(
-        &transaction,
-        "
+            )
+            .bind(&node_ids)
+            .bind(&parent_ids)
+            .bind(&generation_ids)
+            .bind(&user.id),
+            statement(
+                "
                 WITH RECURSIVE requested AS (
                   SELECT id AS start_id FROM unnest($1::text[]) AS input(id)
                 ), ancestors AS (
@@ -6745,33 +6927,11 @@ async fn publish_folder_batch_transaction(
                   ON shares.root_node_id = ancestors.id AND shares.owner_id = $2
                 GROUP BY requested.start_id
             ",
-        &[&node_ids, &user.id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    let share_sync_required = share_states
-        .into_iter()
-        .map(|row| {
-            if row.get::<_, bool>("ancestry_truncated") {
-                Err(error::ErrorBadRequest(
-                    "folder ancestry exceeds the supported depth",
-                ))
-            } else if row.get::<_, bool>("blocked") {
-                Err(error::ErrorConflict(
-                    "a share epoch rotation is publishing; regenerate after it completes",
-                ))
-            } else {
-                Ok((
-                    row.get::<_, String>("start_id"),
-                    row.get::<_, bool>("share_sync_required"),
-                ))
-            }
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-
-    execute_cached(
-        &transaction,
-        "
+            )
+            .bind(&node_ids)
+            .bind(&user.id),
+            statement(
+                "
                 INSERT INTO vault_node_records (
                   node_id, owner_id, record_version, record_hash,
                   previous_record_hash, bootstrap_cbor, bootstrap_signature,
@@ -6789,22 +6949,17 @@ async fn publish_folder_batch_transaction(
                   encrypted_manifest, manifest_hash, signer_key_version
                 )
             ",
-        &[
-            &node_ids,
-            &record_hashes,
-            &bootstrap_cbors,
-            &signatures,
-            &encrypted_manifests,
-            &manifest_hashes,
-            &signer_key_versions,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    execute_cached(
-        &transaction,
-        "
+            )
+            .bind(&node_ids)
+            .bind(&record_hashes)
+            .bind(&bootstrap_cbors)
+            .bind(&signatures)
+            .bind(&encrypted_manifests)
+            .bind(&manifest_hashes)
+            .bind(&signer_key_versions)
+            .bind(&user.id),
+            statement(
+                "
                 INSERT INTO vault_wrappers (
                   wrapper_id, owner_id, node_id, parent_node_id,
                   wrapper_kind, record_version, canonical_cbor, wrapper_hash
@@ -6819,21 +6974,16 @@ async fn publish_folder_batch_transaction(
                   canonical_cbor, wrapper_hash
                 )
             ",
-        &[
-            &wrapper_ids,
-            &node_ids,
-            &parent_ids,
-            &wrapper_kinds,
-            &wrapper_cbors,
-            &wrapper_hashes,
-            &user.id,
-        ],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    execute_cached(
-        &transaction,
-        "
+            )
+            .bind(&wrapper_ids)
+            .bind(&node_ids)
+            .bind(&parent_ids)
+            .bind(&wrapper_kinds)
+            .bind(&wrapper_cbors)
+            .bind(&wrapper_hashes)
+            .bind(&user.id),
+            statement(
+                "
                 INSERT INTO vault_node_heads (
                   node_id, owner_id, record_version, record_hash
                 )
@@ -6841,10 +6991,33 @@ async fn publish_folder_batch_transaction(
                 FROM unnest($1::text[], $2::bytea[])
                   AS batch(node_id, record_hash)
             ",
-        &[&node_ids, &record_hashes, &user.id],
+            )
+            .bind(&node_ids)
+            .bind(&record_hashes)
+            .bind(&user.id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
+    let share_sync_required = share_states
+        .rows
+        .iter()
+        .map(|row| {
+            if row.get::<_, bool>("ancestry_truncated") {
+                Err(error::ErrorBadRequest(
+                    "folder ancestry exceeds the supported depth",
+                ))
+            } else if row.get::<_, bool>("blocked") {
+                Err(share_rotation_conflict())
+            } else {
+                Ok((
+                    row.get::<_, String>("start_id"),
+                    row.get::<_, bool>("share_sync_required"),
+                ))
+            }
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+
     let sync_node_ids = node_ids
         .iter()
         .filter(|node_id| share_sync_required.get(*node_id) == Some(&true))
@@ -7023,21 +7196,15 @@ fn validate_completed_parts(
     Ok(parts)
 }
 
-async fn insert_node_record(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    owner_id: &str,
-    decoded: &DecodedNodeRecord,
-) -> Result<()> {
+fn node_record_insert<'a>(
+    owner_id: &'a str,
+    decoded: &'a DecodedNodeRecord,
+    record_version: i64,
+) -> Result<Statement<'a>> {
     let bootstrap = &decoded.verified.bootstrap;
-    let record_version = i64::try_from(bootstrap.record_version)
-        .map_err(|_| error::ErrorBadRequest("record version is invalid"))?;
     let signer_key_version = i64::try_from(bootstrap.signer_key_version)
         .map_err(|_| error::ErrorBadRequest("signer key version is invalid"))?;
-    let bootstrap_cbor: &[u8] = decoded.bootstrap_cbor.as_ref();
-    let signature: &[u8] = decoded.signature.as_ref();
-    let encrypted_manifest: &[u8] = decoded.encrypted_manifest.as_ref();
-    execute_cached(
-        transaction,
+    Ok(statement(
         "
                 INSERT INTO vault_node_records (
                   node_id, owner_id, record_version, record_hash,
@@ -7046,80 +7213,61 @@ async fn insert_node_record(
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ",
-        &[
-            &bootstrap.node_id,
-            &owner_id,
-            &record_version,
-            &decoded.verified.record_hash.as_slice(),
-            &bootstrap.previous_record_hash.map(|value| value.to_vec()),
-            &bootstrap_cbor,
-            &signature,
-            &encrypted_manifest,
-            &bootstrap.manifest_hash.as_slice(),
-            &signer_key_version,
-        ],
     )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    Ok(())
+    .bind(&bootstrap.node_id)
+    .bind(owner_id)
+    .bind(record_version)
+    .bind(decoded.verified.record_hash.as_slice())
+    .bind(
+        bootstrap
+            .previous_record_hash
+            .as_ref()
+            .map(|value| value.as_slice()),
+    )
+    .bind(decoded.bootstrap_cbor.as_ref())
+    .bind(decoded.signature.as_ref())
+    .bind(decoded.encrypted_manifest.as_ref())
+    .bind(bootstrap.manifest_hash.as_slice())
+    .bind(signer_key_version))
 }
 
-async fn replace_owner_wrappers(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    owner_id: &str,
-    decoded: &DecodedNodeRecord,
-) -> Result<()> {
-    for material in &decoded.wrappers {
-        let wrapper = &material.record;
-        if !matches!(wrapper.kind, 1 | 2) {
-            continue;
-        }
-        let kind = if wrapper.kind == 1 {
-            "account_root"
-        } else {
-            "parent_node"
-        };
-        let record_version = i64::try_from(wrapper.record_version)
-            .map_err(|_| error::ErrorBadRequest("wrapper version is invalid"))?;
-        let canonical: &[u8] = material.canonical.as_ref();
-        let node_id = identifier(&wrapper.node_id);
-        let parent_node_id = wrapper.parent_node_id.as_ref().map(identifier);
-        execute_cached(
-            transaction,
-            "
+fn owner_wrapper_insert<'a>(
+    owner_id: &'a str,
+    material: &'a DecodedWrapper,
+) -> Result<Statement<'a>> {
+    let wrapper = &material.record;
+    let kind = if wrapper.kind == 1 {
+        "account_root"
+    } else {
+        "parent_node"
+    };
+    let record_version = i64::try_from(wrapper.record_version)
+        .map_err(|_| error::ErrorBadRequest("wrapper version is invalid"))?;
+    Ok(statement(
+        "
                     INSERT INTO vault_wrappers (
                       wrapper_id, owner_id, node_id, parent_node_id,
                       wrapper_kind, record_version, canonical_cbor, wrapper_hash
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 ",
-            &[
-                &wrapper.wrapper_id.as_slice(),
-                &owner_id,
-                &node_id,
-                &parent_node_id,
-                &kind,
-                &record_version,
-                &canonical,
-                &material.hash.as_slice(),
-            ],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-    }
-    Ok(())
+    )
+    .bind(wrapper.wrapper_id.as_slice())
+    .bind(owner_id)
+    .bind(identifier(&wrapper.node_id))
+    .bind(wrapper.parent_node_id.as_ref().map(identifier))
+    .bind(kind)
+    .bind(record_version)
+    .bind(material.canonical.as_ref())
+    .bind(material.hash.as_slice()))
 }
 
-async fn update_node_head(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    owner_id: &str,
-    decoded: &DecodedNodeRecord,
-) -> Result<()> {
-    let bootstrap = &decoded.verified.bootstrap;
-    let record_version = i64::try_from(bootstrap.record_version)
-        .map_err(|_| error::ErrorBadRequest("record version is invalid"))?;
-    execute_cached(
-        transaction,
+fn node_head_write<'a>(
+    owner_id: &'a str,
+    decoded: &'a DecodedNodeRecord,
+    record_version: i64,
+) -> Statement<'a> {
+    statement(
         "
                 INSERT INTO vault_node_heads (
                   node_id, owner_id, record_version, record_hash
@@ -7130,16 +7278,11 @@ async fn update_node_head(
                   record_hash = EXCLUDED.record_hash,
                   updated_at = now()
             ",
-        &[
-            &bootstrap.node_id,
-            &owner_id,
-            &record_version,
-            &decoded.verified.record_hash.as_slice(),
-        ],
     )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    Ok(())
+    .bind(&decoded.verified.bootstrap.node_id)
+    .bind(owner_id)
+    .bind(record_version)
+    .bind(decoded.verified.record_hash.as_slice())
 }
 
 fn validate_head_cas(
@@ -7164,76 +7307,17 @@ fn validate_head_cas(
     Ok(())
 }
 
-async fn reject_fenced_share_write(
-    transaction: &deadpool_postgres::Transaction<'_>,
-    node_id: &str,
-    parent_id: Option<&str>,
-    owner_id: &str,
-) -> Result<()> {
-    let anchor = if query_opt_cached(
-        transaction,
-        "SELECT 1 FROM visible_files AS files WHERE id = $1",
-        &[&node_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?
-    .is_some()
-    {
-        Some(node_id)
-    } else {
-        parent_id
-    };
-    let Some(anchor) = anchor else {
-        return Ok(());
-    };
-    let row = query_one_cached(
-        transaction,
-        "
-                SELECT EXISTS (
-                  WITH RECURSIVE ancestors AS (
-                    SELECT id, parent_id, ARRAY[id]::text[] AS visited_ids,
-                           0::integer AS depth FROM visible_files AS files
-                    WHERE id = $1 AND owner_id = $2
-                    UNION ALL
-                    SELECT parent.id, parent.parent_id,
-                           child.visited_ids || parent.id, child.depth + 1
-                    FROM visible_files AS parent
-                    INNER JOIN ancestors AS child ON child.parent_id = parent.id
-                    WHERE parent.owner_id = $2
-                      AND child.depth < 100
-                      AND NOT parent.id = ANY(child.visited_ids)
-                  )
-                  SELECT 1
-                  FROM vault_shares AS shares
-                  INNER JOIN ancestors ON ancestors.id = shares.root_node_id
-                  WHERE shares.owner_id = $2
-                    AND (shares.status = 'rotating' OR shares.publication_fenced)
-                  LIMIT 1
-                ) AS blocked
-            ",
-        &[&anchor, &owner_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
-    if row.get::<_, bool>("blocked") {
-        return Err(error::ErrorConflict(
-            "a share epoch rotation is publishing; regenerate after it completes",
-        ));
-    }
-    Ok(())
+fn share_topology_lock(owner_id: &str) -> Statement<'_> {
+    statement("SELECT pg_advisory_xact_lock(hashtextextended($1, 11881376))").bind(owner_id)
 }
 
 async fn lock_share_topology(
     transaction: &deadpool_postgres::Transaction<'_>,
     owner_id: &str,
 ) -> Result<()> {
-    query_one_cached(
-        transaction,
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 11881376))",
-        &[&owner_id],
-    )
-    .await
-    .map_err(error::ErrorInternalServerError)?;
+    pipeline(transaction, [share_topology_lock(owner_id)])
+        .await
+        .map_err(error::ErrorInternalServerError)?;
     Ok(())
 }
 
@@ -7314,26 +7398,16 @@ async fn load_shared_plan(
 ) -> Result<SharedDownloadCpuResponse> {
     let row = {
         let _interactive_permit = state.acquire_interactive_operation(&user.id).await?;
-        let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-        let transaction = client
-            .transaction()
+        // One statement outside an explicit transaction: its share, recipient, and
+        // epoch locks end with it, before decoding, hashing, base64 work, or S3 URL
+        // signing. The row owns the complete consistent snapshot, and those steps
+        // cannot extend revocation safety after response.
+        let row = state
+            .db
+            .query_opt(SHARED_DOWNLOAD_SNAPSHOT_QUERY, &[&node_id, &user.id])
             .await
-            .map_err(error::ErrorInternalServerError)?;
-        let row = query_opt_cached(
-            &transaction,
-            SHARED_DOWNLOAD_SNAPSHOT_QUERY,
-            &[&node_id, &user.id],
-        )
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-        // The row owns the complete consistent snapshot. Release all share,
-        // recipient, and epoch locks before decoding, hashing, base64 work, or S3
-        // URL signing; those steps cannot extend revocation safety after response.
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-        drop(client);
+            .map_err(crate::db::http_error)?;
+        state.db.release_request_connection().await;
         row
     };
     let Some(row) = row else {
@@ -7916,7 +7990,11 @@ async fn get_upload(
         )
         .await
         .map_err(crate::db::http_error)?;
-    Ok(row.map(|row| VaultUpload {
+    Ok(row.as_ref().map(vault_upload_from_row))
+}
+
+fn vault_upload_from_row(row: &tokio_postgres::Row) -> VaultUpload {
+    VaultUpload {
         id: row.get("id"),
         node_id: row.get("node_id"),
         parent_id: row.get("parent_id"),
@@ -7931,23 +8009,34 @@ async fn get_upload(
         multipart_upload_id: row.get("multipart_upload_id"),
         status: row.get("status"),
         checksum_sha256: row.get("checksum_sha256"),
-    }))
+    }
 }
 
+/// Extends a pending upload's idle lease and returns the upload, or `None`
+/// when it is no longer pending.
 async fn renew_vault_upload_idle_lease(
     state: &AppState,
     owner_id: &str,
     upload_id: &str,
-) -> Result<bool> {
-    let updated = state
+) -> Result<Option<VaultUpload>> {
+    let renewed = state
         .db
-        .execute(
-            "UPDATE vault_uploads SET expires_at = now() + interval '1 hour' WHERE id = $1 AND owner_id = $2 AND status = 'pending' AND expires_at > now()",
+        .query_opt(
+            "
+                UPDATE vault_uploads
+                SET expires_at = now() + interval '1 hour'
+                WHERE id = $1 AND owner_id = $2 AND status = 'pending' AND expires_at > now()
+                RETURNING id, node_id, parent_id, entry_type,
+                          generation_number, generation_id, object_key,
+                          ciphertext_length, chunk_count, upload_mode,
+                          part_size_bytes, multipart_upload_id, status,
+                          checksum_sha256
+            ",
             &[&upload_id, &owner_id],
         )
         .await
         .map_err(crate::db::http_error)?;
-    Ok(updated == 1)
+    Ok(renewed.as_ref().map(vault_upload_from_row))
 }
 
 fn upload_plan(upload: &VaultUpload) -> VaultUploadPlanResponse {
@@ -7960,32 +8049,6 @@ fn upload_plan(upload: &VaultUpload) -> VaultUploadPlanResponse {
             .and_then(|value| u64::try_from(value).ok()),
         content_url: None,
     }
-}
-
-async fn validate_encrypted_parent(
-    state: &AppState,
-    user: &SessionPrincipal,
-    parent_id: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(parent_id) = requested_parent_id(parent_id)? else {
-        return Ok(None);
-    };
-    let exists = state
-        .db
-        .query_opt(
-            "
-                SELECT 1 FROM visible_files AS files
-                WHERE id = $1 AND owner_id = $2 AND entry_type = 'folder'
-                  AND state = 'active' AND e2ee_state = 'encrypted'
-            ",
-            &[&parent_id, &user.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    if exists.is_none() {
-        return Err(error::ErrorBadRequest("encrypted parent folder is invalid"));
-    }
-    Ok(Some(parent_id.to_owned()))
 }
 
 /// The parent a request names, with blank meaning the vault root.
@@ -9380,20 +9443,13 @@ mod tests {
 
         let e2ee = include_str!("../e2ee.rs");
         assert!(e2ee.contains("#[derive(Debug, Eq, PartialEq)]\npub struct DecodedWrapper"));
-        for (start, end) in [
-            (
-                "async fn committed_share_wrappers<'a>(",
-                "async fn publication_share_wrappers<'a>(",
-            ),
-            (
-                "async fn publication_share_wrappers<'a>(",
-                "async fn update_share_sync_job(",
-            ),
-        ] {
-            let body = source_between(production, start, end);
-            assert!(body.contains("Vec<&'a ShareWrapperMaterial>"));
-            assert!(!body.contains("wrapper.clone()"));
-        }
+        let body = source_between(
+            production,
+            "fn publication_share_wrappers<'a>(",
+            "fn node_record_writes<'a>(",
+        );
+        assert!(body.contains("Vec<&'a ShareWrapperMaterial>"));
+        assert!(!body.contains("wrapper.clone()"));
 
         for (start, end) in [
             (
@@ -9710,12 +9766,14 @@ mod tests {
             batch,
             &[
                 "acquire_interactive_operation",
-                ".commit()",
-                "drop(client)",
+                "SHARED_PAYLOAD_BATCH_QUERY",
+                "release_request_connection",
                 "sign_download_urls(",
                 "run_metadata_decode",
             ],
         );
+        // An explicit transaction would hold share locks for two more round trips.
+        assert!(!batch.contains(".transaction()"));
         // A whole batch is signed in one storage operation and decoded in one
         // CPU job, never one queue slot per node.
         assert_eq!(batch.matches("sign_download_urls(").count(), 1);
@@ -9740,8 +9798,8 @@ mod tests {
         assert_markers_in_order(
             shared,
             &[
-                ".commit()",
-                "drop(client)",
+                "SHARED_DOWNLOAD_SNAPSHOT_QUERY",
+                "release_request_connection",
                 "sign_download_urls(",
                 "run_metadata_decode",
                 "encode_json_response",
@@ -10148,12 +10206,20 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("enum SharedDownloadCpuResponse"))
             .map(|(handler, _)| handler)
             .expect("shared download handler should remain inspectable");
-        assert_eq!(handler.matches("query_opt_cached(").count(), 1);
-        let commit = handler.find(".commit()").expect("snapshot must commit");
+        // A lone statement releases its row locks when it completes. An explicit
+        // transaction would keep them until a separate commit.
+        assert_eq!(
+            handler
+                .matches(".query_opt(SHARED_DOWNLOAD_SNAPSHOT_QUERY")
+                .count(),
+            1
+        );
+        assert!(!handler.contains(".transaction()"));
+        let snapshot = handler.find("SHARED_DOWNLOAD_SNAPSHOT_QUERY").unwrap();
         let release = handler
-            .find("drop(client)")
+            .find("release_request_connection")
             .expect("snapshot connection must be returned");
-        assert!(commit < release);
+        assert!(snapshot < release);
         for work in [
             "shared_download_snapshot_from_row(row)",
             "verify_share_envelope_material",
@@ -10200,10 +10266,16 @@ mod tests {
             .await
             .expect("owned share-preparation batch query should prepare");
         client
+            .prepare(metadata_paging::COMPLETE_OWNED_PAGE_QUERY)
+            .await
+            .expect("single-statement metadata page query should prepare");
+        client
             .prepare(metadata_paging::SHARED_IDENTITY_QUERY)
             .await
             .expect("shared metadata batch query should prepare");
         for (query, name) in [
+            (move_node::MOVE_NODE_QUERY, "move node"),
+            (move_node::MOVE_CURRENT_PLACE_QUERY, "move current place"),
             (move_node::MOVE_DESTINATION_QUERY, "move destination"),
             (
                 move_node::MOVE_DESTINATION_ANCESTRY_QUERY,
@@ -10591,10 +10663,10 @@ mod tests {
         let source = include_str!("vault.rs");
         let insert = source_between(
             source,
-            "async fn insert_share_wrappers<'a>(",
+            "fn share_wrapper_insert<'a>(",
             "async fn insert_share_envelopes(",
         );
-        assert!(insert.contains("Vec<Option<&[u8]>>"));
+        assert!(insert.contains("Vec<Option<&'a [u8]>>"));
         assert!(!insert.contains("proof.proof.clone()"));
     }
 

@@ -271,6 +271,8 @@ export function encodeMap(entries: Array<[number, CborValue]>): Uint8Array {
   return Uint8Array.from(output);
 }
 
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
 class Reader {
   private offset = 0;
 
@@ -295,9 +297,7 @@ class Reader {
     if (major === 2 || major === 3) {
       const length = this.length(additional);
       const bytes = this.take(length);
-      return major === 2
-        ? bytes
-        : new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return major === 2 ? bytes : textDecoder.decode(bytes);
     }
     if (major === 4) {
       const length = this.length(additional);

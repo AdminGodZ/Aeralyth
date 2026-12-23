@@ -979,26 +979,20 @@ pub async fn link_download_plan(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Reads the link snapshot in one short transaction. The share and epoch row
-/// locks end at commit, before any decoding, URL signing or encoding.
+/// Reads the link snapshot in one statement, which is its own transaction. The
+/// share and epoch row locks end with it, before any decoding, URL signing or
+/// encoding.
 async fn load_link_rows(
     state: &AppState,
     query: &str,
     params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
 ) -> Result<Vec<tokio_postgres::Row>> {
-    let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
+    let rows = state
+        .db
+        .query(query, params)
         .await
-        .map_err(error::ErrorInternalServerError)?;
-    let rows = query_cached(&transaction, query, params)
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
-    drop(client);
+        .map_err(crate::db::http_error)?;
+    state.db.release_request_connection().await;
     Ok(rows)
 }
 

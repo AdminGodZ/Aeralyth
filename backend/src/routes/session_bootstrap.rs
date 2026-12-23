@@ -63,7 +63,7 @@ pub async fn bootstrap(state: web::Data<AppState>, request: HttpRequest) -> Resu
     // it remain replayable, including mutations waiting in the outbox.
     let row = state
         .db
-        .query_opt(SESSION_BOOTSTRAP_QUERY, &[&token_hash.as_slice()])
+        .query_opt_idempotent(SESSION_BOOTSTRAP_QUERY, &[&token_hash.as_slice()])
         .await
         .map_err(crate::db::http_error)?;
     let Some(row) = row else {

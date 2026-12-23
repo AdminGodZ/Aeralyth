@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { VaultUnlockMaterial } from "@/features/vault/protocol";
 import {
+  startVaultForDashboard,
   takeEarlyUnlockMaterial,
   takeEarlyVaultWorker,
-  VAULT_EARLY_START_SCRIPT,
+  vaultEarlyStartScript,
 } from "@/features/vault/vault-early-start";
 import { VAULT_RESUME_STORAGE_KEY } from "@/features/vault/vault-session";
 import { VAULT_WORKER_URL } from "@/generated/worker-assets";
@@ -18,8 +20,17 @@ function fakeWorker() {
   return { terminate: vi.fn() } as unknown as Worker;
 }
 
+const MATERIAL = {
+  formatVersion: 1,
+  vaultVersion: 3,
+  kdf: { salt: "</script><script>alert(1)</script>" },
+} as unknown as VaultUnlockMaterial;
+
 /** Runs the inline script in a stand-in for the browser's globals. */
-function runScript(stored: string | null) {
+function runScript(
+  stored: string | null,
+  material: VaultUnlockMaterial | null = null,
+) {
   const workers: Array<{ url: string; options: unknown }> = [];
   const fetched: string[] = [];
   const window: { __aeralythVaultEarlyStart?: Start } = {};
@@ -40,7 +51,7 @@ function runScript(stored: string | null) {
     "localStorage",
     "Worker",
     "fetch",
-    VAULT_EARLY_START_SCRIPT,
+    vaultEarlyStartScript(material),
   )(window, storage, storage, FakeWorker, fetch);
   return { window, workers, fetched };
 }
@@ -52,17 +63,33 @@ afterEach(() => {
 
 describe("the inline early-start script", () => {
   it("does nothing in a browser that holds no resume marker", () => {
-    const { window, workers, fetched } = runScript(null);
+    for (const material of [null, MATERIAL]) {
+      const { window, workers, fetched } = runScript(null, material);
 
-    expect(window.__aeralythVaultEarlyStart).toBeUndefined();
-    expect(workers).toEqual([]);
+      expect(window.__aeralythVaultEarlyStart).toBeUndefined();
+      expect(workers).toEqual([]);
+      expect(fetched).toEqual([]);
+    }
+  });
+
+  it("uses the material the page carries instead of asking for it", async () => {
+    const { window, workers, fetched } = runScript("marker", MATERIAL);
+
     expect(fetched).toEqual([]);
+    expect(workers).toHaveLength(1);
+    page(window.__aeralythVaultEarlyStart);
+    expect(await takeEarlyUnlockMaterial()).toEqual(MATERIAL);
+    expect(await takeEarlyUnlockMaterial()).toBeNull();
+  });
+
+  it("cannot be ended by the material it carries", () => {
+    expect(vaultEarlyStartScript(MATERIAL)).not.toContain("<");
   });
 
   it("starts the worker and the material request when a marker exists", () => {
     const { window, workers, fetched } = runScript("marker");
 
-    expect(VAULT_EARLY_START_SCRIPT).toContain(VAULT_RESUME_STORAGE_KEY);
+    expect(vaultEarlyStartScript(null)).toContain(VAULT_RESUME_STORAGE_KEY);
     expect(fetched).toEqual(["/api/vault/unlock-material"]);
     // The same URL, type and name the vault client would use itself.
     expect(workers).toEqual([
@@ -73,6 +100,52 @@ describe("the inline early-start script", () => {
     ]);
     expect(window.__aeralythVaultEarlyStart?.worker).toBeDefined();
     expect(window.__aeralythVaultEarlyStart?.material).toBeInstanceOf(Promise);
+  });
+});
+
+describe("startVaultForDashboard", () => {
+  function signInPage() {
+    const worker = { terminate: vi.fn(), addEventListener: vi.fn() };
+    const started: unknown[] = [];
+    vi.stubGlobal("window", {});
+    vi.stubGlobal(
+      "Worker",
+      class {
+        constructor(url: string, options: unknown) {
+          started.push({ url, options });
+          // biome-ignore lint/correctness/noConstructorReturn: The test needs to hold the instance.
+          return worker;
+        }
+      },
+    );
+    return { worker, started };
+  }
+
+  it("leaves the dashboard a worker and the material", async () => {
+    const { worker, started } = signInPage();
+    const discard = startVaultForDashboard(MATERIAL);
+
+    expect(started).toEqual([
+      {
+        url: VAULT_WORKER_URL,
+        options: { type: "module", name: "aeralyth-vault" },
+      },
+    ]);
+    expect(takeEarlyVaultWorker()).toBe(worker);
+    expect(await takeEarlyUnlockMaterial()).toBe(MATERIAL);
+
+    // Once the dashboard runs the worker, the sign-in page has no say in it.
+    discard();
+    expect(worker.terminate).not.toHaveBeenCalled();
+  });
+
+  it("takes both back when the sign-in does not complete", async () => {
+    const { worker } = signInPage();
+    startVaultForDashboard(MATERIAL)();
+
+    expect(worker.terminate).toHaveBeenCalled();
+    expect(takeEarlyVaultWorker()).toBeNull();
+    expect(await takeEarlyUnlockMaterial()).toBeNull();
   });
 });
 

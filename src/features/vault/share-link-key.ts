@@ -13,6 +13,9 @@ import {
 export const SHARE_LINK_KEY_BYTES = 32;
 export const SHARE_LINK_ACCESS_HEADER = "x-aeralyth-link-access";
 export const SHARE_LINK_PATH_PREFIX = "/l/";
+export const SHARE_LINK_ACCESS_SALT = "aeralyth/share-link/v1";
+/** Followed by the share ID. */
+export const SHARE_LINK_ACCESS_INFO_PREFIX = "aeralyth/share-link/access/v1/";
 
 const SHARE_ID_PATTERN = /^shr_[A-Za-z0-9_-]{4,92}$/u;
 const encoder = new TextEncoder();
@@ -39,9 +42,9 @@ export async function deriveShareLinkAccessToken(
       {
         name: "HKDF",
         hash: "SHA-256",
-        salt: asBufferSource(encoder.encode("aeralyth/share-link/v1")),
+        salt: asBufferSource(encoder.encode(SHARE_LINK_ACCESS_SALT)),
         info: asBufferSource(
-          encoder.encode(`aeralyth/share-link/access/v1/${shareId}`),
+          encoder.encode(`${SHARE_LINK_ACCESS_INFO_PREFIX}${shareId}`),
         ),
       },
       key,

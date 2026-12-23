@@ -391,9 +391,14 @@ export class VaultCryptoClient {
 
   async startDecryption(
     plan: VaultDownloadPlan,
+    { anyOrder = false }: { anyOrder?: boolean } = {},
   ): Promise<VaultDecryptionStart> {
     return expectResult(
-      await this.send({ type: "startDecryption", plan }),
+      await this.send({
+        type: "startDecryption",
+        plan,
+        ...(anyOrder ? { anyOrder } : {}),
+      }),
       "startDecryption",
     ).result;
   }

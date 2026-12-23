@@ -358,15 +358,47 @@ export function toBase64Url(value: ArrayBuffer | Uint8Array): string {
     .replace(/=+$/u, "");
 }
 
+const BASE64URL_VALUES = new Uint8Array(128).fill(0xff);
+for (const [value, character] of [
+  ..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+].entries()) {
+  BASE64URL_VALUES[character.charCodeAt(0)] = value;
+}
+
+// A listing decodes about ten of these per item, so it avoids the per-byte
+// callback of `Uint8Array.from(atob(value), …)`.
 export function fromBase64Url(value: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/u.test(value)) {
+  const { length } = value;
+  const output = new Uint8Array(Math.floor((length * 3) / 4));
+  let written = 0;
+  let pending = 0;
+  let codes = 0;
+  let values = 0;
+  for (let index = 0; index < length; index += 1) {
+    const code = value.charCodeAt(index);
+    const bits = BASE64URL_VALUES[code];
+    codes |= code;
+    values |= bits;
+    pending = (pending << 6) | bits;
+    if ((index & 3) === 3) {
+      output[written] = pending >>> 16;
+      output[written + 1] = pending >>> 8;
+      output[written + 2] = pending;
+      written += 3;
+      pending = 0;
+    }
+  }
+  const tail = length & 3;
+  if (tail === 1 || codes > 0x7f || values > 0x3f) {
     throw new Error("Invalid base64url value.");
   }
-  const padded =
-    value.replaceAll("-", "+").replaceAll("_", "/") +
-    "=".repeat((4 - (value.length % 4)) % 4);
-  const binary = atob(padded);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  if (tail === 2) {
+    output[written] = pending >>> 4;
+  } else if (tail === 3) {
+    output[written] = pending >>> 10;
+    output[written + 1] = pending >>> 2;
+  }
+  return output;
 }
 
 export function concatBytes(...values: Uint8Array[]): Uint8Array {
@@ -449,8 +481,10 @@ function encodeLengthPrefixed(value: Uint8Array): Uint8Array {
   return concatBytes(encodeUnsigned64(value.length), value);
 }
 
+const textEncoder = new TextEncoder();
+
 export function utf8(value: string): Uint8Array {
-  return new TextEncoder().encode(value);
+  return textEncoder.encode(value);
 }
 
 export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {

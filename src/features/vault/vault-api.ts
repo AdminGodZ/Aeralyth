@@ -15,6 +15,7 @@ import type {
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
 import { fromBase64Url, toArrayBuffer } from "@/features/vault/protocol";
+import { sendWithProgress } from "@/features/vault/send-with-progress";
 import {
   encodeCreateShareLinkPublication,
   encodeCreateSharePublication,
@@ -192,6 +193,7 @@ const vaultPublishSlots = new WeightedSemaphore(2);
 // retries against it.
 export const VAULT_UPLOAD_CONTROL_REQUESTS = 3;
 const VAULT_UPLOAD_CONTROL_ATTEMPTS = 6;
+const VAULT_UPLOAD_UNREACHABLE_DELAYS_MS = [0, 500, 1_500, 4_000];
 const vaultUploadControlSlots = new WeightedSemaphore(
   VAULT_UPLOAD_CONTROL_REQUESTS,
 );
@@ -277,6 +279,27 @@ function waitForVaultCapacity(
     };
     signal?.addEventListener("abort", abort, { once: true });
   });
+}
+
+/**
+ * Repeats an upload request that got no answer, so a brief loss of connection
+ * does not end the whole upload. Only for requests the API answers the same
+ * way when an earlier attempt already went through.
+ */
+async function repeatWhenUnreachable<T>(
+  request: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (const delay of VAULT_UPLOAD_UNREACHABLE_DELAYS_MS) {
+    try {
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      return await request();
+    } catch (error) {
+      if (signal?.aborted || error instanceof VaultApiError) throw error;
+    }
+    if (delay > 0) await waitForVaultCapacity(delay, signal);
+  }
+  return request();
 }
 
 export function getVaultStatus(signal?: AbortSignal): Promise<VaultStatus> {
@@ -567,7 +590,11 @@ export function initVaultUpload(
   signal?: AbortSignal,
 ): Promise<VaultUploadPlan> {
   return runVaultUploadControl(
-    () => vaultMutation("/api/vault/uploads", csrfToken, payload, signal),
+    () =>
+      repeatWhenUnreachable(
+        () => vaultMutation("/api/vault/uploads", csrfToken, payload, signal),
+        signal,
+      ),
     signal,
   );
 }
@@ -587,10 +614,14 @@ export function getVaultContentUrl(
 ): Promise<VaultUploadUrl> {
   return runVaultUploadControl(
     () =>
-      vaultMutation(
-        `/api/vault/uploads/${encodeURIComponent(uploadId)}/content-url`,
-        csrfToken,
-        { checksumSha256 },
+      repeatWhenUnreachable(
+        () =>
+          vaultMutation(
+            `/api/vault/uploads/${encodeURIComponent(uploadId)}/content-url`,
+            csrfToken,
+            { checksumSha256 },
+            signal,
+          ),
         signal,
       ),
     signal,
@@ -606,10 +637,14 @@ export function getVaultPartUrl(
 ): Promise<VaultUploadUrl> {
   return runVaultUploadControl(
     () =>
-      vaultMutation(
-        `/api/vault/uploads/${encodeURIComponent(uploadId)}/parts/${partNumber}`,
-        csrfToken,
-        { checksumSha256 },
+      repeatWhenUnreachable(
+        () =>
+          vaultMutation(
+            `/api/vault/uploads/${encodeURIComponent(uploadId)}/parts/${partNumber}`,
+            csrfToken,
+            { checksumSha256 },
+            signal,
+          ),
         signal,
       ),
     signal,
@@ -624,10 +659,14 @@ export function getVaultPartUrls(
 ): Promise<{ parts: VaultPartUploadUrl[] }> {
   return runVaultUploadControl(
     () =>
-      vaultMutation(
-        `/api/vault/uploads/${encodeURIComponent(uploadId)}/parts`,
-        csrfToken,
-        { parts },
+      repeatWhenUnreachable(
+        () =>
+          vaultMutation(
+            `/api/vault/uploads/${encodeURIComponent(uploadId)}/parts`,
+            csrfToken,
+            { parts },
+            signal,
+          ),
         signal,
       ),
     signal,
@@ -644,10 +683,14 @@ export function publishVaultUpload(
   const payload = encodeNodePublication(parts, record);
   return runVaultUploadControl(
     () =>
-      vaultBinaryMutation(
-        `/api/vault/uploads/${encodeURIComponent(uploadId)}/publish`,
-        csrfToken,
-        payload,
+      repeatWhenUnreachable(
+        () =>
+          vaultBinaryMutation(
+            `/api/vault/uploads/${encodeURIComponent(uploadId)}/publish`,
+            csrfToken,
+            payload,
+            signal,
+          ),
         signal,
       ),
     signal,
@@ -717,23 +760,24 @@ export function publishVaultInlineUploads(
   csrfToken: string,
   uploads: InlineUploadEntry[],
   signal?: AbortSignal,
+  onSent?: (sentBytes: number) => void,
 ): Promise<{ results: VaultInlineUploadResult[] }> {
   const payload = encodeInlineUploadBatch(uploads);
-  const request = () =>
-    vaultBinaryMutation<{ results: VaultInlineUploadResult[] }>(
-      "/api/vault/uploads/inline",
-      csrfToken,
-      payload,
-      signal,
-    );
-  return runVaultUploadControl(async () => {
-    try {
-      return await request();
-    } catch (error) {
-      if (signal?.aborted || error instanceof VaultApiError) throw error;
-      return request();
-    }
-  }, signal);
+  return runVaultUploadControl(
+    () =>
+      repeatWhenUnreachable(
+        () =>
+          vaultBinaryMutation(
+            "/api/vault/uploads/inline",
+            csrfToken,
+            payload,
+            signal,
+            onSent,
+          ),
+        signal,
+      ),
+    signal,
+  );
 }
 
 export async function publishVaultFoldersBatch(
@@ -743,24 +787,17 @@ export async function publishVaultFoldersBatch(
 ): Promise<{ folders: VaultPublishResponse[] }> {
   const payload = encodeFolderBatchPublication(records);
   return runVaultUploadControl(
-    async () => {
-      try {
-        return await vaultBinaryMutation(
-          "/api/vault/folders/batch",
-          csrfToken,
-          payload,
-          signal,
-        );
-      } catch (error) {
-        if (signal?.aborted || error instanceof VaultApiError) throw error;
-        return vaultBinaryMutation(
-          "/api/vault/folders/batch",
-          csrfToken,
-          payload,
-          signal,
-        );
-      }
-    },
+    () =>
+      repeatWhenUnreachable(
+        () =>
+          vaultBinaryMutation(
+            "/api/vault/folders/batch",
+            csrfToken,
+            payload,
+            signal,
+          ),
+        signal,
+      ),
     signal,
     vaultRecursiveOperationSlots,
   );
@@ -1284,16 +1321,19 @@ async function vaultBinaryMutation<T>(
   csrfToken: string,
   payload: Uint8Array,
   signal?: AbortSignal,
+  onSent?: (sentBytes: number) => void,
 ): Promise<T> {
-  return vaultRequest(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": VAULT_PUBLICATION_CONTENT_TYPE,
-      "X-CSRF-Token": csrfToken,
-    },
-    body: toArrayBuffer(payload),
-    signal,
-  });
+  const headers = {
+    "Content-Type": VAULT_PUBLICATION_CONTENT_TYPE,
+    "X-CSRF-Token": csrfToken,
+  };
+  const body = toArrayBuffer(payload);
+  // Only XMLHttpRequest reports how much of a request body has left.
+  return onSent && typeof XMLHttpRequest !== "undefined"
+    ? readVaultResponse(
+        await sendWithProgress({ url, headers, body, signal, onSent }),
+      )
+    : vaultRequest(url, { method: "POST", headers, body, signal });
 }
 
 async function vaultRequest<T>(
@@ -1306,6 +1346,13 @@ async function vaultRequest<T>(
     credentials: "same-origin",
     ...init,
   });
+  return readVaultResponse(response, allowEmpty);
+}
+
+async function readVaultResponse<T>(
+  response: Response,
+  allowEmpty = false,
+): Promise<T> {
   if (!response.ok) {
     const message = (await response.text()).trim();
     throw new VaultApiError(

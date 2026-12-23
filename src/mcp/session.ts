@@ -1,14 +1,19 @@
 import { ONE_PASSWORD_AUTH_VERSION } from "@/features/auth/account-password";
 import { getAccountAuthInfo, loginAccount } from "@/features/auth/auth-api";
-import type {
-  VaultDownloadPlan,
-  VaultManifest,
-  VaultMetadataPlan,
-  VaultMetadataReference,
+import { WeightedSemaphore } from "@/features/vault/bounded-async";
+import { BoundedLruCache } from "@/features/vault/bounded-lru-cache";
+import {
+  toBase64Url,
+  type VaultDownloadPlan,
+  type VaultManifest,
+  type VaultMetadataPlan,
+  type VaultMetadataReference,
 } from "@/features/vault/protocol";
 import {
   getUnlockMaterial,
   getVaultDownloadPlan,
+  getVaultDownloadPlans,
+  MAX_VAULT_DOWNLOAD_PLAN_BATCH,
   VaultApiError,
 } from "@/features/vault/vault-api";
 import {
@@ -18,6 +23,13 @@ import {
 } from "@/features/vault/vault-client";
 import { VaultMetadataResolver } from "@/features/vault/vault-metadata-resolver";
 import type { CurrentUser, FileEntry, FolderBreadcrumb } from "@/lib/api";
+import {
+  CallScope,
+  type FolderPage,
+  FolderReading,
+  MAX_FOLDER_ENTRIES,
+} from "@/mcp/call-scope";
+import { ContentCache } from "@/mcp/content-cache";
 
 /** A file or folder as the tools present it, with its decrypted name. */
 export type VaultEntry = {
@@ -44,6 +56,8 @@ export type VaultEntry = {
     version: number;
     hash: string;
     generationId: string;
+    /** Known when the listing delivered this record's plan along with it. */
+    generationNumber?: number;
   } | null;
 };
 
@@ -66,13 +80,22 @@ export type SessionConfig = {
   log(message: string): void;
 };
 
-export type Connection = {
+type SignedIn = {
   client: VaultCryptoClient;
   csrfToken: string;
   username: string;
   user: CurrentUser;
   signedInAt: number;
 };
+
+/** The session as one tool call uses it. */
+export type Connection = SignedIn & {
+  /** What this call has already read from the server. */
+  scope: CallScope;
+};
+
+/** Where a name was last seen: which id to ask for early, never an answer. */
+export type EntryHint = { id: string; type: "file" | "folder" };
 
 type FilesPage = {
   entries: FileEntry[];
@@ -88,13 +111,38 @@ const DEFAULT_MAX_ENTRIES = 2_000;
 // Sessions signed in with "remember" last 30 days; sign in again well before.
 const SESSION_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const API_RETRY_ATTEMPTS = 4;
+// The API admits sixteen listings per account and works on two at a time. This
+// leaves room for the browser.
+const LISTING_REQUESTS = 6;
+const REMEMBERED_NAMES = 20_000;
+const REMEMBERED_PAGED_FOLDERS = 200;
 
 export class AeralythSession {
   private readonly resolver = new VaultMetadataResolver();
   private readonly nodeOpenFlights = new Map<string, Promise<VaultManifest>>();
+  private readonly listingRequests = new WeightedSemaphore(LISTING_REQUESTS);
+  /** Listings under way for calls that only read. */
+  private readonly sharedReadings = new Map<
+    string | null,
+    { reading: FolderReading; changes: number }
+  >();
+  /** Verified manifests by record, so an unchanged name is decrypted once. */
+  private readonly manifests = new BoundedLruCache<
+    string,
+    { manifest: VaultManifest; generationId: string }
+  >(REMEMBERED_NAMES);
+  private readonly hints = new BoundedLruCache<string, EntryHint>(
+    REMEMBERED_NAMES,
+  );
+  private readonly pageCursors = new BoundedLruCache<string, string[]>(
+    REMEMBERED_PAGED_FOLDERS,
+  );
+  readonly contents = new ContentCache();
+  /** Counts what this process sent that may have changed the vault. */
+  private changes = 0;
   private client: VaultCryptoClient | null = null;
-  private connection: Connection | null = null;
-  private connecting: Promise<Connection> | null = null;
+  private connection: SignedIn | null = null;
+  private connecting: Promise<SignedIn> | null = null;
   private unlocked = false;
   private sessionExpired = false;
   private passwordOverride: string | null = null;
@@ -135,8 +183,13 @@ export class AeralythSession {
     }
   }
 
+  /** Called around every API request that may change the vault. */
+  noteApiChange(): void {
+    this.changes += 1;
+  }
+
   /** Signs in and unlocks the vault once; later calls reuse the session. */
-  async connect(): Promise<Connection> {
+  async connect(): Promise<SignedIn> {
     const current = this.connection;
     if (
       current &&
@@ -155,15 +208,21 @@ export class AeralythSession {
   /**
    * Runs one operation against a ready session. Reads are repeated once when
    * the API session ran out underneath them; writes report it instead, since
-   * part of the write may already have landed.
+   * part of the write may already have landed. A repeatable operation that
+   * still changes something says so with `readOnly: false`.
    */
   async run<T>(
     operation: (connection: Connection) => Promise<T>,
-    { repeatable }: { repeatable: boolean },
+    {
+      repeatable,
+      readOnly = repeatable,
+    }: { repeatable: boolean; readOnly?: boolean },
   ): Promise<T> {
-    const connection = await this.connect();
+    const attempt = (signedIn: SignedIn) =>
+      operation({ ...signedIn, scope: new CallScope(readOnly) });
+    const signedIn = await this.connect();
     try {
-      return await operation(connection);
+      return await attempt(signedIn);
     } catch (failure) {
       const expired =
         failure instanceof VaultApiError && failure.status === 401;
@@ -174,7 +233,7 @@ export class AeralythSession {
           "The Aeralyth session expired during this change, so it may be incomplete. Check the folder, then retry what is missing.",
         );
       }
-      return operation(await this.connect());
+      return attempt(await this.connect());
     }
   }
 
@@ -183,6 +242,7 @@ export class AeralythSession {
     this.client = null;
     this.connection = null;
     this.unlocked = false;
+    this.forgetMetadata();
     await client?.close().catch(() => undefined);
   }
 
@@ -194,14 +254,14 @@ export class AeralythSession {
       this.client = null;
       this.connection = null;
       this.unlocked = false;
-      this.resolver.clear();
+      this.forgetMetadata();
       this.nodeOpenFlights.clear();
     }, this.config.startWorker);
     this.client = client;
     return client;
   }
 
-  private async establish(): Promise<Connection> {
+  private async establish(): Promise<SignedIn> {
     const client = this.getClient();
     const password = await this.password();
     const username = this.config.username.trim();
@@ -284,6 +344,7 @@ export class AeralythSession {
         recordHash: nodePlan.recordHash,
         manifest,
       });
+      this.rememberManifest(nodeId, nodePlan.recordHash, manifest);
       return manifest;
     })();
     this.nodeOpenFlights.set(key, operation);
@@ -311,62 +372,228 @@ export class AeralythSession {
       maxEntries?: number;
     },
   ): Promise<FolderListing> {
-    const entries: VaultEntry[] = [];
-    let cursor: string | null = null;
-    let path: string | null = null;
-    let truncated = false;
-    do {
-      const search = new URLSearchParams({
-        view,
-        limit: String(PAGE_SIZE),
-        ...(folderId ? { folder: folderId } : {}),
-        ...(cursor ? { cursor } : {}),
-        ...(view === "files" || view === "shared"
-          ? { includePlans: "true" }
-          : {}),
-      });
-      // Each cursor comes from the page before it.
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop
-      const page = await apiJson<FilesPage>(`/api/files?${search}`, signal);
-      const names = await this.decryptNames(
-        connection,
-        [
-          ...page.entries.flatMap((entry) => {
-            const reference = entryReference(entry);
-            return reference ? [reference] : [];
-          }),
-          ...(path === null ? breadcrumbReferences(page.breadcrumbs) : []),
-        ],
-        page.metadataPlans,
-        signal,
+    const reading = this.readFolder(connection, folderId, view, signal);
+    const contents = await reading.read(maxEntries);
+    signal?.throwIfAborted();
+    return { folderId, ...contents };
+  }
+
+  /** Requests a folder's listing ahead of the step that will need it. */
+  prefetch(
+    connection: Connection,
+    folderId: string | null,
+    signal?: AbortSignal,
+    maxEntries = MAX_FOLDER_ENTRIES,
+  ): void {
+    this.readFolder(connection, folderId, "files", signal)
+      .read(maxEntries)
+      .catch(() => undefined);
+  }
+
+  /** The id a name had when its folder was last listed. */
+  hint(parentId: string | null, name: string): EntryHint | undefined {
+    return this.hints.get(hintKey(parentId, name));
+  }
+
+  forgetHint(parentId: string | null, name: string): void {
+    this.hints.delete(hintKey(parentId, name));
+  }
+
+  /**
+   * The listing this call already has, or another reading call's that is
+   * still under way, or a new one. A call that changes something only ever
+   * uses listings requested after it began.
+   */
+  private readFolder(
+    connection: Connection,
+    folderId: string | null,
+    view: ListView,
+    signal: AbortSignal | undefined,
+  ): FolderReading {
+    if (view !== "files") {
+      const reading = new FolderReading((cursor, pageSignal) =>
+        this.requestPage(connection, folderId, view, cursor, pageSignal),
       );
-      if (path === null && (view === "files" || view === "shared")) {
-        path = `/${page.breadcrumbs
-          .map((crumb) => nameOf(crumb.id, crumb.name, names))
-          .join("/")}`;
-      }
-      for (const entry of page.entries) {
-        if (entries.length >= maxEntries) {
-          truncated = true;
-          break;
+      reading.follow(signal);
+      return reading;
+    }
+    const { scope } = connection;
+    const held = scope.reading(folderId, this.changes);
+    if (held) return held;
+    const shared = scope.readOnly ? this.sharedReadings.get(folderId) : null;
+    if (shared?.changes === this.changes && shared.reading.inFlight) {
+      shared.reading.follow(signal);
+      scope.holdReading(folderId, shared.reading, shared.changes);
+      return shared.reading;
+    }
+    const reading: FolderReading = new FolderReading(
+      (cursor, pageSignal) =>
+        this.requestPage(connection, folderId, view, cursor, pageSignal),
+      this.pageCursors.get(folderId ?? ""),
+      () => {
+        if (this.sharedReadings.get(folderId)?.reading === reading) {
+          this.sharedReadings.delete(folderId);
         }
-        entries.push(toVaultEntry(entry, names.get(entry.id)));
-      }
-      cursor = page.hasMore ? page.nextCursor : null;
-      if (page.hasMore && !cursor) {
-        throw new Error("The folder listing could not be continued.");
-      }
-      if (cursor && entries.length >= maxEntries) {
-        truncated = true;
-        cursor = null;
-      }
-    } while (cursor);
-    entries.sort(
-      (left, right) =>
-        Number(right.type === "folder") - Number(left.type === "folder") ||
-        left.name.localeCompare(right.name, "en", { numeric: true }),
+      },
     );
-    return { folderId, path, entries, truncated };
+    reading.follow(signal);
+    scope.holdReading(folderId, reading, this.changes);
+    if (scope.readOnly) {
+      this.sharedReadings.set(folderId, { reading, changes: this.changes });
+    }
+    return reading;
+  }
+
+  private async requestPage(
+    connection: Connection,
+    folderId: string | null,
+    view: ListView,
+    cursor: string | null,
+    signal: AbortSignal,
+  ): Promise<FolderPage> {
+    const withPlans = view === "files" || view === "shared";
+    const search = new URLSearchParams({
+      view,
+      limit: String(PAGE_SIZE),
+      ...(folderId ? { folder: folderId } : {}),
+      ...(cursor ? { cursor } : {}),
+      ...(withPlans ? { includePlans: "true" } : {}),
+    });
+    const release = await this.listingRequests.acquire(1, signal);
+    let page: FilesPage;
+    try {
+      page = await apiJson<FilesPage>(`/api/files?${search}`, signal);
+    } finally {
+      release();
+    }
+    const nextCursor = page.hasMore ? page.nextCursor : null;
+    if (page.hasMore && !nextCursor) {
+      throw new Error("The folder listing could not be continued.");
+    }
+    if (view === "files") this.rememberCursor(folderId, cursor, nextCursor);
+    const names = await this.decryptNames(
+      connection,
+      [
+        ...page.entries.flatMap((entry) => {
+          const reference = entryReference(entry);
+          return reference ? [reference] : [];
+        }),
+        ...(cursor === null ? breadcrumbReferences(page.breadcrumbs) : []),
+      ],
+      page.metadataPlans,
+      signal,
+    );
+    const plans = new Map(
+      page.metadataPlans?.map((plan) => [plan.nodeId, plan]),
+    );
+    const entries = page.entries.map((entry) =>
+      toVaultEntry(entry, names.get(entry.id), plans.get(entry.id)),
+    );
+    if (view === "files") this.rememberHints(folderId, entries);
+    return {
+      entries,
+      path:
+        withPlans && cursor === null
+          ? `/${page.breadcrumbs
+              .map((crumb) => nameOf(crumb.id, crumb.name, names))
+              .join("/")}`
+          : null,
+      nextCursor,
+    };
+  }
+
+  private rememberHints(parentId: string | null, entries: VaultEntry[]): void {
+    for (const entry of entries) {
+      if (entry.unreadable) continue;
+      this.hints.set(hintKey(parentId, entry.name), {
+        id: entry.id,
+        type: entry.type,
+      });
+    }
+  }
+
+  /** Keeps the page boundaries of folders longer than one page. */
+  private rememberCursor(
+    folderId: string | null,
+    cursor: string | null,
+    nextCursor: string | null,
+  ): void {
+    const key = folderId ?? "";
+    const known = this.pageCursors.get(key) ?? [];
+    const index = cursor === null ? 0 : known.indexOf(cursor) + 1;
+    if (cursor !== null && index === 0) return;
+    if (known[index] === (nextCursor ?? undefined)) return;
+    this.pageCursors.set(key, [
+      ...known.slice(0, index),
+      ...(nextCursor === null ? [] : [nextCursor]),
+    ]);
+  }
+
+  private rememberManifest(
+    nodeId: string,
+    recordHash: string,
+    manifest: VaultManifest,
+  ): void {
+    this.manifests.set(`${nodeId}:${recordHash}`, {
+      manifest,
+      generationId: toBase64Url(manifest.generationId),
+    });
+  }
+
+  /** A node's current plan, requested once per call. */
+  plan(
+    connection: Connection,
+    nodeId: string,
+    signal?: AbortSignal,
+  ): Promise<VaultDownloadPlan> {
+    return connection.scope.plan(nodeId, this.changes, () =>
+      getVaultDownloadPlan(nodeId, signal),
+    );
+  }
+
+  /** Requests many plans in batches, for `plan` calls that follow at once. */
+  requestPlans(
+    connection: Connection,
+    nodeIds: string[],
+    signal?: AbortSignal,
+  ): void {
+    const unique = [...new Set(nodeIds)];
+    const size = MAX_VAULT_DOWNLOAD_PLAN_BATCH;
+    for (let offset = 0; offset < unique.length; offset += size) {
+      const ids = unique.slice(offset, offset + size);
+      const batch = getVaultDownloadPlans(connection.csrfToken, ids, signal);
+      for (const [index, id] of ids.entries()) {
+        connection.scope
+          .plan(id, this.changes, async () => {
+            const result = (await batch)[index];
+            if (result instanceof VaultApiError) throw result;
+            return result;
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  /** The current plans of up to 100 nodes; ones it cannot read are left out. */
+  async plans(
+    connection: Connection,
+    nodeIds: string[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, VaultDownloadPlan>> {
+    const results =
+      nodeIds.length <= 2
+        ? await Promise.all(
+            nodeIds.map((id) =>
+              this.plan(connection, id, signal).catch(() => null),
+            ),
+          )
+        : await getVaultDownloadPlans(connection.csrfToken, nodeIds, signal);
+    signal?.throwIfAborted();
+    return new Map(
+      results.flatMap((plan) =>
+        plan && !(plan instanceof VaultApiError) ? [[plan.nodeId, plan]] : [],
+      ),
+    );
   }
 
   /** Describes one node by id, with its decrypted manifest. */
@@ -375,13 +602,17 @@ export class AeralythSession {
     nodeId: string,
     signal?: AbortSignal,
   ): Promise<{ plan: VaultDownloadPlan; manifest: VaultManifest }> {
-    const plan = await getVaultDownloadPlan(nodeId, signal);
+    const plan = await this.plan(connection, nodeId, signal);
     const manifest = await this.openNode(connection, nodeId, plan, signal);
     return { plan, manifest };
   }
 
   forgetMetadata(): void {
     this.resolver.clear();
+    this.manifests.clear();
+    this.hints.clear();
+    this.pageCursors.clear();
+    this.contents.clear();
   }
 
   private async decryptNames(
@@ -391,9 +622,17 @@ export class AeralythSession {
     signal?: AbortSignal,
   ): Promise<Map<string, VaultManifest | string>> {
     const names = new Map<string, VaultManifest | string>();
-    if (references.length === 0) return names;
+    const unknown = references.filter((reference) => {
+      const known = this.manifests.get(
+        `${reference.nodeId}:${reference.recordHash}`,
+      );
+      if (known?.generationId !== reference.generationId) return true;
+      names.set(reference.nodeId, known.manifest);
+      return false;
+    });
+    if (unknown.length === 0) return names;
     const results = await this.resolver.resolve(
-      references,
+      unknown,
       {
         csrfToken: connection.csrfToken,
         client: connection.client,
@@ -403,10 +642,14 @@ export class AeralythSession {
       { signal, ...(plans ? { plans } : {}) },
     );
     for (const result of results) {
-      names.set(
-        result.nodeId,
-        result.status === "ready" ? result.manifest : result.error,
-      );
+      if (result.status === "ready") {
+        this.rememberManifest(
+          result.nodeId,
+          result.recordHash,
+          result.manifest,
+        );
+        names.set(result.nodeId, result.manifest);
+      } else names.set(result.nodeId, result.error);
     }
     return names;
   }
@@ -470,6 +713,7 @@ function nameOf(
 function toVaultEntry(
   entry: FileEntry,
   resolved: VaultManifest | string | undefined,
+  plan: VaultMetadataPlan | undefined,
 ): VaultEntry {
   const manifest = resolved && typeof resolved !== "string" ? resolved : null;
   const encrypted = entry.e2eeState === "encrypted";
@@ -481,6 +725,10 @@ function toVaultEntry(
           version: entry.vaultRecordVersion,
           hash: entry.vaultRecordHash,
           generationId: entry.vaultGenerationId,
+          ...(plan?.recordHash === entry.vaultRecordHash &&
+          plan.recordVersion === entry.vaultRecordVersion
+            ? { generationNumber: plan.generationNumber }
+            : {}),
         }
       : null;
   return {
@@ -582,6 +830,10 @@ function requiredParentId(error: unknown): string | null {
   const separator = error.message.lastIndexOf(":");
   const parentId = separator >= 0 ? error.message.slice(separator + 1) : "";
   return parentId || null;
+}
+
+function hintKey(parentId: string | null, name: string): string {
+  return `${parentId ?? ""}/${name}`;
 }
 
 export function messageOf(failure: unknown): string {

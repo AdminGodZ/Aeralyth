@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   resolveFolderUploadConflicts,
-  UPLOAD_PATH_LOOKUP_CONCURRENCY,
   UPLOAD_TREE_REQUEST_CONCURRENCY,
   type UploadTreeEntry,
 } from "@/features/dashboard/folder-upload-conflicts";
@@ -107,20 +106,24 @@ describe("resolveFolderUploadConflicts", () => {
     ).rejects.toThrow("More than one existing item matches");
   });
 
-  it("serializes lookups for large existing folder trees", async () => {
-    const projectCount = UPLOAD_PATH_LOOKUP_CONCURRENCY * 3;
+  it("lists every existing folder once, a bounded number side by side", async () => {
+    const projectCount = UPLOAD_TREE_REQUEST_CONCURRENCY * 3;
     const projects = Array.from({ length: projectCount }, (_, index) =>
       entry(`project-${String(index)}`, `project-${String(index)}`, "folder"),
     );
     let activeLoads = 0;
     let maximumActiveLoads = 0;
+    const listed: Array<string | null> = [];
 
     const resolution = await resolveFolderUploadConflicts({
-      relativePaths: projects.map(
-        (_, index) => `project-${String(index)}/src/main.ts`,
-      ),
+      relativePaths: projects.flatMap((_, index) => [
+        `project-${String(index)}/src/main.ts`,
+        `project-${String(index)}/src/other.ts`,
+        `project-${String(index)}/README.md`,
+      ]),
       parentFolderId: null,
       loadChildren: async (parentId) => {
+        listed.push(parentId);
         activeLoads += 1;
         maximumActiveLoads = Math.max(maximumActiveLoads, activeLoads);
         await new Promise((resolve) => setTimeout(resolve, 1));
@@ -136,5 +139,58 @@ describe("resolveFolderUploadConflicts", () => {
 
     expect(resolution.existingFolders.size).toBe(projectCount * 2);
     expect(maximumActiveLoads).toBe(UPLOAD_TREE_REQUEST_CONCURRENCY);
+    expect(new Set(listed).size).toBe(listed.length);
+    expect(listed).toHaveLength(1 + projectCount * 2);
+  });
+
+  it("descends one branch while a sibling folder is still being listed", async () => {
+    let releaseSlow: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const listed: Array<string | null> = [];
+    const resolving = resolveFolderUploadConflicts({
+      relativePaths: ["slow/file.txt", "fast/deep/file.txt"],
+      parentFolderId: null,
+      loadChildren: async (parentId) => {
+        listed.push(parentId);
+        if (parentId === null) {
+          return [
+            entry("slow", "slow", "folder"),
+            entry("fast", "fast", "folder"),
+          ];
+        }
+        if (parentId === "slow") await slow;
+        return parentId === "fast" ? [entry("deep", "deep", "folder")] : [];
+      },
+    });
+
+    await vi.waitFor(() => expect(listed).toContain("deep"));
+    releaseSlow();
+    expect((await resolving).existingFolders.size).toBe(3);
+  });
+
+  it("stops listing further folders once a conflict decided the upload", async () => {
+    const projects = Array.from({ length: 40 }, (_, index) =>
+      entry(`project-${String(index)}`, `project-${String(index)}`, "folder"),
+    );
+    const loadChildren = vi.fn(async (parentId: string | null) => {
+      if (parentId === null) return projects;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return [entry(`src-${parentId}`, "src", "file")];
+    });
+
+    await expect(
+      resolveFolderUploadConflicts({
+        relativePaths: projects.map(({ name }) => `${name}/src/main.ts`),
+        parentFolderId: null,
+        loadChildren,
+      }),
+    ).rejects.toThrow("already exists as a different item type");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(loadChildren.mock.calls.length).toBeLessThanOrEqual(
+      1 + UPLOAD_TREE_REQUEST_CONCURRENCY * 2,
+    );
   });
 });

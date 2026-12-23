@@ -1,6 +1,7 @@
 use deadpool_postgres::GenericClient;
 
 use crate::db::execute_cached;
+use crate::pipeline::{Statement, statement};
 
 pub(crate) const TOUCH_ANCESTOR_COLLECTIONS_QUERY: &str = r#"
     INSERT INTO collection_timestamp_changes (owner_id, parent_id)
@@ -8,6 +9,16 @@ pub(crate) const TOUCH_ANCESTOR_COLLECTIONS_QUERY: &str = r#"
     WHERE id = $1 AND owner_id = $2 AND entry_type = 'folder' AND state = 'active'
     ON CONFLICT (transaction_id, owner_id, parent_id) DO NOTHING
 "#;
+
+/// `touch_ancestor_collections` for a parent, as one statement of a pipeline.
+pub(crate) fn ancestor_collections_touch<'a>(
+    parent_id: &'a str,
+    owner_id: &'a str,
+) -> Statement<'a> {
+    statement(TOUCH_ANCESTOR_COLLECTIONS_QUERY)
+        .bind(parent_id)
+        .bind(owner_id)
+}
 
 /// Durably queues cosmetic collection timestamps. Content revisions are fenced
 /// synchronously by the database without locking every common ancestor.
@@ -40,24 +51,13 @@ pub(crate) const TOUCH_ANCESTOR_COLLECTION_SET_QUERY: &str = r#"
 
 /// Queues the same timestamps as touching each parent in turn within one
 /// transaction, whose queue rows are already unique per parent.
-pub(crate) async fn touch_ancestor_collection_set<Client>(
-    client: &Client,
-    parent_ids: &[String],
-    owner_id: &str,
-) -> Result<(), tokio_postgres::Error>
-where
-    Client: GenericClient,
-{
-    if parent_ids.is_empty() {
-        return Ok(());
-    }
-    execute_cached(
-        client,
-        TOUCH_ANCESTOR_COLLECTION_SET_QUERY,
-        &[&parent_ids, &owner_id],
-    )
-    .await?;
-    Ok(())
+pub(crate) fn ancestor_collection_set_touch<'a>(
+    parent_ids: &'a [String],
+    owner_id: &'a str,
+) -> Statement<'a> {
+    statement(TOUCH_ANCESTOR_COLLECTION_SET_QUERY)
+        .bind(parent_ids)
+        .bind(owner_id)
 }
 
 #[cfg(test)]

@@ -9,6 +9,9 @@ describe("ZIP compression policy", () => {
     ["movie.bin", "video/mp4"],
     ["encrypted.bin", "application/octet-stream"],
     ["font.woff2", "font/woff2"],
+    ["installer.dmg", "application/x-apple-diskimage"],
+    ["photo.cr3", null],
+    ["notes.pages", null],
   ])("stores known incompressible content: %s", (path, mimeType) => {
     expect(archiveCompressionLevel({ path, mimeType })).toBe(0);
   });

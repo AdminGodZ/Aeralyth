@@ -93,7 +93,14 @@ impl Config {
         let database_url = configured_database_url
             .unwrap_or_else(|| "postgres://aeralyth:aeralyth@127.0.0.1:5432/aeralyth".to_owned());
         let database_pool_max = env_usize("AERALYTH_DB_POOL_MAX", 8, 1, 32);
-        let database_pool_min = env_usize("AERALYTH_DB_POOL_MIN", 2, 0, database_pool_max);
+        // Opening the drive sends about five requests at once. Each connection
+        // kept open costs PostgreSQL about 7 MB.
+        let database_pool_min = env_usize(
+            "AERALYTH_DB_POOL_MIN",
+            4.min(database_pool_max),
+            0,
+            database_pool_max,
+        );
         let database_pool_queue_capacity = env_usize(
             "AERALYTH_DB_POOL_QUEUE_CAPACITY",
             database_pool_max.saturating_mul(8),
@@ -142,14 +149,17 @@ impl Config {
         );
         let recursive_operation_queue_capacity = env_usize(
             "AERALYTH_RECURSIVE_OPERATION_QUEUE_CAPACITY",
-            recursive_operation_concurrency.saturating_mul(4),
+            recursive_operation_concurrency.saturating_mul(8),
             recursive_operation_concurrency,
             128,
         );
         let recursive_operation_per_user_queue_capacity = env_usize(
             "AERALYTH_RECURSIVE_OPERATION_PER_USER_QUEUE_CAPACITY",
+            // Waiting requests hold no database connection. A folder upload or
+            // an MCP search lists six folders at once, and pages opened next
+            // to it must not be turned away.
             recursive_operation_per_user
-                .saturating_mul(4)
+                .saturating_mul(8)
                 .min(recursive_operation_queue_capacity),
             recursive_operation_per_user,
             recursive_operation_queue_capacity,

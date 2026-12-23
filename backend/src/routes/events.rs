@@ -297,7 +297,7 @@ async fn read_snapshot(
     cursor: Option<i64>,
 ) -> std::result::Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
     let row = db
-        .query_one(REPLAY_QUERY, &[&user_id, &cursor.unwrap_or(0)])
+        .query_one_idempotent(REPLAY_QUERY, &[&user_id, &cursor.unwrap_or(0)])
         .await?;
     let changes: Vec<Change> = serde_json::from_str(row.get::<_, &str>("changes"))?;
     Ok(Snapshot {

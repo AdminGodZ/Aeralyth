@@ -7,11 +7,15 @@ use std::sync::LazyLock;
 // recursive result: LIMIT must stop expansion at the identity budget. The
 // existing order_identities traversal validates depth, cycles and missing
 // parents, then restores request order before snapshotting.
+//
+// The subselect hides the array length from the planner. With it, the estimate
+// for the recursion grows with every requested id until reading all of
+// vault_node_heads looks cheaper than a few index lookups.
 const IDENTITY_QUERY: &str = r#"
     WITH RECURSIVE owned AS (
         SELECT f.id, f.parent_id, f.state, f.current_generation_number,
                h.record_version, h.record_hash
-        FROM unnest($1::text[]) AS requested(id)
+        FROM unnest((SELECT $1::text[])) AS requested(id)
         JOIN visible_files f ON f.id = requested.id
         JOIN vault_node_heads h ON h.node_id = f.id
         WHERE f.owner_id = $2 AND f.e2ee_state = 'encrypted'
@@ -26,6 +30,73 @@ const IDENTITY_QUERY: &str = r#"
           AND f.state IN ('active', 'trashed')
     )
     SELECT * FROM owned LIMIT $3
+"#;
+
+// Browsing nearly always asks for owned nodes that fit one page. This statement
+// answers exactly that case in one round trip and one snapshot: identities as in
+// IDENTITY_QUERY, sizes as in OWNED_SIZES_QUERY and the columns of
+// OWNED_METADATA_PLANS_QUERY. `budgeted` sizes the set before any wrapper array
+// is built, and a set over the node limit or page budget returns no rows.
+pub(super) const COMPLETE_OWNED_PAGE_QUERY: &str = r#"
+    WITH RECURSIVE owned AS (
+        SELECT f.id, f.parent_id, f.state, f.entry_type, f.current_generation_number,
+               f.current_generation_id, h.record_version, h.record_hash
+        FROM unnest((SELECT $1::text[])) AS requested(id)
+        JOIN visible_files f ON f.id = requested.id
+        JOIN vault_node_heads h ON h.node_id = f.id
+        WHERE f.owner_id = $2 AND f.e2ee_state = 'encrypted'
+          AND (f.state = 'active' OR ($4 AND f.state = 'trashed'))
+        UNION
+        SELECT f.id, f.parent_id, f.state, f.entry_type, f.current_generation_number,
+               f.current_generation_id, h.record_version, h.record_hash
+        FROM owned child
+        JOIN visible_files f ON f.id = child.parent_id
+        JOIN vault_node_heads h ON h.node_id = f.id
+        WHERE $4 AND f.owner_id = $2 AND f.e2ee_state = 'encrypted'
+          AND f.state IN ('active', 'trashed')
+    ), budgeted AS MATERIALIZED (
+        SELECT identities.*, record.*,
+               count(*) OVER () < $3
+                 AND 1024 + sum(record.raw_bytes * 2 + 16384) OVER () <= $5::bigint AS fits
+        FROM (SELECT * FROM owned LIMIT $3) AS identities
+        CROSS JOIN LATERAL (
+            SELECT r.bootstrap_cbor, r.bootstrap_signature, r.encrypted_manifest,
+                   r.signer_key_version, signer.ed25519_public_key,
+                   (octet_length(r.bootstrap_cbor)::bigint
+                    + octet_length(r.bootstrap_signature)
+                    + octet_length(r.encrypted_manifest)
+                    + COALESCE((SELECT sum(octet_length(w.canonical_cbor))
+                                FROM vault_wrappers w
+                                WHERE w.node_id = r.node_id
+                                  AND w.record_version = r.record_version), 0))::bigint AS raw_bytes
+            FROM vault_node_records r
+            JOIN vault_identity_keys signer
+              ON signer.user_id = r.owner_id AND signer.key_version = r.signer_key_version
+            WHERE r.node_id = identities.id AND r.record_version = identities.record_version
+            LIMIT 1
+        ) AS record
+    )
+    SELECT node.id, node.parent_id, node.state, node.entry_type,
+           node.current_generation_number, node.current_generation_id,
+           node.record_version, node.record_hash, node.raw_bytes,
+           node.signer_key_version, node.ed25519_public_key,
+           node.bootstrap_cbor, node.bootstrap_signature, node.encrypted_manifest,
+           ARRAY(SELECT w.canonical_cbor FROM vault_wrappers w
+                 WHERE w.node_id = node.id AND w.record_version = node.record_version
+                 ORDER BY w.wrapper_id) AS wrapper_cbors,
+           COALESCE(generation.ciphertext_length, 0)::bigint AS ciphertext_length,
+           COALESCE(generation.crypto_chunk_bytes, 4194304)::integer AS crypto_chunk_bytes,
+           COALESCE(generation.chunk_count, 0)::integer AS chunk_count,
+           generation.ciphertext_merkle_root
+    FROM budgeted AS node
+    LEFT JOIN LATERAL (
+        SELECT g.ciphertext_length, g.crypto_chunk_bytes, g.chunk_count, g.ciphertext_merkle_root
+        FROM vault_object_generations g
+        WHERE g.node_id = node.id AND g.generation_number = node.current_generation_number
+          AND g.status = 'published'
+        LIMIT 1
+    ) AS generation ON TRUE
+    WHERE node.fits
 "#;
 
 const OWNED_SIZES_QUERY: &str = r#"
@@ -222,14 +293,88 @@ fn select_page(identities: &[Identity], offset: usize, page_bytes: usize) -> Res
     Ok(end)
 }
 
+fn owned_identity(row: &tokio_postgres::Row, raw_bytes: usize) -> Identity {
+    Identity {
+        id: row.get("id"),
+        parent_id: row.get("parent_id"),
+        version: row.get("record_version"),
+        hash: row.get("record_hash"),
+        generation: row.get("current_generation_number"),
+        scope: row.get("state"),
+        raw_bytes,
+        shared: false,
+    }
+}
+
+/// Accepts COMPLETE_OWNED_PAGE_QUERY rows only when they are the entire answer:
+/// every requested node with its ancestors, all within one page. Anything else,
+/// such as a shared or missing node or a cycle, is left to the paged path, which
+/// alone decides how such a request fails.
+fn complete_owned_page(
+    rows: Vec<tokio_postgres::Row>,
+    user_id: &str,
+    body: &MetadataPlansRequest,
+    page_bytes: usize,
+) -> Option<Page> {
+    let share_preparation = body.purpose == MetadataPlanPurpose::SharePreparation;
+    let mut nodes = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let raw_bytes = usize::try_from(row.get::<_, i64>("raw_bytes")).ok()?;
+        let identity = owned_identity(row, raw_bytes);
+        nodes.insert(identity.id.clone(), identity);
+    }
+    let ordered = order_identities(&body.node_ids, &nodes, !share_preparation).ok()?;
+    if ordered.len() != rows.len()
+        || ordered.len() > MAX_METADATA_PLAN_EXPANDED_NODES
+        || select_page(&ordered, 0, page_bytes).ok()? != ordered.len()
+    {
+        return None;
+    }
+    let snapshot = snapshot(&ordered, user_id, share_preparation);
+    Some(Page {
+        owned_rows: rows,
+        shared_rows: Vec::new(),
+        order: ordered.into_iter().map(|node| node.id).collect(),
+        continuation: None,
+        snapshot,
+    })
+}
+
 /// Loads one bounded page. `page_bytes` caps the estimated response: the
 /// metadata-plans route allows a full response, listings embed a smaller page.
+/// `expect_owned` is false when the nodes cannot be the user's own, which skips
+/// the single-statement attempt; it never changes the result.
 pub(super) async fn load_page(
     state: &AppState,
     user: &SessionPrincipal,
     body: &MetadataPlansRequest,
     page_bytes: usize,
+    expect_owned: bool,
 ) -> Result<Page> {
+    if expect_owned && body.continuation.is_none() && body.snapshot.is_none() {
+        let limit = (MAX_METADATA_PLAN_EXPANDED_NODES + 1) as i64;
+        let include_ancestors = body.purpose != MetadataPlanPurpose::SharePreparation;
+        let byte_budget = page_bytes as i64;
+        let rows = state
+            .db
+            .query(
+                COMPLETE_OWNED_PAGE_QUERY,
+                &[
+                    &body.node_ids,
+                    &user.id,
+                    &limit,
+                    &include_ancestors,
+                    &byte_budget,
+                ],
+            )
+            .await
+            .map_err(crate::db::http_error)?;
+        if let Some(page) = complete_owned_page(rows, &user.id, body, page_bytes) {
+            // Decoding and encoding must not hold the database lease.
+            state.db.release_request_connection().await;
+            return Ok(page);
+        }
+    }
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
         .build_transaction()
@@ -272,20 +417,8 @@ pub(super) async fn load_transaction_page(
         ));
     }
     for row in rows {
-        let id: String = row.get("id");
-        nodes.insert(
-            id.clone(),
-            Identity {
-                id,
-                parent_id: row.get("parent_id"),
-                version: row.get("record_version"),
-                hash: row.get("record_hash"),
-                generation: row.get("current_generation_number"),
-                scope: row.get("state"),
-                raw_bytes: 0,
-                shared: false,
-            },
-        );
+        let identity = owned_identity(&row, 0);
+        nodes.insert(identity.id.clone(), identity);
     }
     if share_preparation && nodes.len() != body.node_ids.len() {
         return Err(conflict());
@@ -1013,6 +1146,157 @@ mod tests {
             .status_code(),
             actix_web::http::StatusCode::NOT_FOUND
         );
+        transaction.rollback().await.unwrap();
+    }
+
+    async fn single_statement_page(
+        transaction: &tokio_postgres::Transaction<'_>,
+        body: &MetadataPlansRequest,
+        page_bytes: usize,
+    ) -> Option<Page> {
+        let rows = transaction
+            .query(
+                COMPLETE_OWNED_PAGE_QUERY,
+                &[
+                    &body.node_ids,
+                    &"owner",
+                    &((MAX_METADATA_PLAN_EXPANDED_NODES + 1) as i64),
+                    &(body.purpose != MetadataPlanPurpose::SharePreparation),
+                    &(page_bytes as i64),
+                ],
+            )
+            .await
+            .unwrap();
+        complete_owned_page(rows, "owner", body, page_bytes)
+    }
+
+    fn encoded_owned_page(page: Page) -> serde_json::Value {
+        assert!(page.shared_rows.is_empty());
+        let plans = page
+            .owned_rows
+            .into_iter()
+            .map(|row| {
+                let wrappers = row.get("wrapper_cbors");
+                owned_metadata_plan_from_row(row, wrappers)
+            })
+            .collect();
+        let bytes = encode_page(plans, page.order, page.continuation, page.snapshot).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL DATABASE_URL"]
+    async fn single_statement_pages_answer_like_the_paged_path_or_not_at_all() {
+        let mut client = crate::db::test_client(&std::env::var("DATABASE_URL").unwrap()).await;
+        let transaction = client.transaction().await.unwrap();
+        fixture(&transaction).await;
+        transaction
+            .batch_execute(
+                r#"
+            INSERT INTO files(id,parent_id,state,entry_type,current_generation_number) VALUES
+                ('root',NULL,'active','folder',1),('inner','root','active','folder',1),
+                ('file_a','inner','active','file',3),('file_b','inner','active','file',1),
+                ('binned','inner','trashed','file',1),('orphan','gone','active','file',1),
+                ('loop_a','loop_b','active','folder',1),('loop_b','loop_a','active','folder',1),
+                ('recordless','root','active','file',1);
+            INSERT INTO files(id,owner_id) VALUES ('foreign','someone_else');
+            INSERT INTO files(id,e2ee_state) VALUES ('legacy','legacy');
+            INSERT INTO files(id,parent_id)
+                SELECT 'chain_'||c||'_'||d, CASE WHEN d>0 THEN 'chain_'||c||'_'||(d-1) END
+                FROM generate_series(1,6) c CROSS JOIN generate_series(0,99) d;
+            INSERT INTO vault_node_heads(node_id) SELECT id FROM files;
+            UPDATE vault_node_heads SET record_version = 2 WHERE node_id = 'file_a';
+            INSERT INTO vault_node_records(node_id,record_version,encrypted_manifest)
+                SELECT node_id,record_version,decode(repeat('ff',1024),'hex')
+                FROM vault_node_heads WHERE node_id <> 'recordless';
+            INSERT INTO vault_node_records(node_id,record_version) VALUES ('file_a',1);
+            INSERT INTO vault_wrappers(node_id,record_version,wrapper_id,canonical_cbor) VALUES
+                ('file_a',2,'\x02','\xbb'),('file_a',2,'\x01','\xaa'),('file_a',1,'\x03','\xcc');
+            INSERT INTO vault_object_generations VALUES
+                ('file_a',3,'published',4112,4194304,1,decode(repeat('0c',32),'hex')),
+                ('file_a',2,'published',99,4194304,9,decode(repeat('0d',32),'hex')),
+                ('file_b',1,'pending',77,4194304,7,decode(repeat('0e',32),'hex'));
+        "#,
+            )
+            .await
+            .unwrap();
+
+        let share_preparation = |ids: &[&str]| {
+            let mut body = request(ids.iter().map(|id| (*id).to_owned()).collect());
+            body.purpose = MetadataPlanPurpose::SharePreparation;
+            body
+        };
+        let listing = |ids: &[&str]| request(ids.iter().map(|id| (*id).to_owned()).collect());
+        for (body, order) in [
+            (
+                listing(&["file_b", "file_a", "binned", "inner"]),
+                vec!["root", "inner", "file_b", "file_a", "binned"],
+            ),
+            (listing(&["root"]), vec!["root"]),
+            (
+                share_preparation(&["file_a", "inner"]),
+                vec!["file_a", "inner"],
+            ),
+        ] {
+            let single =
+                single_statement_page(&transaction, &body, MAX_METADATA_PLAN_RESPONSE_BYTES)
+                    .await
+                    .expect("owned nodes within one page");
+            assert_eq!(single.order, order);
+            let paged = load_transaction_page(
+                &transaction,
+                "owner",
+                &body,
+                MAX_METADATA_PLAN_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert_eq!(encoded_owned_page(single), encoded_owned_page(paged));
+        }
+
+        // Every other request belongs to the paged path, which pages it, finds
+        // shared nodes or picks the error. One node alone never fits 16 KiB.
+        for (body, page_bytes) in [
+            (listing(&["file_a", "missing"]), None),
+            (listing(&["file_a", "foreign"]), None),
+            (listing(&["file_a", "legacy"]), None),
+            (listing(&["file_a", "recordless"]), None),
+            (listing(&["foreign"]), None),
+            (listing(&["orphan"]), None),
+            (listing(&["loop_a"]), None),
+            (share_preparation(&["file_a", "binned"]), None),
+            (listing(&["file_a"]), Some(16 * 1024)),
+            (listing(&["file_a"]), Some(48 * 1024)),
+            (
+                request((1..=6).map(|chain| format!("chain_{chain}_99")).collect()),
+                None,
+            ),
+        ] {
+            assert!(
+                single_statement_page(
+                    &transaction,
+                    &body,
+                    page_bytes.unwrap_or(MAX_METADATA_PLAN_RESPONSE_BYTES),
+                )
+                .await
+                .is_none(),
+                "{:?} must be left to the paged path",
+                body.node_ids
+            );
+        }
+        // Under every limit, the budget in SQL and the one in Rust agree.
+        for page_bytes in (16 * 1024..80 * 1024).step_by(1024) {
+            let body = listing(&["file_a"]);
+            let paged = load_transaction_page(&transaction, "owner", &body, page_bytes).await;
+            let complete = paged.is_ok_and(|page| page.continuation.is_none());
+            assert_eq!(
+                single_statement_page(&transaction, &body, page_bytes)
+                    .await
+                    .is_some(),
+                complete,
+                "at {page_bytes} bytes"
+            );
+        }
         transaction.rollback().await.unwrap();
     }
 

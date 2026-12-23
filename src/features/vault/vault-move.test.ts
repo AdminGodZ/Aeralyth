@@ -153,6 +153,34 @@ describe("moveVaultNode", () => {
     });
   });
 
+  it("uses plans read ahead for the first attempt only", async () => {
+    const ahead = {
+      plan: plan("ahead") as never,
+      destinationPlan: { nodeId: "fol_target" } as never,
+    };
+    api.publishVaultMove
+      .mockRejectedValueOnce(
+        new VaultApiError("node head changed; regenerate the record", 409),
+      )
+      .mockResolvedValueOnce(published());
+
+    await moveVaultNode(
+      dependencies,
+      "fol_node",
+      "fol_target",
+      undefined,
+      ahead,
+    );
+
+    expect(openNode.mock.calls).toEqual([
+      ["fol_node", ahead.plan, undefined],
+      ["fol_target", ahead.destinationPlan, undefined],
+      ["fol_node", plan("head"), undefined],
+      ["fol_target", undefined, undefined],
+    ]);
+    expect(api.getVaultDownloadPlan).toHaveBeenCalledOnce();
+  });
+
   it("queues a share directory sync inside a shared folder", async () => {
     api.publishVaultMove.mockResolvedValue(
       published({ shareSyncRequired: true }),

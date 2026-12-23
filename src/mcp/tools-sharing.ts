@@ -64,28 +64,29 @@ export function createSharingTools(
     id: string,
     signal: AbortSignal,
   ): Promise<string[]> => {
-    const lines: string[] = [];
-    try {
-      const { shares } = await sharing.listShares(connection, { id }, signal);
-      const people = shares.flatMap((share) => share.recipients);
-      lines.push(
-        people.length > 0
-          ? `Shared with: ${people.join(", ")}`
-          : "Shared with: nobody",
-      );
-    } catch {
-      // Items shared with this account belong to someone else.
-    }
-    try {
-      const { links } = await sharing.listLinks(connection, { id }, signal);
-      lines.push(
-        links.length > 0 ? `Links (${links.length}):` : "Links: none",
-        ...links.map((link) => `- ${formatLink(link)}`),
-      );
-    } catch {
-      // As above.
-    }
-    return lines;
+    // Items shared with this account belong to someone else, and neither
+    // question is answered for them.
+    const people = sharing.listShares(connection, { id }, signal).then(
+      ({ shares }) => {
+        const names = shares.flatMap((share) => share.recipients);
+        return [
+          names.length > 0
+            ? `Shared with: ${names.join(", ")}`
+            : "Shared with: nobody",
+        ];
+      },
+      () => [],
+    );
+    const links = sharing.listLinks(connection, { id }, signal).then(
+      (result) => [
+        result.links.length > 0
+          ? `Links (${result.links.length}):`
+          : "Links: none",
+        ...result.links.map((link) => `- ${formatLink(link)}`),
+      ],
+      () => [],
+    );
+    return [...(await people), ...(await links)];
   };
 
   return [

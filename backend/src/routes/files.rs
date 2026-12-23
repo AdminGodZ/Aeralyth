@@ -441,13 +441,12 @@ pub async fn list_files(
     // Metadata plans read the vault tree like the metadata-plans route, so a
     // listing that carries them is admitted as interactive browsing too.
     let include_plans = query.include_plans;
-    let _recursive_permit = if (query
+    let folder_id = query
         .folder
         .as_deref()
-        .is_some_and(|folder_id| !folder_id.trim().is_empty())
-        && matches!(view, "files" | "shared"))
-        || include_plans
-    {
+        .map(str::trim)
+        .filter(|folder_id| !folder_id.is_empty() && matches!(view, "files" | "shared"));
+    let _recursive_permit = if folder_id.is_some() || include_plans {
         Some(state.acquire_interactive_operation(&user.id).await?)
     } else {
         None
@@ -458,33 +457,39 @@ pub async fn list_files(
     {
         crate::auth::revalidate_principal(&state, &request).await?;
     }
-    let folder_context = match view {
-        "files" => resolve_owned_folder_context(&state, &user, query.folder.as_deref()).await?,
-        "shared" => resolve_shared_folder_context(&state, &user, query.folder.as_deref()).await?,
-        _ => FolderContext {
-            current_folder_id: None,
-            breadcrumbs: Vec::new(),
-        },
-    };
-    let current_folder_id = folder_context.current_folder_id;
-    let breadcrumbs = folder_context.breadcrumbs;
     let page_size = query
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
-    let (page, summary) = futures_util::try_join!(
+    // One round trip for all three. The page query applies its own ownership or share conditions,
+    // so it does not rely on the folder check; that check still decides first, and a folder the
+    // user cannot open answers 404 whatever the page query returned.
+    let (folder_context, page, summary) = futures_util::join!(
+        async {
+            if view == "shared" {
+                resolve_shared_folder_context(&state, &user, folder_id).await
+            } else {
+                resolve_owned_folder_context(&state, &user, folder_id).await
+            }
+        },
         list_entries(
             &state,
             &user,
             view,
-            current_folder_id.as_deref(),
+            folder_id,
             sort,
             direction,
             query.cursor.as_deref(),
             page_size,
         ),
         get_summary(&state, &user),
-    )?;
+    );
+    let FolderContext {
+        current_folder_id,
+        breadcrumbs,
+    } = folder_context?;
+    let page = page?;
+    let summary = summary?;
     let storage = storage_stats(&state, summary.used_bytes);
     // The first page of plans travels with the listing so the browser can
     // decrypt names without a second round trip. They are read right after the
@@ -495,7 +500,9 @@ pub async fn list_files(
             &page.entries,
             &breadcrumbs,
         )) {
-            Some(request) => vault::listing_metadata_plans(&state, &user, &request).await,
+            Some(request) => {
+                vault::listing_metadata_plans(&state, &user, &request, view != "shared").await
+            }
             None => None,
         }
     } else {
@@ -549,7 +556,11 @@ pub async fn storage_overview(
     request: HttpRequest,
 ) -> Result<HttpResponse> {
     let user = crate::auth::require_admin(&state, &request).await?;
-    let summary = get_summary(&state, &user).await?;
+    let (summary, bucket_usage) = futures_util::join!(
+        get_summary(&state, &user),
+        state.bucket_usage.read(&state.storage),
+    );
+    let summary = summary?;
     let is_s3 = state.storage.backend_name() == "s3";
     Ok(HttpResponse::Ok()
         .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-store"))
@@ -560,7 +571,7 @@ pub async fn storage_overview(
             ),
             "bucketName": if is_s3 { state.config.s3_bucket.as_deref() } else { None },
             "region": if is_s3 { Some(state.config.s3_region.as_str()) } else { None },
-            "bucketUsage": state.bucket_usage.read(&state.storage).await,
+            "bucketUsage": bucket_usage,
         })))
 }
 
@@ -2836,6 +2847,14 @@ fn owned_listing_sql(
         }
         None => format!("{rank} ASC, {name} {direction}, files.id ASC"),
     };
+    // Unlike an equality, `IS NULL` does not tell the planner that parent_id is constant. Without
+    // it in the sort, the browse indexes look unordered at the root and the planner walks the
+    // owner's whole vault in name order instead, discarding every nested file.
+    let order = if view == "files" && !in_folder {
+        format!("files.parent_id ASC, {order}")
+    } else {
+        order
+    };
     let page = |keyset: &str| {
         format!(
             "
@@ -4076,7 +4095,7 @@ mod tests {
         for (start, end) in [
             (
                 "pub async fn list_files(",
-                "let folder_context = match view",
+                "let (folder_context, page, summary)",
             ),
             ("pub async fn download(", "let expected_version = query"),
         ] {
@@ -4126,6 +4145,14 @@ mod tests {
         assert!(
             owned_listing_sql("files", false, "name", "ASC", false)
                 .contains("files.parent_id IS NULL")
+        );
+        // The root predicate is not a constant to the planner, so the sort has to name it.
+        assert!(
+            owned_listing_sql("files", false, "name", "ASC", false)
+                .contains("ORDER BY files.parent_id ASC, CASE")
+        );
+        assert!(
+            !owned_listing_sql("recent", false, "name", "ASC", false).contains("parent_id ASC")
         );
         assert!(
             owned_listing_sql("files", true, "size", "ASC", true).contains(
@@ -4520,7 +4547,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_pipelines_entries_and_summary_after_folder_resolution() {
+    fn listing_pipelines_folder_entries_and_summary_and_lets_the_folder_decide() {
         let source = include_str!("files.rs");
         let listing = source
             .split_once("pub async fn list_files")
@@ -4528,9 +4555,17 @@ mod tests {
             .map(|(listing, _)| listing)
             .expect("list_files source should remain inspectable");
 
-        assert!(listing.contains("futures_util::try_join!("));
-        assert!(listing.contains("list_entries("));
-        assert!(listing.contains("get_summary(&state, &user)"));
+        let (_, joined) = listing
+            .split_once("futures_util::join!(")
+            .expect("the listing reads should stay pipelined");
+        assert!(joined.contains("resolve_owned_folder_context(&state, &user, folder_id)"));
+        assert!(joined.contains("resolve_shared_folder_context(&state, &user, folder_id)"));
+        assert!(joined.contains("list_entries("));
+        assert!(joined.contains("get_summary(&state, &user)"));
+        // A page read alongside the folder check must never outrank its 404.
+        let folder = joined.find("= folder_context?;").unwrap();
+        assert!(folder < joined.find("let page = page?;").unwrap());
+        assert!(folder < joined.find("let summary = summary?;").unwrap());
         assert!(!listing.contains("validate_shared_folder("));
         assert!(!listing.contains("get_shared_breadcrumbs("));
     }

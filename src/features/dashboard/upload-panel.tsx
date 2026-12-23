@@ -13,6 +13,7 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { GhostLoader } from "@/components/ghost-mascot";
 import { Button } from "@/components/ui/button";
@@ -40,7 +41,6 @@ import {
   type FolderUploadResolution,
   normalizeUploadPath,
   resolveFolderUploadConflicts,
-  type UploadTreeEntry,
 } from "@/features/dashboard/folder-upload-conflicts";
 import type { FolderZipWorkerResponse } from "@/features/dashboard/folder-zip-messages";
 import {
@@ -51,7 +51,6 @@ import {
 } from "@/features/dashboard/legacy-folder-manifest";
 import { scheduleLegacyUploads } from "@/features/dashboard/legacy-upload-scheduler";
 import { sha256BlobBase64 } from "@/features/dashboard/upload-checksum-client";
-import { UploadExclusionReviewDialog } from "@/features/dashboard/upload-exclusion-review-dialog";
 import {
   UploadProgressPanel,
   type UploadProgressSession,
@@ -63,6 +62,8 @@ import {
   type PreparedFolderUploadSelection,
   prepareFolderUploadSelection,
 } from "@/features/dashboard/upload-selection-policy";
+import { loadUploadTreeChildren } from "@/features/dashboard/upload-tree-listing";
+import { useFolderReadAhead } from "@/features/dashboard/use-folder-read-ahead";
 import {
   useRealtimeActivity,
   useRealtimeRefresh,
@@ -84,12 +85,8 @@ import {
 } from "@/features/vault/encrypted-upload";
 import { type NewItemKind, newTextFile } from "@/features/vault/new-item";
 import { NewItemDialog } from "@/features/vault/new-item-dialog";
-import type { VaultMetadataReference } from "@/features/vault/protocol";
 import { getSiblingConflict } from "@/features/vault/rename-dialog";
-import {
-  getVaultDownloadPlan,
-  getVaultMetadataPlans,
-} from "@/features/vault/vault-api";
+import { getVaultMetadataPlans } from "@/features/vault/vault-api";
 import { useVault } from "@/features/vault/vault-provider";
 import { FOLDER_ZIP_WORKER_URL } from "@/generated/worker-assets";
 import { isAbortError } from "@/lib/abort";
@@ -98,6 +95,16 @@ type UploadSelection = {
   file: File;
   relativePath: string;
 };
+
+// Only a folder upload that leaves something out shows this dialog, so its code
+// stays out of what every dashboard visit downloads.
+const loadUploadExclusionReviewDialog = () =>
+  import("@/features/dashboard/upload-exclusion-review-dialog").then(
+    (module) => module.UploadExclusionReviewDialog,
+  );
+const UploadExclusionReviewDialog = dynamic(loadUploadExclusionReviewDialog, {
+  ssr: false,
+});
 
 type PendingUploadExclusionReview = {
   prepared: PreparedFolderUploadSelection<UploadSelection>;
@@ -188,28 +195,11 @@ type UploadPanelProps = {
   parentFolderId?: string | null;
 };
 
-type UploadChildrenPage = {
-  entries: Array<{
-    id: string;
-    name: string;
-    entryType: "file" | "folder";
-    e2eeState: "legacy" | "staged" | "encrypted";
-    parentId?: string | null;
-    vaultRecordVersion?: number | null;
-    vaultRecordHash?: string | null;
-    vaultGenerationId?: string | null;
-  }>;
-  nextCursor: string | null;
-  hasMore: boolean;
-};
-
 const MULTIPART_CONCURRENCY = 4;
 const MULTIPART_PRESIGN_BATCH_SIZE = 8;
 const LOCAL_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 const UPLOAD_FINALIZATION_TIMEOUT_MS = 45_000;
 const UPLOAD_LIST_REFRESH_WAIT_MS = 10_000;
-const UPLOAD_TREE_PAGE_SIZE = 100;
-const UPLOAD_TREE_DECRYPT_CONCURRENCY = 8;
 const UPLOAD_REPLACEMENT_PLAN_BATCH_SIZE = 100;
 
 export function UploadPanel(props: UploadPanelProps) {
@@ -249,6 +239,21 @@ function useUploadPanelController({
   const [pendingReplacementUpload, setPendingReplacementUpload] =
     useState<PendingReplacementUpload | null>(null);
   const [newItemKind, setNewItemKind] = useState<NewItemKind | null>(null);
+  // Naming an item takes longer than this read, so Create only waits for the
+  // create itself.
+  const readNewItemSiblings = useFolderReadAhead(
+    parentFolderId ?? null,
+    newItemKind !== null && vault.state === "unlocked",
+    async (signal) => {
+      const [siblings] = await Promise.all([
+        listUploadTreeChildren(parentFolderId ?? null, signal),
+        parentFolderId
+          ? vault.openNode(parentFolderId, undefined, signal)
+          : undefined,
+      ]);
+      return siblings;
+    },
+  );
   // Only an owner's own encrypted folders take new items; a share link's
   // editor upload and a file replacement keep their single purpose.
   const canCreateItems =
@@ -477,15 +482,13 @@ function useUploadPanelController({
         if (!vault.client) {
           throw new Error("The encrypted vault worker is not available.");
         }
-        if (parentFolderId) {
-          await vault.openNode(parentFolderId);
-        }
         await uploadEncryptedSelections({
           selections: files,
           parentFolderId: parentFolderId ?? null,
           resolution,
           csrfToken,
           client: vault.client,
+          openNode: vault.openNode,
           signal: controller.signal,
           onFileStart: startFile,
           onFileComplete: completeFile,
@@ -893,7 +896,14 @@ function useUploadPanelController({
       setIsPreparingSelection(true);
       let prepared: PreparedFolderUploadSelection<UploadSelection>;
       try {
-        prepared = await prepareFolderUploadSelection(files);
+        [prepared] = await Promise.all([
+          prepareFolderUploadSelection(files),
+          loadUploadExclusionReviewDialog().catch(() => {
+            throw new Error(
+              "The folder could not be checked. Reload the page, then choose it again.",
+            );
+          }),
+        ]);
       } catch (error) {
         setUploadError(
           error instanceof Error && error.message
@@ -992,14 +1002,11 @@ function useUploadPanelController({
     setUploadError(null);
 
     try {
-      if (e2eeMode !== "off" && parentFolderId) {
-        await vault.openNode(parentFolderId);
-      }
       const resolution = await resolveFolderUploadConflicts({
         relativePaths: files.map(({ relativePath }) => relativePath),
         parentFolderId: parentFolderId ?? null,
         loadChildren: (folderId) =>
-          loadUploadTreeChildren(folderId, controller.signal),
+          listUploadTreeChildren(folderId, controller.signal),
       });
       assertEncryptedResolutionReady(resolution);
       if (e2eeMode !== "off") {
@@ -1033,103 +1040,21 @@ function useUploadPanelController({
     }
   }
 
-  async function loadUploadTreeChildren(
+  function listUploadTreeChildren(
     folderId: string | null,
     signal: AbortSignal,
-  ): Promise<UploadTreeEntry[]> {
-    const listed: UploadChildrenPage["entries"] = [];
-    let cursor: string | null = null;
-
-    do {
-      const search = new URLSearchParams({
-        view: "files",
-        sort: "name",
-        direction: "asc",
-        limit: String(UPLOAD_TREE_PAGE_SIZE),
-        ...(folderId ? { folder: folderId } : {}),
-        ...(cursor ? { cursor } : {}),
-      });
-      // Pagination is sequential because each cursor is issued by the previous page.
-      // react-doctor-disable-next-line react-doctor/async-await-in-loop
-      const page = await requestJson<UploadChildrenPage>(
-        `/api/files?${search}`,
-        {
-          signal,
-        },
-      );
-      listed.push(...page.entries);
-      cursor = page.hasMore ? page.nextCursor : null;
-      if (page.hasMore && !cursor) {
-        throw new Error("The existing folder listing could not be continued.");
-      }
-    } while (cursor);
-
-    if (!vault.client && listed.some(isEncryptedListing)) {
-      throw new Error("Unlock the vault before checking existing files.");
-    }
-    // Names come from the signed records the listing already identifies, one
-    // batched metadata request per hundred entries and none for cached ones.
-    const references = listed.flatMap((entry) => {
-      const reference = uploadTreeMetadataReference(entry);
-      return reference ? [reference] : [];
+  ) {
+    return loadUploadTreeChildren(folderId, {
+      client: vault.client,
+      resolveMetadata: vault.resolveMetadata,
+      signal,
     });
-    const manifests = new Map(
-      (references.length > 0
-        ? await vault.resolveMetadata(references, { signal })
-        : []
-      ).map((result) => [result.nodeId, result]),
-    );
-
-    return mapWithConcurrency(
-      listed,
-      UPLOAD_TREE_DECRYPT_CONCURRENCY,
-      async (entry): Promise<UploadTreeEntry> => {
-        if (entry.e2eeState !== "encrypted") {
-          return entry;
-        }
-        const resolved = manifests.get(entry.id);
-        if (resolved) {
-          if (resolved.status !== "ready") {
-            throw new Error(
-              "An existing encrypted item could not be read. Refresh the page, then upload the folder again.",
-            );
-          }
-          if (resolved.manifest.entryType !== entry.entryType) {
-            throw new Error("An encrypted file record has an invalid type.");
-          }
-          return {
-            id: entry.id,
-            entryType: entry.entryType,
-            e2eeState: entry.e2eeState,
-            name: resolved.manifest.name,
-            recordVersion: entry.vaultRecordVersion as number,
-            recordHash: resolved.recordHash,
-          };
-        }
-        // A listing without record identifiers still resolves entry by entry.
-        if (!vault.client) {
-          throw new Error("Unlock the vault before checking existing files.");
-        }
-        const plan = await getVaultDownloadPlan(entry.id, signal);
-        const opened = await vault.client.openPlan(plan);
-        if (opened.manifest.entryType !== entry.entryType) {
-          throw new Error("An encrypted file record has an invalid type.");
-        }
-        return {
-          ...entry,
-          name: opened.manifest.name,
-          generationNumber: plan.generationNumber,
-          recordVersion: plan.recordVersion,
-          recordHash: plan.recordHash,
-        };
-      },
-    );
   }
 
   /**
-   * A replacement continues the generation of the file it replaces. Only the
-   * matched files need that number, so it is read for them in batches after
-   * the conflicts are known instead of once per listed entry.
+   * A replacement continues the generation of the file it replaces. The
+   * listing already carries that number for every plan that fit its page; only
+   * matched files it left out are read here, in batches.
    */
   async function loadReplacementGenerations(
     resolution: FolderUploadResolution,
@@ -1412,13 +1337,9 @@ function useUploadPanelController({
     if (kind === "text" && isBusy) {
       throw new Error("Wait for the current upload to finish.");
     }
+    const client = vault.client;
+    const siblings = await readNewItemSiblings();
     const controller = new AbortController();
-    const [siblings] = await Promise.all([
-      loadUploadTreeChildren(parentFolderId ?? null, controller.signal),
-      parentFolderId
-        ? vault.openNode(parentFolderId, undefined, controller.signal)
-        : undefined,
-    ]);
     const conflict = getSiblingConflict(
       name,
       siblings.map((entry) => entry.name),
@@ -1433,7 +1354,8 @@ function useUploadPanelController({
       name,
       parentId: parentFolderId ?? null,
       csrfToken,
-      client: vault.client,
+      client,
+      openNode: vault.openNode,
       signal: controller.signal,
     });
     await waitForListRefresh(
@@ -2152,31 +2074,6 @@ function putBlobOnce(
     signal.addEventListener("abort", abortRequest, { once: true });
     request.send(blob);
   });
-}
-
-function isEncryptedListing(entry: UploadChildrenPage["entries"][number]) {
-  return entry.e2eeState === "encrypted";
-}
-
-function uploadTreeMetadataReference(
-  entry: UploadChildrenPage["entries"][number],
-): VaultMetadataReference | null {
-  if (
-    entry.e2eeState !== "encrypted" ||
-    !(typeof entry.parentId === "string" || entry.parentId === null) ||
-    typeof entry.vaultRecordVersion !== "number" ||
-    typeof entry.vaultRecordHash !== "string" ||
-    typeof entry.vaultGenerationId !== "string"
-  ) {
-    return null;
-  }
-  return {
-    nodeId: entry.id,
-    parentId: entry.parentId,
-    recordVersion: entry.vaultRecordVersion,
-    recordHash: entry.vaultRecordHash,
-    generationId: entry.vaultGenerationId,
-  };
 }
 
 function requestLegacySignedUploadUrl(

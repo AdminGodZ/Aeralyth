@@ -52,8 +52,10 @@ export function getVaultLinkRoot(
   shareId: string,
   accessToken: string,
   signal?: AbortSignal,
+  /** The answer to this same request when the page already made it. */
+  early?: Promise<Response | null>,
 ): Promise<VaultLinkRoot> {
-  return linkRequest(linkPath(shareId), accessToken, signal);
+  return linkRequest(linkPath(shareId), accessToken, signal, early);
 }
 
 export function getVaultLinkChildren(
@@ -92,15 +94,18 @@ async function linkRequest<T>(
   url: string,
   accessToken: string,
   signal?: AbortSignal,
+  early?: Promise<Response | null>,
 ): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(url, {
-      cache: "no-store",
-      credentials: "same-origin",
-      headers: { [SHARE_LINK_ACCESS_HEADER]: accessToken },
-      signal,
-    });
+    response =
+      (await early) ??
+      (await fetch(url, {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { [SHARE_LINK_ACCESS_HEADER]: accessToken },
+        signal,
+      }));
   } catch (error) {
     if (signal?.aborted) throw error;
     throw new VaultLinkError(

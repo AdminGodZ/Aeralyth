@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use deadpool_postgres::GenericClient;
 
-use crate::db::query_cached;
+use crate::db::{execute_cached, query_cached};
 
 const TREE_PARENT_BATCH_SIZE: usize = 256;
 const TREE_CHILD_PAGE_SIZE: i64 = 16_384;
@@ -61,9 +61,29 @@ pub(crate) struct TreeWalkNode {
     pub depth: i32,
 }
 
+impl TreeWalkNode {
+    fn root(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            parent_id: None,
+            depth: 0,
+        }
+    }
+}
+
 pub(crate) struct TreeWalk {
     pub nodes: Vec<TreeWalkNode>,
     pub truncated: bool,
+}
+
+impl TreeWalk {
+    /// The walk of a root that is a file, which has nothing below it.
+    pub fn of_file(id: &str) -> Self {
+        Self {
+            nodes: vec![TreeWalkNode::root(id)],
+            truncated: false,
+        }
+    }
 }
 
 pub(crate) async fn walk_subtree<Client>(
@@ -91,11 +111,7 @@ where
     };
     let root_id: String = root.get("id");
     let root_entry_type: String = root.get("entry_type");
-    let mut nodes = vec![TreeWalkNode {
-        id: root_id.clone(),
-        parent_id: None,
-        depth: 0,
-    }];
+    let mut nodes = vec![TreeWalkNode::root(&root_id)];
     let mut visited = HashSet::from([root_id.clone()]);
     let mut frontier = VecDeque::new();
     if root_entry_type == "folder" {
@@ -198,9 +214,7 @@ where
             .collect::<Vec<_>>();
         let statement_started = Instant::now();
         affected = affected.saturating_add(
-            client
-                .execute(UPDATE_TREE_STATE_QUERY, &[&ids, &owner_id, &state])
-                .await?,
+            execute_cached(client, UPDATE_TREE_STATE_QUERY, &[&ids, &owner_id, &state]).await?,
         );
         max_statement_elapsed = max_statement_elapsed.max(statement_started.elapsed());
         statements += 1;

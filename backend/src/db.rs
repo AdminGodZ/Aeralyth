@@ -1,17 +1,18 @@
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{
     ClientWrapper, GenericClient, Hook, HookError, Manager, ManagerConfig, Pool, RecyclingMethod,
     Runtime,
 };
-use futures_util::future::try_join_all;
-use tokio::sync::Semaphore;
+use futures_util::future::{join_all, try_join_all};
+use tokio::sync::{Semaphore, watch};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{NoTls, Row};
 
@@ -19,6 +20,68 @@ use crate::observability::Metrics;
 
 tokio::task_local! {
     static REQUEST_CONNECTION: Arc<RequestConnectionSlot<deadpool_postgres::Client>>;
+}
+
+/// How long a pooled connection may take to prove that it still works.
+const CONNECTION_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often idle request connections are checked, renewed and prepared.
+const KEEP_WARM_INTERVAL: Duration = Duration::from_secs(15);
+/// Idle connections are renewed this long before a request would refuse them.
+const RENEWAL_MARGIN: Duration = Duration::from_secs(60);
+/// Bounds the memory prepared statements take on every PostgreSQL backend, with
+/// room for browsing and uploading at the same time.
+const MAX_HOT_STATEMENTS: usize = 128;
+
+static HOT_STATEMENTS: LazyLock<HotStatements> = LazyLock::new(HotStatements::default);
+
+/// The statements requests ran most recently. A statement is prepared per
+/// connection and costs a round trip the first time, so without this every
+/// renewed connection would charge that to whichever request finds it.
+#[derive(Default)]
+struct HotStatements {
+    entries: Mutex<HotStatementEntries>,
+}
+
+#[derive(Default)]
+struct HotStatementEntries {
+    last_used: HashMap<Arc<str>, u64>,
+    clock: u64,
+}
+
+impl HotStatements {
+    fn record(&self, sql: &str) {
+        let mut entries = self.lock();
+        entries.clock += 1;
+        let now = entries.clock;
+        if let Some(last_used) = entries.last_used.get_mut(sql) {
+            *last_used = now;
+            return;
+        }
+        if entries.last_used.len() >= MAX_HOT_STATEMENTS
+            && let Some(oldest) = entries
+                .last_used
+                .iter()
+                .min_by_key(|(_, last_used)| **last_used)
+                .map(|(sql, _)| Arc::clone(sql))
+        {
+            entries.last_used.remove(&oldest);
+        }
+        entries.last_used.insert(sql.into(), now);
+    }
+
+    fn forget(&self, sql: &str) {
+        self.lock().last_used.remove(sql);
+    }
+
+    fn snapshot(&self) -> Vec<Arc<str>> {
+        self.lock().last_used.keys().cloned().collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HotStatementEntries> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 struct RequestConnectionSlot<T> {
@@ -79,6 +142,9 @@ impl<T> RequestConnectionSlot<T> {
 pub struct Database {
     pool: Pool,
     role: PoolRole,
+    min_size: usize,
+    max_lifetime: Duration,
+    lifetime_jitter: Duration,
     checkout_admission: Arc<Semaphore>,
     metrics: Metrics,
 }
@@ -179,16 +245,6 @@ impl Database {
         settings: DatabasePoolSettings,
         metrics: Metrics,
     ) -> Result<Self, Box<dyn StdError + Send + Sync>> {
-        Self::create_with_recycling(database_url, settings, metrics, RecyclingMethod::Verified)
-            .await
-    }
-
-    async fn create_with_recycling(
-        database_url: &str,
-        settings: DatabasePoolSettings,
-        metrics: Metrics,
-        recycling_method: RecyclingMethod,
-    ) -> Result<Self, Box<dyn StdError + Send + Sync>> {
         assert!(
             settings.max_size > 0
                 && settings.min_size <= settings.max_size
@@ -203,8 +259,15 @@ impl Database {
         postgres_config.options(
             "-c statement_timeout=10000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=15000",
         );
-        let manager =
-            Manager::from_config(postgres_config, NoTls, ManagerConfig { recycling_method });
+        // The pool itself only drops connections known to be closed. `checkout`
+        // verifies the rest, unless the caller's first statement does so.
+        let manager = Manager::from_config(
+            postgres_config,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
         let role = settings.role;
         let created_metrics = metrics.clone();
         let recycle_metrics = metrics.clone();
@@ -214,7 +277,6 @@ impl Database {
             .max_size(settings.max_size)
             .wait_timeout(Some(settings.wait_timeout))
             .create_timeout(Some(Duration::from_secs(5)))
-            .recycle_timeout(Some(Duration::from_secs(3)))
             .post_create(Hook::sync_fn(move |_, _| {
                 created_metrics.record_pool_connection_created(role.as_str());
                 Ok(())
@@ -237,6 +299,9 @@ impl Database {
         let database = Self {
             pool,
             role,
+            min_size: settings.min_size,
+            max_lifetime,
+            lifetime_jitter,
             checkout_admission: Arc::new(Semaphore::new(settings.checkout_queue_capacity)),
             metrics,
         };
@@ -321,6 +386,87 @@ impl Database {
             .map_err(DatabaseError::from)
     }
 
+    /// `query_opt` for a statement that has the same effect run twice as once.
+    /// See [`Self::run_idempotent`].
+    pub async fn query_opt_idempotent(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, DatabaseError> {
+        self.run_idempotent(async |client| query_opt_cached(client, sql, params).await)
+            .await
+    }
+
+    /// `query_one` for a statement that has the same effect run twice as once.
+    /// See [`Self::run_idempotent`].
+    pub async fn query_one_idempotent(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, DatabaseError> {
+        self.run_idempotent(async |client| query_one_cached(client, sql, params).await)
+            .await
+    }
+
+    /// `execute` for a statement that has the same effect run twice as once.
+    /// See [`Self::run_idempotent`].
+    pub async fn execute_idempotent(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, DatabaseError> {
+        self.run_idempotent(async |client| execute_cached(client, sql, params).await)
+            .await
+    }
+
+    /// Runs a statement that also stands in for the connection check. Checking
+    /// a pooled connection costs a round trip, and a request that starts with
+    /// a plain read (almost all start by loading the session) learns the same
+    /// from its answer. If the connection turns out to be dead, the statement
+    /// runs again on a verified one, so it must be safe to run twice. Whatever
+    /// the request does next uses a connection that has just answered.
+    async fn run_idempotent<T, Run>(&self, run: Run) -> Result<T, DatabaseError>
+    where
+        Run: AsyncFn(&deadpool_postgres::Client) -> Result<T, tokio_postgres::Error>,
+    {
+        if self.role != PoolRole::Request {
+            return self.checkout_running(&run).await?.1;
+        }
+        let Ok(slot) = REQUEST_CONNECTION.try_with(Arc::clone) else {
+            return self.checkout_running(&run).await?.1;
+        };
+        // Held until the connection has answered, so that nothing else in this
+        // request can share one that is still unproven.
+        let mut shared = slot.connection.lock().await;
+        if let Some(connection) = shared.as_ref().map(Arc::clone) {
+            drop(shared);
+            return run(&connection).await.map_err(DatabaseError::from);
+        }
+        let (connection, result) = self.checkout_running(&run).await?;
+        slot.record_checkout();
+        *shared = Some(Arc::new(connection));
+        result
+    }
+
+    async fn checkout_running<T, Run>(
+        &self,
+        run: &Run,
+    ) -> Result<(deadpool_postgres::Client, Result<T, DatabaseError>), DatabaseError>
+    where
+        Run: AsyncFn(&deadpool_postgres::Client) -> Result<T, tokio_postgres::Error>,
+    {
+        let connection = self.checkout_unverified().await?;
+        match tokio::time::timeout(CONNECTION_CHECK_TIMEOUT, run(&connection)).await {
+            Ok(Err(error)) if connection_lost(&error) => {}
+            Ok(result) => return Ok((connection, result.map_err(DatabaseError::from))),
+            Err(_) => {}
+        }
+        discard(connection);
+        let connection = self.checkout().await?;
+        let result = run(&connection).await.map_err(DatabaseError::from);
+        Ok((connection, result))
+    }
+
     pub async fn release_request_connection(&self) {
         if self.role == PoolRole::Request {
             release_request_connection().await;
@@ -339,7 +485,20 @@ impl Database {
         self.checkout().await.map(Arc::new)
     }
 
+    /// A connection that has just answered, for work that must not be repeated.
     async fn checkout(&self) -> Result<deadpool_postgres::Client, DatabaseError> {
+        self.checkout_with(true).await
+    }
+
+    /// A connection the pool believes to be open. It may have died unnoticed.
+    async fn checkout_unverified(&self) -> Result<deadpool_postgres::Client, DatabaseError> {
+        self.checkout_with(false).await
+    }
+
+    async fn checkout_with(
+        &self,
+        verified: bool,
+    ) -> Result<deadpool_postgres::Client, DatabaseError> {
         let started = Instant::now();
         let admission = match Arc::clone(&self.checkout_admission).try_acquire_owned() {
             Ok(admission) => admission,
@@ -349,7 +508,14 @@ impl Database {
                 return Err(DatabaseError::Overloaded(self.role.as_str()));
             }
         };
-        let result = self.pool.get().await.map_err(DatabaseError::from);
+        let result = loop {
+            match self.pool.get().await {
+                Ok(connection) if !verified || answers(&connection).await => break Ok(connection),
+                // Each failure removes a connection, so this ends with a new one.
+                Ok(connection) => discard(connection),
+                Err(error) => break Err(DatabaseError::from(error)),
+            }
+        };
         drop(admission);
         self.metrics
             .record_pool_checkout(self.role.as_str(), started.elapsed(), result.is_ok());
@@ -361,6 +527,118 @@ impl Database {
         drop(connections);
         Ok(())
     }
+
+    /// Keeps idle request connections ready until shutdown, so that the first
+    /// request after a quiet hour is as fast as the one before it.
+    pub async fn keep_warm(self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(KEEP_WARM_INTERVAL) => {}
+            }
+            if let Err(error) = self.maintain_idle_connections().await {
+                tracing::warn!(%error, "idle database connections could not be renewed");
+            }
+        }
+    }
+
+    /// Goes to the pool directly: this is not a request, so it must neither
+    /// take checkout admission nor show up in the checkout latency metrics.
+    async fn maintain_idle_connections(&self) -> Result<(), DatabaseError> {
+        // The pool hands out the longest idle connection first, so one turn
+        // per idle connection visits each of them, one at a time.
+        for _ in 0..self.pool.status().available {
+            let connection = self.pool.get().await?;
+            let created = deadpool_postgres::Client::metrics(&connection).created;
+            if connection_lifetime_expired(
+                created.elapsed() + RENEWAL_MARGIN,
+                connection_jitter_seed(created),
+                self.max_lifetime,
+                self.lifetime_jitter,
+            ) {
+                self.metrics
+                    .record_pool_lifetime_recycle(self.role.as_str());
+                discard(connection);
+            } else if answers(&connection).await {
+                prepare_hot_statements(&connection).await;
+            } else {
+                discard(connection);
+            }
+        }
+        // With enough connections there is nothing to create, and waiting for
+        // busy ones would only keep idle ones from requests.
+        if self.pool.status().size >= self.min_size {
+            return Ok(());
+        }
+        // Connections taken together cannot be the same one, so this creates
+        // however many are missing.
+        let connections = try_join_all((0..self.min_size).map(|_| self.pool.get())).await?;
+        join_all(connections.iter().map(prepare_hot_statements)).await;
+        Ok(())
+    }
+}
+
+/// Whether a pooled connection still responds. A new one just did.
+async fn answers(connection: &deadpool_postgres::Client) -> bool {
+    if deadpool_postgres::Client::metrics(connection)
+        .recycled
+        .is_none()
+    {
+        return true;
+    }
+    matches!(
+        tokio::time::timeout(CONNECTION_CHECK_TIMEOUT, connection.simple_query("")).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Closes a connection and frees its place in the pool.
+fn discard(connection: deadpool_postgres::Client) {
+    drop(deadpool_postgres::Client::take(connection));
+}
+
+/// Whether a statement failed because its connection is gone, as opposed to
+/// PostgreSQL rejecting it over a connection that works.
+fn connection_lost(error: &tokio_postgres::Error) -> bool {
+    if let Some(code) = error.code() {
+        // 57P01 to 57P05: the server is ending this session.
+        return code.code().starts_with("57P0");
+    }
+    error.is_closed()
+        || error
+            .source()
+            .is_some_and(|source| source.is::<std::io::Error>())
+}
+
+/// Prepares what requests have been running and this connection has not seen.
+/// The messages are pipelined, and nothing is sent for a prepared statement.
+async fn prepare_hot_statements(connection: &deadpool_postgres::Client) {
+    join_all(HOT_STATEMENTS.snapshot().into_iter().map(|sql| async move {
+        if let Err(error) = connection.prepare_cached(&sql).await
+            && error.as_db_error().is_some()
+            && !connection_lost(&error)
+        {
+            // It no longer matches the schema; a request that still needs it
+            // reports the error and records it again.
+            HOT_STATEMENTS.forget(&sql);
+        }
+    }))
+    .await;
+}
+
+/// Prepares a statement once per connection. What requests use is remembered
+/// so that idle connections can be prepared before the next request.
+pub(crate) async fn prepare_recorded<Client>(
+    client: &Client,
+    sql: &str,
+) -> Result<tokio_postgres::Statement, tokio_postgres::Error>
+where
+    Client: GenericClient,
+{
+    if REQUEST_CONNECTION.try_with(|_| ()).is_ok() {
+        HOT_STATEMENTS.record(sql);
+    }
+    client.prepare_cached(sql).await
 }
 
 impl DatabasePoolMonitor {
@@ -423,6 +701,15 @@ pub async fn release_request_connection() {
     }
 }
 
+/// Whether this request still has the connection its earlier reads ran on. It is
+/// given up before every wait, so holding it means nothing has been waited for.
+pub async fn holds_request_connection() -> bool {
+    match REQUEST_CONNECTION.try_with(Arc::clone) {
+        Ok(slot) => slot.connection.lock().await.is_some(),
+        Err(_) => false,
+    }
+}
+
 pub async fn scope_request<F, Output>(future: F) -> (Output, usize)
 where
     F: Future<Output = Output>,
@@ -441,7 +728,7 @@ pub async fn query_cached<Client>(
 where
     Client: GenericClient,
 {
-    let statement = client.prepare_cached(sql).await?;
+    let statement = prepare_recorded(client, sql).await?;
     client.query(&statement, params).await
 }
 
@@ -453,7 +740,7 @@ pub async fn query_one_cached<Client>(
 where
     Client: GenericClient,
 {
-    let statement = client.prepare_cached(sql).await?;
+    let statement = prepare_recorded(client, sql).await?;
     client.query_one(&statement, params).await
 }
 
@@ -465,7 +752,7 @@ pub async fn query_opt_cached<Client>(
 where
     Client: GenericClient,
 {
-    let statement = client.prepare_cached(sql).await?;
+    let statement = prepare_recorded(client, sql).await?;
     client.query_opt(&statement, params).await
 }
 
@@ -477,7 +764,7 @@ pub async fn execute_cached<Client>(
 where
     Client: GenericClient,
 {
-    let statement = client.prepare_cached(sql).await?;
+    let statement = prepare_recorded(client, sql).await?;
     client.execute(&statement, params).await
 }
 
@@ -944,6 +1231,168 @@ mod tests {
             task.await.unwrap().unwrap();
         }
     }
+
+    #[test]
+    fn hot_statements_are_bounded_and_keep_the_most_recent() {
+        let hot = super::HotStatements::default();
+        hot.record("oldest");
+        hot.record("kept by reuse");
+        for index in 0..super::MAX_HOT_STATEMENTS - 2 {
+            hot.record(&format!("filler {index}"));
+        }
+        hot.record("kept by reuse");
+        hot.record("newest");
+        let statements = hot.snapshot();
+        let holds = |sql: &str| statements.iter().any(|held| held.as_ref() == sql);
+        assert_eq!(statements.len(), super::MAX_HOT_STATEMENTS);
+        assert!(holds("newest") && holds("kept by reuse"));
+        assert!(!holds("oldest"));
+        hot.forget("newest");
+        assert_eq!(hot.snapshot().len(), super::MAX_HOT_STATEMENTS - 1);
+    }
+
+    #[test]
+    fn only_repeatable_statements_stand_in_for_the_connection_check() {
+        // Anything added here runs twice when its connection has died, so it
+        // must be a plain read or carry its own guard against a second run.
+        let mut calls = Vec::new();
+        for (name, source) in [
+            ("auth", include_str!("auth.rs")),
+            ("auth routes", include_str!("routes/auth.rs")),
+            ("bootstrap", include_str!("routes/session_bootstrap.rs")),
+            ("events", include_str!("routes/events.rs")),
+        ] {
+            let production = source.split("#[cfg(test)]").next().unwrap();
+            for (offset, _) in production.match_indices("_idempotent(") {
+                let statement = production[offset..].chars().take(400).collect::<String>();
+                let writes = ["INSERT", "UPDATE", "DELETE"]
+                    .iter()
+                    .any(|verb| statement.contains(verb));
+                calls.push((name, writes));
+                if writes {
+                    let guarded = production[offset..]
+                        .split_once("&[")
+                        .is_some_and(|(sql, _)| {
+                            sql.contains("ON CONFLICT (token_hash) DO NOTHING")
+                        });
+                    assert!(guarded, "{name} may repeat an unguarded write");
+                }
+            }
+        }
+        assert_eq!(
+            calls.iter().filter(|(_, writes)| *writes).count(),
+            1,
+            "creating a session is the only repeatable write"
+        );
+        assert!(calls.len() >= 6);
+    }
+
+    #[actix_web::test]
+    async fn a_dead_idle_connection_is_replaced_by_the_first_read() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let (db, admin) = pool_and_admin(1, Duration::from_secs(30 * 60)).await;
+        let (client, dead) = read_backend(&db, "first read").await.unwrap();
+        drop(client);
+        admin
+            .execute("SELECT pg_terminate_backend($1)", &[&dead])
+            .await
+            .unwrap();
+        let ((), checkouts) = super::scope_request(async {
+            let row = db
+                .query_one_idempotent("SELECT pg_backend_pid()", &[])
+                .await
+                .expect("a dead idle connection must not reach the caller");
+            let owned = db.get().await.unwrap();
+            let same = super::query_one_cached(&owned, "SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i32>(0), same.get::<_, i32>(0));
+        })
+        .await;
+        assert_eq!(checkouts, 1, "the request keeps the connection it proved");
+        // A statement PostgreSQL rejects is reported once, not retried.
+        let error = db
+            .query_one_idempotent("SELECT 1 / 0", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, super::DatabaseError::Postgres(_)));
+        assert_eq!(db.status().size, 1);
+    }
+
+    #[actix_web::test]
+    async fn upkeep_renews_expiring_connections_with_their_statements() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        const HOT: &str = "SELECT 'upkeep probe'::text, $1::int4";
+        for (lifetime, renewed) in [
+            // Inside the renewal margin, so every connection is due.
+            (super::RENEWAL_MARGIN, true),
+            (Duration::from_secs(30 * 60), false),
+        ] {
+            let (db, _admin) = pool_and_admin(2, lifetime).await;
+            super::scope_request(async {
+                db.query_one_idempotent(HOT, &[&1_i32]).await.unwrap();
+            })
+            .await;
+            let before = pooled_backends(&db, 2).await;
+            db.maintain_idle_connections().await.unwrap();
+            assert_eq!(db.status().size, 2);
+            let after = pooled_backends(&db, 2).await;
+            assert_eq!(before.iter().all(|pid| !after.contains(pid)), renewed);
+            let clients = futures_util::future::try_join_all((0..2).map(|_| db.pool.get()))
+                .await
+                .unwrap();
+            for client in &clients {
+                assert!(
+                    client.statement_cache.remove(HOT, &[]).is_some(),
+                    "a request would still pay to prepare this statement"
+                );
+            }
+        }
+    }
+
+    async fn pool_and_admin(
+        size: usize,
+        max_lifetime: Duration,
+    ) -> (Database, tokio_postgres::Client) {
+        let config = Config::from_env().expect("database integration configuration should load");
+        let settings = DatabasePoolSettings {
+            role: PoolRole::Request,
+            max_size: size,
+            min_size: size,
+            checkout_queue_capacity: size,
+            wait_timeout: Duration::from_secs(1),
+            max_lifetime,
+            lifetime_jitter: Duration::ZERO,
+        };
+        let db = Database::create(&config.database_url, settings, Metrics::new(&config))
+            .await
+            .expect("request pool should connect");
+        let (admin, connection) =
+            tokio_postgres::connect(&config.database_url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        actix_web::rt::spawn(async move {
+            let _ = connection.await;
+        });
+        (db, admin)
+    }
+
+    async fn pooled_backends(db: &Database, size: usize) -> Vec<i32> {
+        let clients = futures_util::future::try_join_all((0..size).map(|_| db.pool.get()))
+            .await
+            .unwrap();
+        let mut backends = Vec::new();
+        for client in &clients {
+            let row = client.query_one("SELECT pg_backend_pid()", &[]).await;
+            backends.push(row.unwrap().get(0));
+        }
+        backends
+    }
+
     struct SafeReadRecovery {
         failed_reads: usize,
         terminated_backend_reads: usize,
@@ -953,6 +1402,27 @@ mod tests {
     // Fault injection signals termination before the driver's closed flag must be set.
     // Retry only this harmless probe, retaining its successful client for any new write.
     // A successful read on the signalled backend does not establish recovery.
+    async fn read_backend(
+        db: &Database,
+        policy: &str,
+    ) -> Result<(deadpool_postgres::Client, i32), super::DatabaseError> {
+        const BACKEND: &str = "SELECT 1, pg_backend_pid()";
+        if policy == "first read" {
+            // The read checks the connection; the next step of the request
+            // then owns the connection that answered it.
+            return super::scope_request(async {
+                let row = db.query_one_idempotent(BACKEND, &[]).await?;
+                Ok((db.get().await?, row.get(1)))
+            })
+            .await
+            .0;
+        }
+        let client = db.get().await?;
+        let row = super::query_one_cached(&client, BACKEND, &[]).await?;
+        let pid = row.get(1);
+        Ok((client, pid))
+    }
+
     async fn recover_safe_read(
         db: &Database,
         policy: &str,
@@ -965,14 +1435,7 @@ mod tests {
         let mut terminated_backend_reads = 0;
         let mut last_error = None;
         loop {
-            let probe = async {
-                let client = db.get().await?;
-                let row =
-                    super::query_one_cached(&client, "SELECT 1, pg_backend_pid()", &[]).await?;
-                assert_eq!(row.get::<_, i32>(0), 1);
-                Ok::<_, super::DatabaseError>((client, row.get::<_, i32>(1)))
-            };
-            match tokio::time::timeout_at(deadline, probe).await {
+            match tokio::time::timeout_at(deadline, read_backend(db, policy)).await {
                 Ok(Ok((client, pid))) if Some(pid) != terminated_pid => {
                     return (
                         client,
@@ -1011,8 +1474,7 @@ mod tests {
 
     #[actix_web::test]
     #[ignore = "explicit PostgreSQL recycling benchmark and fault injection"]
-    async fn compare_verified_and_fast_recycling_with_connection_faults() {
-        use super::RecyclingMethod;
+    async fn compare_connection_checks_with_connection_faults() {
         use std::time::Instant;
         let config = Config::from_env().unwrap();
         let (admin, connection) =
@@ -1037,36 +1499,20 @@ mod tests {
             max_lifetime: Duration::from_secs(1800),
             lifetime_jitter: Duration::from_secs(600),
         };
-        for (policy, recycling) in [
-            ("verified", RecyclingMethod::Verified),
-            ("fast", RecyclingMethod::Fast),
-        ] {
-            let db = Database::create_with_recycling(
-                &config.database_url,
-                settings,
-                Metrics::new(&config),
-                recycling,
-            )
-            .await
-            .unwrap();
-            let mut checkout_us = Vec::new();
+        for policy in ["verified", "first read"] {
+            let db = Database::create(&config.database_url, settings, Metrics::new(&config))
+                .await
+                .unwrap();
             let mut request_us = Vec::new();
             for sample in 0..520 {
                 let started = Instant::now();
-                let client = db.get().await.unwrap();
-                let checkout = started.elapsed().as_micros();
-                super::query_one_cached(&client, "SELECT 1", &[])
-                    .await
-                    .unwrap();
+                let (client, _) = read_backend(&db, policy).await.unwrap();
                 if sample >= 20 {
-                    checkout_us.push(checkout);
                     request_us.push(started.elapsed().as_micros());
                 }
                 drop(client);
             }
-            checkout_us.sort_unstable();
             request_us.sort_unstable();
-            assert_eq!(checkout_us.len(), 500);
             assert_eq!(request_us.len(), 500);
             let mut failures = 0;
             let mut terminated_backend_reads = 0;
@@ -1096,6 +1542,7 @@ mod tests {
                 drop(client);
             }
             assert_eq!(recovery_us.len(), 25);
+            assert_eq!(failures, 0, "{policy} surfaced a dead idle connection");
             recovery_us.sort_unstable();
             // Interrupt an in-flight transaction; it must fail and never be replayed.
             let id = if policy == "verified" { 1_i64 } else { 2_i64 };
@@ -1168,9 +1615,8 @@ mod tests {
                 .await
                 .unwrap();
             println!(
-                "recycling policy={policy} samples=500 checkout_p95_us={} checkout_p99_us={} request_p95_us={} request_p99_us={} terminated_idle=25 failed_reads={failures} terminated_backend_reads={terminated_backend_reads} recovery_p99_us={} interrupted_write_count=0 explicit_write_count=1 transaction_recovery_failed_reads={} transaction_recovery_terminated_backend_reads={} transaction_recovery_us={}",
-                checkout_us[474],
-                checkout_us[494],
+                "recycling policy={policy} samples=500 request_p50_us={} request_p95_us={} request_p99_us={} terminated_idle=25 failed_reads={failures} terminated_backend_reads={terminated_backend_reads} recovery_p99_us={} interrupted_write_count=0 explicit_write_count=1 transaction_recovery_failed_reads={} transaction_recovery_terminated_backend_reads={} transaction_recovery_us={}",
+                request_us[249],
                 request_us[474],
                 request_us[494],
                 recovery_us[24],
@@ -1216,7 +1662,6 @@ mod tests {
     #[actix_web::test]
     #[ignore = "explicit PostgreSQL TCP partition and lost commit acknowledgement injection"]
     async fn recycling_network_faults_never_replay_ambiguous_commits() {
-        use super::RecyclingMethod;
         let config = Config::from_env().unwrap();
         let pg = config
             .database_url
@@ -1241,10 +1686,7 @@ mod tests {
             )
             .await
             .unwrap();
-        for (name, policy, id) in [
-            ("verified", RecyclingMethod::Verified, 10_i64),
-            ("fast", RecyclingMethod::Fast, 20_i64),
-        ] {
+        for (name, id) in [("verified", 10_i64), ("first read", 20_i64)] {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
@@ -1285,14 +1727,9 @@ mod tests {
                 max_lifetime: Duration::from_secs(1800),
                 lifetime_jitter: Duration::from_secs(600),
             };
-            let db = Database::create_with_recycling(
-                &proxy_url,
-                settings,
-                Metrics::new(&config),
-                policy,
-            )
-            .await
-            .unwrap();
+            let db = Database::create(&proxy_url, settings, Metrics::new(&config))
+                .await
+                .unwrap();
             admin
                 .execute("DELETE FROM performance_network_writes WHERE id=$1", &[&id])
                 .await

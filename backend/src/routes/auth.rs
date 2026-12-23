@@ -70,6 +70,10 @@ struct JsonLoginResponse {
     user: crate::auth::AuthUser,
     csrf_token: String,
     next: String,
+    /// What `/api/vault/unlock-material` answers for the new session, so the
+    /// browser can start unlocking without another round trip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlock_material: Option<super::vault::UnlockMaterialResponse>,
 }
 
 #[derive(Deserialize)]
@@ -90,7 +94,7 @@ pub async fn info(
     }
     let row = state
         .db
-        .query_opt(
+        .query_opt_idempotent(
             "
                 SELECT COALESCE(auth_version, 0::smallint) AS auth_version, auth_kdf_salt
                 FROM users
@@ -148,28 +152,7 @@ pub async fn login(
     let token_hash = hash_session_token(&token);
     let csrf_token = create_session_token()?;
 
-    state
-        .db
-        .execute(
-            "
-                INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
-                VALUES (
-                  gen_random_uuid()::text,
-                  $1,
-                  $2,
-                  $3,
-                  now() + ($4::bigint * interval '1 second')
-                )
-            ",
-            &[
-                &user.id,
-                &token_hash.as_slice(),
-                &csrf_token,
-                &session_seconds,
-            ],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
+    create_session(&state, &user.id, &token_hash, &csrf_token, session_seconds).await?;
 
     let location = safe_next_path(form.next.as_deref())
         .unwrap_or("/files")
@@ -217,28 +200,20 @@ pub async fn login_json(
     let token = create_session_token()?;
     let token_hash = hash_session_token(&token);
     let csrf_token = create_session_token()?;
-    state
-        .db
-        .execute(
-            "
-                INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
-                VALUES (
-                  gen_random_uuid()::text,
-                  $1,
-                  $2,
-                  $3,
-                  now() + ($4::bigint * interval '1 second')
-                )
-            ",
-            &[
-                &user.id,
-                &token_hash.as_slice(),
-                &csrf_token,
-                &session_seconds,
-            ],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
+    let material = async {
+        if user.vault_configured && user.e2ee_mode != "off" {
+            super::vault::login_unlock_material(&state, &user.id).await
+        } else {
+            None
+        }
+    };
+    // Creating the session proves the request's connection first; the read
+    // waits for that and then uses the same connection.
+    let (session, unlock_material) = tokio::join!(
+        create_session(&state, &user.id, &token_hash, &csrf_token, session_seconds),
+        material,
+    );
+    session?;
     let next = safe_next_path(body.next.as_deref())
         .unwrap_or("/files")
         .to_owned();
@@ -252,6 +227,7 @@ pub async fn login_json(
             user,
             csrf_token,
             next,
+            unlock_material,
         }))
 }
 
@@ -462,6 +438,36 @@ fn forwarded_client_address(headers: &HeaderMap) -> Option<IpAddr> {
         .parse::<IpAddr>()
         .ok()
         .map(|address| address.to_canonical())
+}
+
+/// Stores a new session. The token hash is unique and was generated for this
+/// call alone, so running the statement twice still leaves one session.
+async fn create_session(
+    state: &AppState,
+    user_id: &str,
+    token_hash: &[u8; 32],
+    csrf_token: &str,
+    seconds: i64,
+) -> Result<()> {
+    state
+        .db
+        .execute_idempotent(
+            "
+                INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                VALUES (
+                  gen_random_uuid()::text,
+                  $1,
+                  $2,
+                  $3,
+                  now() + ($4::bigint * interval '1 second')
+                )
+                ON CONFLICT (token_hash) DO NOTHING
+            ",
+            &[&user_id, &token_hash.as_slice(), &csrf_token, &seconds],
+        )
+        .await
+        .map_err(crate::db::http_error)?;
+    Ok(())
 }
 
 pub(super) fn create_session_token() -> Result<String> {
@@ -727,6 +733,151 @@ mod tests {
             encode_query_component("/s/a b?x=1&y=2"),
             "%2Fs%2Fa%20b%3Fx%3D1%26y%3D2"
         );
+    }
+
+    /// Signs in through the real route and returns the status and the body.
+    async fn sign_in(
+        state: &actix_web::web::Data<crate::state::AppState>,
+        username: &str,
+        password: &str,
+    ) -> (u16, serde_json::Value) {
+        use actix_web::FromRequest;
+
+        let body = serde_json::json!({ "username": username, "legacyPassword": password });
+        let (request, mut payload) = actix_web::test::TestRequest::post()
+            .insert_header(("content-type", "application/json"))
+            .set_payload(body.to_string())
+            .to_http_parts();
+        let payload = actix_web::web::Payload::from_request(&request, &mut payload)
+            .await
+            .unwrap();
+        let (response, checkouts) =
+            crate::db::scope_request(super::login_json(state.clone(), request, payload)).await;
+        let response = response.unwrap();
+        let status = response.status().as_u16();
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        // One connection for the password lookup and one shared by the session
+        // insert and the vault read, on both sides of the password check.
+        assert!(checkouts <= 2, "{checkouts} checkouts");
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn login_carries_the_unlock_material_of_the_signed_in_vault_only() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let with_vault = format!("usr_login_vault_{suffix}");
+        let without_vault = format!("usr_login_plain_{suffix}");
+        let password_hash = bcrypt::hash("fixture password", 4).unwrap();
+        for user in [&with_vault, &without_vault] {
+            state
+                .db
+                .execute(
+                    "INSERT INTO users(id,username,password_hash,role,status) VALUES($1,$1,$2,'user','active')",
+                    &[user, &password_hash],
+                )
+                .await
+                .unwrap();
+        }
+        // Every value is derived from the user, so a row of another account
+        // could not pass for this one.
+        let bytes = |label: &str, length: usize| {
+            use sha2::Digest;
+            sha2::Sha256::digest(format!("{label}:{with_vault}"))
+                .iter()
+                .copied()
+                .cycle()
+                .take(length)
+                .collect::<Vec<u8>>()
+        };
+        state
+            .db
+            .execute(
+                "INSERT INTO user_vaults (user_id, kdf_algorithm, kdf_salt, kdf_operations,
+                   kdf_memory_bytes, kdf_output_bytes, password_wrapper_id,
+                   password_root_ciphertext, recovery_salt, recovery_wrapper_id,
+                   recovery_root_ciphertext, identity_record_id, identity_private_ciphertext)
+                 VALUES ($1, 'argon2id13', $2, 3, 268435456, 32, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &with_vault,
+                    &bytes("salt", 16),
+                    &bytes("password-wrapper", 16),
+                    &bytes("password-root", 48),
+                    &bytes("recovery-salt", 16),
+                    &bytes("recovery-wrapper", 16),
+                    &bytes("recovery-root", 48),
+                    &bytes("identity-record", 16),
+                    &bytes("identity-private", 96),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .execute(
+                "INSERT INTO vault_identity_keys (user_id, key_version, x25519_public_key,
+                   ed25519_public_key, fingerprint_sha256) VALUES ($1, 1, $2, $3, $4)",
+                &[
+                    &with_vault,
+                    &bytes("x25519", 32),
+                    &bytes("ed25519", 32),
+                    &bytes("fingerprint", 32),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (status, login) = sign_in(&state, &with_vault, "fixture password").await;
+        assert_eq!(status, 200);
+        assert_eq!(login["user"]["id"], with_vault.as_str());
+        let expected = super::super::vault::login_unlock_material(&state, &with_vault)
+            .await
+            .unwrap();
+        assert_eq!(
+            login["unlockMaterial"],
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(login["unlockMaterial"]["kdf"]["algorithm"], "argon2id13");
+        let sessions: i64 = state
+            .db
+            .query_one(
+                "SELECT count(*) FROM sessions WHERE user_id = $1",
+                &[&with_vault],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(sessions, 1);
+
+        // An account without a vault signs in as before, without the field.
+        let (status, login) = sign_in(&state, &without_vault, "fixture password").await;
+        assert_eq!(status, 200);
+        assert!(login.get("unlockMaterial").is_none(), "{login}");
+
+        // A wrong password gets neither a session nor any vault data.
+        let (status, login) = sign_in(&state, &with_vault, "wrong password").await;
+        assert_eq!(status, 401);
+        assert!(login.is_null(), "{login}");
+
+        for user in [&with_vault, &without_vault] {
+            state
+                .db
+                .execute("DELETE FROM users WHERE id = $1", &[user])
+                .await
+                .unwrap();
+        }
     }
 
     #[test]

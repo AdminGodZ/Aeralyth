@@ -449,6 +449,9 @@ function FileContent({
                 <div className="flex shrink-0 justify-end border-t px-4 py-3">
                   <Button asChild variant="outline">
                     <IntentLink
+                      // Paging keeps the pointer still, so no hover announces
+                      // the next click.
+                      idlePrefetch
                       href={{
                         pathname: `/${section.key}`,
                         query: {

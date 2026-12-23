@@ -117,3 +117,37 @@ DO $$ BEGIN
   THEN RAISE EXCEPTION 'encrypted cascade delete lost the former recipient'; END IF;
 END $$;
 TRUNCATE realtime_outbox, realtime_events, realtime_audience_jobs, realtime_audience_deliveries;
+
+-- A dispatcher that planned its statements while the queue was empty and
+-- vacuumed must stay fast once the queue fills. Before migration 048 this
+-- dispatch ran into the 10 second statement timeout of the listener.
+VACUUM ANALYZE realtime_outbox, realtime_audience_jobs, realtime_audience_deliveries;
+SELECT realtime_dispatch();
+-- Transactions 1 to 20 are finished, and 5 still has an event to publish.
+-- Every later one has nine completed jobs held back by a pending one.
+INSERT INTO realtime_audience_jobs (transaction_id, kind, owner_id, entity_id, complete)
+SELECT ((n - 1) / 10 + 1)::text::xid8, 'node', 'usr_rt_owner', 'fil_rt_plan_' || n, n <= 200 OR n % 10 <> 0
+FROM generate_series(1, 3000) n;
+INSERT INTO realtime_audience_deliveries (transaction_id, user_id, scope)
+SELECT ((n - 1) / 10 + 1)::text::xid8, 'usr_rt_plan_' || n, 'shared' FROM generate_series(1, 3000) n;
+INSERT INTO realtime_outbox (transaction_id, user_id, scope) VALUES ('5', 'usr_rt_recipient', 'shared');
+SET statement_timeout = '2s';
+SELECT realtime_dispatch();
+RESET statement_timeout;
+DO $$ BEGIN
+  -- Eight steps finish the pending jobs of 21 and 22. Those and the first 20
+  -- are reclaimed; all other completed jobs stay as the dedup fence.
+  IF EXISTS (SELECT 1 FROM realtime_audience_jobs WHERE transaction_id <= '22')
+    OR (SELECT count(*) FROM realtime_audience_jobs WHERE complete) <> 278 * 9
+    OR (SELECT count(*) FROM realtime_audience_jobs WHERE NOT complete) <> 278
+  THEN RAISE EXCEPTION 'cleanup broke the completed-job fence of a filled queue'; END IF;
+  IF EXISTS (SELECT 1 FROM realtime_audience_deliveries WHERE transaction_id <= '22' AND transaction_id <> '5')
+    OR (SELECT count(*) FROM realtime_audience_deliveries WHERE transaction_id = '5') <> 10
+    OR (SELECT count(*) FROM realtime_audience_deliveries WHERE transaction_id > '22') <> 2780
+  THEN RAISE EXCEPTION 'cleanup broke the delivery fence of a filled queue'; END IF;
+  -- Replacing either function without its settings would bring the plans back.
+  IF (SELECT count(*) FROM pg_proc WHERE oid IN ('realtime_expand_audiences()'::regprocedure, 'realtime_dispatch()'::regprocedure)
+      AND proconfig @> ARRAY['enable_nestloop=off', 'enable_seqscan=off']) <> 2
+  THEN RAISE EXCEPTION 'a realtime dispatch function lost its planner settings'; END IF;
+END $$;
+TRUNCATE realtime_outbox, realtime_events, realtime_audience_jobs, realtime_audience_deliveries;

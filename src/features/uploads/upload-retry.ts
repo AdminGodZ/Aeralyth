@@ -1,4 +1,7 @@
 const DEFAULT_UPLOAD_ATTEMPTS = 3;
+// A dropped connection costs nothing to try again, while giving up throws away
+// everything already uploaded; these attempts span several seconds.
+const UNREACHABLE_UPLOAD_ATTEMPTS = 6;
 const RETRY_BASE_DELAY_MS = 400;
 const RETRY_MAX_DELAY_MS = 10_000;
 
@@ -40,10 +43,7 @@ export class UploadRequestError extends Error {
 }
 
 export function getUploadFailureMessage(error: unknown): string {
-  if (
-    error instanceof TypeError ||
-    (error instanceof UploadRequestError && error.networkFailure)
-  ) {
+  if (isUnreachable(error)) {
     return "The upload could not be confirmed. Check your connection and try again. If it keeps failing, contact the administrator.";
   }
   if (error instanceof UploadRequestError && error.status === 403) {
@@ -52,6 +52,14 @@ export function getUploadFailureMessage(error: unknown): string {
   return error instanceof Error && error.message
     ? error.message
     : "The upload could not finish. Please try again.";
+}
+
+/** The request got no answer, so nothing says whether it arrived. */
+function isUnreachable(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    (error instanceof UploadRequestError && error.networkFailure)
+  );
 }
 
 type UploadRetryAction = "fail" | "refresh-url" | "retry";
@@ -104,7 +112,6 @@ export function retryDelayMilliseconds(
 
 export async function runUploadWithRetry<T>({
   initialUrl,
-  maxAttempts = DEFAULT_UPLOAD_ATTEMPTS,
   onAttemptStart,
   random,
   refreshUrl,
@@ -113,7 +120,6 @@ export async function runUploadWithRetry<T>({
   wait = waitForUploadRetry,
 }: {
   initialUrl: string;
-  maxAttempts?: number;
   onAttemptStart?(): void;
   random?: () => number;
   refreshUrl?: () => Promise<string>;
@@ -122,9 +128,8 @@ export async function runUploadWithRetry<T>({
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }): Promise<T> {
   let url = initialUrl;
-  let lastError: unknown;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     throwIfUploadAborted(signal);
     onAttemptStart?.();
 
@@ -132,9 +137,11 @@ export async function runUploadWithRetry<T>({
       return await request(url);
     } catch (error) {
       if (signal.aborted || isUploadAbortError(error)) throw error;
-      lastError = error;
       const action = classifyUploadFailure(error);
-      if (action === "fail" || attempt + 1 >= maxAttempts) throw error;
+      const attempts = isUnreachable(error)
+        ? UNREACHABLE_UPLOAD_ATTEMPTS
+        : DEFAULT_UPLOAD_ATTEMPTS;
+      if (action === "fail" || attempt + 1 >= attempts) throw error;
 
       if (action === "refresh-url") {
         if (!refreshUrl) throw error;
@@ -145,10 +152,6 @@ export async function runUploadWithRetry<T>({
       await wait(retryDelayMilliseconds(error, attempt, random), signal);
     }
   }
-
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("The object upload failed after multiple attempts.");
 }
 
 export function waitForUploadRetry(

@@ -164,6 +164,8 @@ type DecryptionSession = {
   ciphertextLength: number;
   chunkCount: number;
   decryptedChunks: number;
+  /** Chunks taken so far by a session that accepts any order, else null. */
+  submittedChunks: Set<number> | null;
   leaves: Uint8Array[];
   expectedMerkleRoot: Uint8Array;
 };
@@ -522,7 +524,10 @@ async function dispatch(
       return {
         result: {
           type: "startDecryption",
-          result: await startDecryption(request.plan),
+          result: await startDecryption(
+            request.plan,
+            request.anyOrder === true,
+          ),
         },
       };
     case "decryptChunk": {
@@ -2591,6 +2596,7 @@ function transactionComplete(transaction: IDBTransaction): Promise<void> {
 
 async function startDecryption(
   plan: VaultDownloadPlan,
+  anyOrder: boolean,
 ): Promise<VaultDecryptionStart> {
   requirePlanSession(plan);
   const sessionGeneration = vaultSessionGeneration;
@@ -2626,6 +2632,7 @@ async function startDecryption(
     ciphertextLength: plan.ciphertextLength,
     chunkCount: plan.chunkCount,
     decryptedChunks: 0,
+    submittedChunks: anyOrder ? new Set() : null,
     leaves: [],
     expectedMerkleRoot: fromBase64Url(plan.ciphertextMerkleRoot),
   });
@@ -2643,10 +2650,14 @@ async function decryptChunk(
     throw new Error("The decryption session is no longer available.");
   }
   assertDecryptionSessionActive(sessionId, session);
-  if (
-    chunkIndex !== session.decryptedChunks ||
-    chunkIndex >= session.chunkCount
-  ) {
+  // Playback may submit chunks in any order, but still each exactly once, so
+  // finalizing always covers the leaf of every chunk that was decrypted.
+  const expected = session.submittedChunks
+    ? Number.isSafeInteger(chunkIndex) &&
+      chunkIndex >= 0 &&
+      !session.submittedChunks.has(chunkIndex)
+    : chunkIndex === session.decryptedChunks;
+  if (!expected || chunkIndex >= session.chunkCount) {
     wipe(ciphertext);
     throw new Error(
       "Ciphertext chunks must be submitted exactly once and in order.",
@@ -2670,6 +2681,7 @@ async function decryptChunk(
   let leaf: Uint8Array | null = null;
   let padded: Uint8Array<ArrayBuffer> | null = null;
   session.decryptedChunks += 1;
+  session.submittedChunks?.add(chunkIndex);
   try {
     // Wait for both operations even on failure, so the finally block also
     // wipes a successful decrypt whose sibling digest failed.

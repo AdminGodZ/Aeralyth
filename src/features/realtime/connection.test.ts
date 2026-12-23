@@ -68,6 +68,22 @@ describe("realtime stream recovery", () => {
     expect(changed).toHaveBeenLastCalledWith(files, false);
   });
 
+  it("is live only while an open stream has delivered a frame", async () => {
+    expect(connection.live).toBe(false);
+    FakeSource.instances[0].emit("checkpoint");
+    expect(connection.live).toBe(true);
+    FakeSource.instances[0].onerror?.();
+    expect(connection.live).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    // Reconnected, but changes missed in between may not have arrived yet.
+    expect(FakeSource.instances).toHaveLength(2);
+    expect(connection.live).toBe(false);
+    FakeSource.instances[1].emit("checkpoint");
+    expect(connection.live).toBe(true);
+    connection.setActive(false);
+    expect(connection.live).toBe(false);
+  });
+
   it("serializes replay and reconnect through one jittered recovery budget", async () => {
     const source = FakeSource.instances[0];
     source.emit("reset");

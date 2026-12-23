@@ -11,7 +11,14 @@ import {
   Music,
   X,
 } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -26,32 +33,40 @@ import {
   copyKindOf,
 } from "@/features/vault/copy-to-clipboard";
 import {
+  hasCachedPreview,
   MAX_PREVIEW_BYTES,
   MAX_PREVIEW_LOOKAHEAD_BYTES,
+  openPreview,
   type PreviewKind,
+  type PreviewVault,
   prefetchPreview,
   previewBlobType,
+  previewStreams,
   readPreview,
+  rememberPlayedPreview,
 } from "@/features/vault/file-preview";
+import { EncryptedMediaFile } from "@/features/vault/media-stream";
 import { useOptionalVault } from "@/features/vault/vault-provider";
 import { isAbortError } from "@/lib/abort";
+import { randomFileToken } from "@/lib/browser-download";
 import { formatBytes } from "@/lib/format";
+import { canStreamMedia, mediaPaths, serveMedia } from "@/lib/stream-download";
+import { cn } from "@/lib/utils";
 
 /** Long text files show their beginning; the rest is a download away. */
 const MAX_TEXT_PREVIEW_CHARACTERS = 1_000_000;
 
 /**
- * Reads a file for preview outside the owner's vault, such as on a share-link
- * page. Without one, previews read through the signed-in owner's vault.
+ * What previews read through outside the owner's vault, such as on a
+ * share-link page. Without one they read through the signed-in owner's vault.
  */
-export type FilePreviewReader = (
-  entryId: string,
-  options: { signal: AbortSignal; onProgress(value: number): void },
-) => Promise<{ blob: Blob; mimeType: string | null }>;
+export const PreviewVaultContext = createContext<PreviewVault | null>(null);
 
-export const FilePreviewReaderContext = createContext<FilePreviewReader | null>(
-  null,
-);
+function usePreviewVault(): PreviewVault | null {
+  const provided = useContext(PreviewVaultContext);
+  const owner = useOptionalVault();
+  return provided ?? owner;
+}
 
 export type FilePreviewEntry = {
   id: string;
@@ -71,6 +86,13 @@ type PreviewState =
       blob: Blob;
       text: string | null;
       truncated: boolean;
+    }
+  | {
+      status: "streaming";
+      media: EncryptedMediaFile;
+      type: string;
+      /** Reads the whole file instead when the player frame cannot load. */
+      onUnavailable(): void;
     }
   | { status: "too-large" }
   | { status: "error"; message: string };
@@ -247,16 +269,20 @@ function PreviewBody({
   const [renderFailed, setRenderFailed] = useState(false);
 
   if (state.status === "loading") {
-    return (
-      <p
-        role="status"
-        className="flex items-center gap-2 text-sm text-muted-foreground"
-      >
-        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-        Decrypting {KIND_LABELS[entry.kind]}
-        {state.progress === null ? "…" : ` ${Math.round(state.progress)}%`}
-      </p>
+    return <PreviewLoading kind={entry.kind} progress={state.progress} />;
+  }
+
+  if (state.status === "streaming" && !renderFailed) {
+    const player = (
+      <StreamedPlayer
+        entry={entry}
+        media={state.media}
+        type={state.type}
+        onUnavailable={state.onUnavailable}
+        onError={() => setRenderFailed(true)}
+      />
     );
+    return entry.kind === "audio" ? <AudioFrame>{player}</AudioFrame> : player;
   }
 
   if (state.status === "ready" && !renderFailed) {
@@ -285,11 +311,7 @@ function PreviewBody({
         );
       case "audio":
         return (
-          <div className="flex w-full max-w-md flex-col items-center gap-4">
-            <Music
-              className="size-10 text-muted-foreground"
-              aria-hidden="true"
-            />
+          <AudioFrame>
             {/* biome-ignore lint/a11y/useMediaCaption: files from the vault carry no caption tracks. */}
             <audio
               src={state.url}
@@ -297,7 +319,7 @@ function PreviewBody({
               className="w-full"
               onError={() => setRenderFailed(true)}
             />
-          </div>
+          </AudioFrame>
         );
       case "pdf":
         return (
@@ -346,6 +368,130 @@ function PreviewBody({
         Download instead
       </Button>
     </div>
+  );
+}
+
+function PreviewLoading({
+  kind,
+  progress,
+}: {
+  kind: PreviewKind;
+  progress: number | null;
+}) {
+  return (
+    <p
+      role="status"
+      className="flex items-center gap-2 text-sm text-muted-foreground"
+    >
+      <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+      Decrypting {KIND_LABELS[kind]}
+      {progress === null ? "…" : ` ${Math.round(progress)}%`}
+    </p>
+  );
+}
+
+function AudioFrame({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex w-full max-w-md flex-col items-center gap-4">
+      <Music className="size-10 text-muted-foreground" aria-hidden="true" />
+      {children}
+    </div>
+  );
+}
+
+/** The player document answers at once; past this it is not coming. */
+const PLAYER_FRAME_TIMEOUT_MS = 5_000;
+
+/**
+ * Plays a file that is still downloading. The player sits in an empty document
+ * inside the download worker's scope, because only from there does the browser
+ * ask the worker for its bytes (see public/download-sw.js). It looks and
+ * behaves like a player in this page: same size, same colors, same keys.
+ */
+function StreamedPlayer({
+  entry,
+  media,
+  type,
+  onUnavailable,
+  onError,
+}: {
+  entry: FilePreviewEntry;
+  media: EncryptedMediaFile;
+  type: string;
+  onUnavailable(): void;
+  onError(): void;
+}) {
+  const [id] = useState(randomFileToken);
+  const [ready, setReady] = useState(false);
+  const stopRef = useRef<(() => void) | null>(null);
+  const paths = mediaPaths(id);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (!stopRef.current) onUnavailable();
+    }, PLAYER_FRAME_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timer);
+      stopRef.current?.();
+      stopRef.current = null;
+    };
+  }, [onUnavailable]);
+
+  const start = (frame: HTMLIFrameElement) => {
+    const { contentWindow: view, contentDocument: page } = frame;
+    if (stopRef.current) return;
+    if (!view || !page || view.location.pathname !== paths.player) {
+      onUnavailable();
+      return;
+    }
+    stopRef.current = serveMedia(view, media, type);
+    const style = getComputedStyle(frame);
+    // Matching color schemes keep the frame's background transparent.
+    page.documentElement.style.cssText = `height:100%;color-scheme:${style.colorScheme}`;
+    page.body.style.cssText =
+      "margin:0;height:100%;display:flex;align-items:center;justify-content:center";
+    const player = page.createElement(
+      entry.kind === "audio" ? "audio" : "video",
+    ) as HTMLVideoElement;
+    player.controls = true;
+    player.playsInline = true;
+    player.style.cssText =
+      entry.kind === "audio"
+        ? "width:100%"
+        : `max-width:100%;max-height:100%;background:black;border-radius:${style.borderRadius}`;
+    player.addEventListener("loadedmetadata", () => setReady(true));
+    player.addEventListener("error", onError);
+    // Escape closes the preview and arrows step through files, except on the
+    // player itself, which keeps its arrow keys.
+    view.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" && event.target === player) return;
+      const forwarded = new KeyboardEvent("keydown", {
+        key: event.key,
+        code: event.code,
+        bubbles: true,
+        cancelable: true,
+      });
+      if (!frame.dispatchEvent(forwarded)) event.preventDefault();
+    });
+    player.src = paths.media;
+    page.body.append(player);
+  };
+
+  return (
+    <>
+      {ready ? null : <PreviewLoading kind={entry.kind} progress={null} />}
+      <iframe
+        src={paths.player}
+        title={entry.name}
+        allow="autoplay; fullscreen; picture-in-picture"
+        className={cn(
+          "w-full rounded-md",
+          entry.kind === "audio" ? "h-14" : "h-full",
+          !ready && "invisible absolute",
+        )}
+        onLoad={(event) => start(event.currentTarget)}
+      />
+    </>
   );
 }
 
@@ -423,12 +569,10 @@ function usePreviewLookahead(
   next: FilePreviewEntry | null,
   previous: FilePreviewEntry | null,
 ): void {
-  // A share-link page reads through its own reader and has no vault to
-  // read ahead with.
-  const reader = useContext(FilePreviewReaderContext);
-  const vault = useOptionalVault();
-  const client = reader ? null : (vault?.client ?? null);
+  const vault = usePreviewVault();
+  const client = vault?.client ?? null;
   const openNode = vault?.openNode ?? null;
+  const getPlan = vault?.getPlan;
   // The listing rebuilds these objects on every render; the effect follows
   // the files they name instead.
   const neighboursRef = useRef({ next, previous });
@@ -449,15 +593,14 @@ function usePreviewLookahead(
           neighbour.kind === "text") &&
         neighbour.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES
       ) {
-        prefetchPreview(neighbour, { client, openNode });
+        prefetchPreview(neighbour, { client, openNode, getPlan });
       }
     }
-  }, [client, nextKey, openNode, previousKey, ready]);
+  }, [client, getPlan, nextKey, openNode, previousKey, ready]);
 }
 
 function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
-  const reader = useContext(FilePreviewReaderContext);
-  const vault = useOptionalVault();
+  const vault = usePreviewVault();
   // Each state names the file it belongs to, so switching files never shows
   // the previous file's revoked URL.
   const [tagged, setTagged] = useState<{
@@ -474,8 +617,18 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     : false;
   const client = vault?.client ?? null;
   const openNode = vault?.openNode ?? null;
+  const getPlan = vault?.getPlan;
+  const streams = previewStreams(kind, entry?.sizeBytes ?? 0);
+  // The one file whose player frame could not load, if any.
+  const [unstreamedKey, setUnstreamedKey] = useState<string | null>(null);
   // The record hash restarts the preview when the file is replaced while open.
   const previewKey = entryId ? `${entryId}:${recordHash ?? ""}` : null;
+  const streamable =
+    streams && e2eeState === "encrypted" && unstreamedKey !== previewKey;
+  const readWhole = useCallback(
+    () => setUnstreamedKey(previewKey),
+    [previewKey],
+  );
 
   useEffect(() => {
     if (!entryId || !previewKey || !kind) return;
@@ -487,9 +640,48 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     }
     const controller = new AbortController();
     let objectUrl: string | null = null;
+    let media: EncryptedMediaFile | null = null;
+    const fail = (failure: unknown) => {
+      if (controller.signal.aborted || isAbortError(failure)) return;
+      setState({
+        status: "error",
+        message:
+          failure instanceof Error && failure.message
+            ? failure.message
+            : "The file could not be previewed.",
+      });
+    };
     setState({ status: "loading", progress: null });
     void (async () => {
       try {
+        if (!openNode) throw new Error("Unlock the vault to open this file.");
+        const access = { client, openNode, getPlan };
+        const target = {
+          id: entryId,
+          e2eeState,
+          vaultRecordHash: recordHash,
+        };
+        if (streamable && !hasCachedPreview(target)) {
+          const [supported, opened] = await Promise.all([
+            canStreamMedia(),
+            openPreview(target, access, controller.signal),
+          ]);
+          controller.signal.throwIfAborted();
+          if (supported) {
+            media = new EncryptedMediaFile(opened);
+            rememberPlayedPreview(target, opened, media);
+            // The whole file is verified once it has arrived. A file that
+            // fails then stops playing.
+            media.verified.catch(fail);
+            setState({
+              status: "streaming",
+              media,
+              type: previewBlobType(kind, opened.manifest.mimeType ?? mimeType),
+              onUnavailable: readWhole,
+            });
+            return;
+          }
+        }
         const options = {
           signal: controller.signal,
           onProgress(progress: number) {
@@ -498,18 +690,7 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
             }
           },
         };
-        let read: { blob: Blob; mimeType: string | null };
-        if (reader) {
-          read = await reader(entryId, options);
-        } else if (openNode) {
-          read = await readPreview(
-            { id: entryId, e2eeState, vaultRecordHash: recordHash },
-            { client, openNode },
-            options,
-          );
-        } else {
-          throw new Error("Unlock the vault to open this file.");
-        }
+        const read = await readPreview(target, access, options);
         // The blob gets the type it is shown as: a PDF opens in the viewer and
         // text never renders as markup.
         const blob = new Blob([read.blob], {
@@ -526,30 +707,26 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
         objectUrl = URL.createObjectURL(blob);
         setState({ status: "ready", url: objectUrl, blob, text, truncated });
       } catch (failure) {
-        if (controller.signal.aborted || isAbortError(failure)) return;
-        setState({
-          status: "error",
-          message:
-            failure instanceof Error && failure.message
-              ? failure.message
-              : "The file could not be previewed.",
-        });
+        fail(failure);
       }
     })();
     return () => {
       controller.abort();
+      media?.close();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [
     client,
     e2eeState,
     entryId,
+    getPlan,
     kind,
     mimeType,
     openNode,
     previewKey,
-    reader,
+    readWhole,
     recordHash,
+    streamable,
     tooLarge,
   ]);
 

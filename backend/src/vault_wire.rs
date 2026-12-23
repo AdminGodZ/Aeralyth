@@ -14,7 +14,9 @@ const FOLDER_BATCH: u8 = 5;
 const INLINE_UPLOAD_BATCH: u8 = 6;
 const CREATE_SHARE_LINK: u8 = 7;
 pub const MAX_INLINE_UPLOADS: usize = 64;
-pub const MAX_INLINE_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// One full 4 MiB crypto chunk and its tag, rounded up. The request body limit
+/// bounds what a batch holds in memory, whatever the size of its files.
+pub const MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 const NULL_LENGTH: u32 = u32::MAX;
 
 #[derive(Debug)]

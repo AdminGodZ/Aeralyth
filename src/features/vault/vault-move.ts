@@ -30,7 +30,7 @@ type MoveDependencies = {
 export type PrefetchedMovePlans = {
   /** The node's plan. Used for the first attempt only; a retry reads afresh. */
   plan?: VaultDownloadPlan;
-  /** The destination folder's plan, which opens its key. */
+  /** The destination's plan, which opens its key. First attempt only, too. */
   destinationPlan?: VaultDownloadPlan;
 };
 
@@ -63,7 +63,11 @@ export async function moveVaultNode(
     // Opening the node also opens any locked ancestors its key is wrapped by.
     await openNode(nodeId, plan, signal);
     if (destinationId) {
-      await openNode(destinationId, prefetched.destinationPlan, signal);
+      await openNode(
+        destinationId,
+        attempt === 0 ? prefetched.destinationPlan : undefined,
+        signal,
+      );
     }
     signal?.throwIfAborted();
     let moved: VaultRenameResult | null = null;

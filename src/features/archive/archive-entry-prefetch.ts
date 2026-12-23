@@ -18,16 +18,23 @@ const CANCEL_MESSAGE = "The archive download was canceled.";
 /**
  * Content requests open at once, counting the one the ZIP writer is reading.
  * Storage speaks HTTP/1.1, where a browser opens at most six connections per
- * host; five leave one for everything else on the page.
+ * host. A larger file holds its connection until the writer has read it, so
+ * five leave one for everything else on the page.
  */
 export const MAX_ARCHIVE_CONTENT_REQUESTS = 5;
+/**
+ * The same limit for files read whole. Their requests end by themselves, and
+ * two more than there are connections keep every connection busy while other
+ * files are being decrypted.
+ */
+export const MAX_ARCHIVE_SMALL_CONTENT_REQUESTS = 8;
 /** Content buffered for files the ZIP writer has not reached yet. */
 export const MAX_ARCHIVE_LOOKAHEAD_BYTES = 64 * 1024 * 1024;
 /**
  * Entries prepared ahead of the one being archived. Download plans are
  * requested in batches just ahead of this window.
  */
-export const ARCHIVE_ENTRY_LOOKAHEAD = 8;
+export const ARCHIVE_ENTRY_LOOKAHEAD = 16;
 /** Files up to one crypto chunk are read whole; larger ones keep one chunk. */
 const MAX_ARCHIVE_ENTRY_LOOKAHEAD_BYTES = VAULT_CRYPTO_CHUNK_BYTES;
 
@@ -53,11 +60,12 @@ export type ArchiveEntryPrefetch = {
 /**
  * Opens the next files' content while the ZIP writer archives the current
  * one, so each small file no longer waits a storage round trip and a
- * decryption-session setup in turn. Entries must be taken in order. Up to
- * `maxRequests` content streams are open at once and at most
- * `maxBufferedBytes` are held for files not taken yet: a small file is read
- * whole, which ends its request, and a larger one stops after its first chunk
- * until the writer reaches it. A failure surfaces when its entry is taken.
+ * decryption-session setup in turn. Entries must be taken in order. A larger
+ * file opens while fewer than `maxRequests` content streams are open, a small
+ * one while fewer than `maxSmallRequests` are, and at most `maxBufferedBytes`
+ * are held for files not taken yet: a small file is read whole, which ends its
+ * request, and a larger one stops after its first chunk until the writer
+ * reaches it. A failure surfaces when its entry is taken.
  * `close` stops every request still open and discards buffered content.
  */
 export function prefetchArchiveEntries<T extends ArchiveEntry>(
@@ -69,6 +77,7 @@ export function prefetchArchiveEntries<T extends ArchiveEntry>(
     signal,
     lookahead = ARCHIVE_ENTRY_LOOKAHEAD,
     maxRequests = MAX_ARCHIVE_CONTENT_REQUESTS,
+    maxSmallRequests = MAX_ARCHIVE_SMALL_CONTENT_REQUESTS,
     maxBufferedBytes = MAX_ARCHIVE_LOOKAHEAD_BYTES,
   }: {
     getPlans: GetDownloadPlans;
@@ -85,6 +94,7 @@ export function prefetchArchiveEntries<T extends ArchiveEntry>(
     signal?: AbortSignal;
     lookahead?: number;
     maxRequests?: number;
+    maxSmallRequests?: number;
     maxBufferedBytes?: number;
   },
 ): ArchiveEntryPrefetch {
@@ -130,7 +140,10 @@ export function prefetchArchiveEntries<T extends ArchiveEntry>(
       if (
         entry.entryType === "file" &&
         index > current &&
-        (requests >= maxRequests ||
+        (requests >=
+          (entry.sizeBytes <= MAX_ARCHIVE_ENTRY_LOOKAHEAD_BYTES
+            ? maxSmallRequests
+            : maxRequests) ||
           bufferedBytes + reservedBytes > maxBufferedBytes)
       ) {
         return;

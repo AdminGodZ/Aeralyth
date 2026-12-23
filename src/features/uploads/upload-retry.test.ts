@@ -72,6 +72,33 @@ describe("upload retry policy", () => {
     expect(wait).toHaveBeenCalledWith(200, expect.any(AbortSignal));
   });
 
+  it("outlasts a few seconds without a connection but not a failing service", async () => {
+    const run = (failing: Error) => {
+      const request = vi.fn().mockRejectedValue(failing);
+      const waits: number[] = [];
+      const result = runUploadWithRetry({
+        initialUrl: "https://storage.invalid/object",
+        request,
+        signal: new AbortController().signal,
+        random: () => 0.5,
+        wait: async (milliseconds) => {
+          waits.push(milliseconds);
+        },
+      });
+      return { request, result, waits };
+    };
+
+    const offline = run(
+      new UploadRequestError({ message: "offline", networkFailure: true }),
+    );
+    await expect(offline.result).rejects.toThrow("offline");
+    expect(offline.waits).toEqual([200, 400, 800, 1_600, 3_200]);
+
+    const failing = run(failure(500));
+    await expect(failing.result).rejects.toThrow("failed 500");
+    expect(failing.request).toHaveBeenCalledTimes(3);
+  });
+
   it("uses Retry-After instead of jitter", () => {
     expect(retryDelayMilliseconds(failure(429, "", "2"), 0, () => 0)).toBe(
       2_000,

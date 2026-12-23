@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { getDashboardSession } from "@/features/dashboard/dashboard-session";
 import { DashboardFrame } from "@/features/dashboard/dashboard-shell";
 import { VaultEarlyStartScript } from "@/features/vault/vault-early-start-script";
+import { getVaultUnlockMaterial } from "@/lib/api";
 import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 
 export const dynamic = "force-dynamic";
@@ -12,8 +13,19 @@ export default async function DashboardLayout({
 }: {
   children: ReactNode;
 }) {
-  const [{ csrfToken, currentUser, realtimeCursor }, cookieStore, headerList] =
-    await Promise.all([getDashboardSession(), cookies(), headers()]);
+  // The unlock material travels with the page: a remembered vault resumes from
+  // it, and asking for it from the browser costs a round trip on every load.
+  const [
+    { csrfToken, currentUser, realtimeCursor },
+    unlockMaterial,
+    cookieStore,
+    headerList,
+  ] = await Promise.all([
+    getDashboardSession(),
+    getVaultUnlockMaterial(),
+    cookies(),
+    headers(),
+  ]);
   const initialSidebarCollapsed =
     cookieStore.get("aeralyth_sidebar_collapsed")?.value === "1";
   const resumesVault =
@@ -24,6 +36,7 @@ export default async function DashboardLayout({
       earlyStart={
         resumesVault ? (
           <VaultEarlyStartScript
+            material={unlockMaterial}
             nonce={headerList.get("x-nonce") ?? undefined}
           />
         ) : null

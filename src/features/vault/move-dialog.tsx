@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronRight, Folder, LoaderCircle } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -13,11 +13,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  type FolderContents,
-  listFolderContents,
-  type ResolveMetadata,
-} from "@/features/vault/vault-folder-listing";
+import type { FolderContents } from "@/features/vault/vault-folder-listing";
+import type { MovePreparation } from "@/features/vault/vault-move-preparation";
 import { isAbortError } from "@/lib/abort";
 
 export type MoveItem = {
@@ -32,6 +29,9 @@ type Listing =
   | { status: "ready"; folderId: string | null; contents: FolderContents }
   | { status: "error"; folderId: string | null; message: string };
 
+/** How long the pointer rests on a folder before its listing is read. */
+const FOLDER_REST_MS = 50;
+
 /**
  * Picks the folder to move items into. It opens on the folder the items are
  * in; clicking a folder opens it, the path above leads back up, and "Move
@@ -40,13 +40,14 @@ type Listing =
 export function MoveDialog({
   items,
   startFolderId,
-  resolveMetadata,
+  preparation,
   onMove,
   onClose,
 }: {
   items: MoveItem[];
   startFolderId: string | null;
-  resolveMetadata: ResolveMetadata;
+  /** Reads folders ahead of the clicks that open them and of the move. */
+  preparation: MovePreparation;
   /** Resolves once everything moved; a rejection keeps the dialog open. */
   onMove(destinationId: string | null): Promise<void>;
   onClose(): void;
@@ -59,17 +60,29 @@ export function MoveDialog({
   const [moving, setMoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const movingIds = new Set(items.map((item) => item.id));
+  const restTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  useEffect(() => () => clearTimeout(restTimerRef.current), []);
+  const prepareMoveInto = useEffectEvent((contents: FolderContents) => {
+    if (
+      items.every((item) => item.parentId === folderId) ||
+      contents.path.some((crumb) => movingIds.has(crumb.id))
+    )
+      return;
+    preparation.rest([...movingIds], folderId);
+  });
 
   useEffect(() => {
-    const controller = new AbortController();
-    setListing({ status: "loading", folderId });
-    listFolderContents(folderId, resolveMetadata, {
-      foldersOnly: true,
-      signal: controller.signal,
-    }).then(
-      (contents) => setListing({ status: "ready", folderId, contents }),
+    let left = false;
+    preparation.folder(folderId).folders.then(
+      (contents) => {
+        if (left) return;
+        setListing({ status: "ready", folderId, contents });
+        prepareMoveInto(contents);
+      },
       (failure: unknown) => {
-        if (isAbortError(failure) || controller.signal.aborted) return;
+        if (left || isAbortError(failure)) return;
         setListing({
           status: "error",
           folderId,
@@ -80,10 +93,22 @@ export function MoveDialog({
         });
       },
     );
-    return () => controller.abort();
-  }, [folderId, resolveMetadata]);
+    return () => {
+      left = true;
+      preparation.leave();
+    };
+  }, [folderId, preparation]);
 
-  const current = listing.folderId === folderId ? listing : null;
+  // A folder read ahead shows at once, without a loading state in between.
+  const settled =
+    listing.folderId === folderId && listing.status !== "loading"
+      ? null
+      : preparation.settledFolders(folderId);
+  const current: Listing | null = settled
+    ? { status: "ready", folderId, contents: settled }
+    : listing.folderId === folderId
+      ? listing
+      : null;
   const path = current?.status === "ready" ? current.contents.path : [];
   const insideMovedFolder = path.some((crumb) => movingIds.has(crumb.id));
   const alreadyHere = items.every((item) => item.parentId === folderId);
@@ -98,6 +123,23 @@ export function MoveDialog({
     if (moving) return;
     setError(null);
     setFolderId(nextFolderId);
+  }
+
+  /** Handlers that read a folder once the pointer rests on it. */
+  function intent(nextFolderId: string | null) {
+    const read = () => {
+      clearTimeout(restTimerRef.current);
+      if (nextFolderId === folderId || moving) return;
+      preparation.prefetch(nextFolderId);
+    };
+    return {
+      onPointerEnter: () => {
+        clearTimeout(restTimerRef.current);
+        restTimerRef.current = setTimeout(read, FOLDER_REST_MS);
+      },
+      onPointerLeave: () => clearTimeout(restTimerRef.current),
+      onPointerDown: read,
+    };
   }
 
   async function moveHere(): Promise<void> {
@@ -141,6 +183,7 @@ export function MoveDialog({
             className="rounded-sm px-1 font-medium text-muted-foreground transition-colors hover:text-foreground disabled:text-foreground"
             disabled={folderId === null}
             onClick={() => open(null)}
+            {...intent(null)}
           >
             Files
           </button>
@@ -155,6 +198,7 @@ export function MoveDialog({
                 className="max-w-40 truncate rounded-sm px-1 text-muted-foreground transition-colors hover:text-foreground disabled:font-medium disabled:text-foreground"
                 disabled={index === path.length - 1}
                 onClick={() => open(crumb.id)}
+                {...intent(crumb.id)}
               >
                 {crumb.name}
               </button>
@@ -175,6 +219,7 @@ export function MoveDialog({
                     type="button"
                     disabled={isMoving || moving}
                     onClick={() => open(folder.id)}
+                    {...(isMoving ? {} : intent(folder.id))}
                     className="flex w-full items-center gap-3 px-3 py-2.5 text-left text-sm transition-colors hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
                   >
                     <Folder

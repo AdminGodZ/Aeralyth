@@ -9,6 +9,7 @@ import {
   Mail,
   ShieldCheck,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import {
   type FormEvent,
   useCallback,
@@ -36,6 +37,10 @@ import {
   INVALID_CREDENTIALS_MESSAGE,
   loginAccount,
 } from "@/features/auth/auth-api";
+import {
+  arrivedWhole,
+  SignInPreparation,
+} from "@/features/auth/sign-in-preparation";
 import type { VaultUnlockMaterial } from "@/features/vault/protocol";
 import {
   getUnlockMaterial,
@@ -47,9 +52,14 @@ import {
   VaultCryptoClient,
   VaultWorkerError,
 } from "@/features/vault/vault-client";
+import { startVaultForDashboard } from "@/features/vault/vault-early-start";
 import { persistVaultResumeSession } from "@/features/vault/vault-resume-client";
 import { vaultSessionStorage } from "@/features/vault/vault-session";
+import { useCameWithDocument } from "@/lib/use-came-with-document";
 import { cn } from "@/lib/utils";
+
+/** Where the API sends a sign-in that did not start from a share link. */
+const DASHBOARD_HOME = "/files";
 
 type PendingMigration = {
   authVersion: number;
@@ -76,6 +86,11 @@ export function OnePasswordLoginForm({
   initialUsername?: string;
   nextPath?: string;
 }) {
+  const router = useRouter();
+  // The dashboard may open in place once, from a page that came with the
+  // document: the router keeps what it fetched for one session, and only a
+  // full load keeps that from the next person who signs in here.
+  const openInPlaceRef = useRef(useCameWithDocument());
   const clientRef = useRef<VaultCryptoClient | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(
@@ -101,6 +116,40 @@ export function OnePasswordLoginForm({
     return clientRef.current;
   }, []);
 
+  const [preparation] = useState(
+    () =>
+      new SignInPreparation(getAccountAuthInfo, (username, password, salt) =>
+        getClient().deriveAuthCredential(username, password, salt),
+      ),
+  );
+  const fieldsRef = useRef({
+    username: initialUsername ?? "",
+    password: "",
+  });
+
+  /** Starts what the submit will need once the form shows it is filled in. */
+  function prepareSignIn(
+    form: HTMLFormElement | null,
+    { credential }: { credential: boolean },
+  ) {
+    if (!form || busy) return;
+    const { username, password } = readCredentials(form);
+    preparation.prepareAccount(username);
+    if (credential) preparation.prepareCredential(username, password);
+  }
+
+  function fieldChanged(form: HTMLFormElement | null) {
+    setError(null);
+    if (!form) return;
+    const previous = fieldsRef.current;
+    const current = readCredentials(form);
+    fieldsRef.current = current;
+    if (arrivedWhole(previous.password, current.password))
+      prepareSignIn(form, { credential: true });
+    else if (arrivedWhole(previous.username, current.username))
+      prepareSignIn(form, { credential: false });
+  }
+
   useEffect(() => {
     // Boot the worker and its WASM while the user types. A worker that fails
     // to start before submit is dropped and the submit starts a fresh one.
@@ -114,27 +163,27 @@ export function OnePasswordLoginForm({
     return () => {
       void clientRef.current?.close();
       clientRef.current = null;
+      preparation.clear();
     };
-  }, [backendUnavailable, getClient]);
+  }, [backendUnavailable, getClient, preparation]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const data = new FormData(event.currentTarget);
-    const username = String(data.get("username") ?? "").trim();
-    const password = String(data.get("password") ?? "");
-    const remember = data.get("remember") !== null;
+    const { username, password } = readCredentials(event.currentTarget);
+    const remember = new FormData(event.currentTarget).get("remember") !== null;
+    let discardDashboard: (() => void) | undefined;
     setBusy(true);
     setError(null);
 
     try {
-      const client = getClient();
-      const authInfo = await getAccountAuthInfo(username);
-      const credential = await client.deriveAuthCredential(
+      const authInfo = await preparation.accountInfo(username);
+      const credential = await preparation.accountCredential(
         username,
         password,
         authInfo.salt,
       );
+      const client = getClient();
       const login = await loginAccount({
         username,
         ...(authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION
@@ -180,7 +229,19 @@ export function OnePasswordLoginForm({
         return;
       }
 
-      const material = await getUnlockMaterial();
+      const material = login.unlockMaterial ?? (await getUnlockMaterial());
+      // The dashboard's page, scripts and worker load while Argon2id runs, and
+      // it then opens without a document load. An account that still has to be
+      // upgraded changes what the page says, so it gets a full load.
+      if (
+        openInPlaceRef.current &&
+        authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION &&
+        login.next === DASHBOARD_HOME
+      ) {
+        openInPlaceRef.current = false;
+        discardDashboard = startVaultForDashboard(material);
+        router.prefetch(login.next, { kind: "full" });
+      }
       try {
         const unlocked = await client.unlock(password, material);
         await persistLoginVaultSession(client, login, unlocked.vaultVersion);
@@ -191,8 +252,10 @@ export function OnePasswordLoginForm({
           login,
           password,
         });
-        navigate(login.next);
+        if (discardDashboard) router.replace(login.next);
+        else navigate(login.next);
       } catch (failure) {
+        discardDashboard?.();
         if (
           failure instanceof VaultWorkerError &&
           failure.code === "INVALID_PASSWORD"
@@ -211,6 +274,7 @@ export function OnePasswordLoginForm({
         throw failure;
       }
     } catch (failure) {
+      preparation.clear();
       setError(failure instanceof Error ? failure.message : "Sign in failed.");
     } finally {
       setBusy(false);
@@ -328,7 +392,10 @@ export function OnePasswordLoginForm({
               autoComplete="username"
               defaultValue={initialUsername}
               aria-describedby={signInError ? "login-error" : undefined}
-              onChange={() => setError(null)}
+              onChange={(event) => fieldChanged(event.currentTarget.form)}
+              onBlur={(event) =>
+                prepareSignIn(event.currentTarget.form, { credential: false })
+              }
               placeholder="john.doe"
               required
               disabled={busy || backendUnavailable}
@@ -353,7 +420,7 @@ export function OnePasswordLoginForm({
               type="password"
               autoComplete="current-password"
               aria-describedby={signInError ? "login-error" : undefined}
-              onChange={() => setError(null)}
+              onChange={(event) => fieldChanged(event.currentTarget.form)}
               placeholder="Enter your password..."
               required
               disabled={busy || backendUnavailable}
@@ -382,6 +449,12 @@ export function OnePasswordLoginForm({
           type="submit"
           size="lg"
           disabled={busy || backendUnavailable}
+          onPointerEnter={(event) =>
+            prepareSignIn(event.currentTarget.form, { credential: true })
+          }
+          onFocus={(event) =>
+            prepareSignIn(event.currentTarget.form, { credential: true })
+          }
           className="login-submit h-12 w-full gap-2 rounded-2xl bg-zinc-100 text-base text-zinc-950 shadow-none hover:bg-zinc-200 focus-visible:border-transparent focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-offset-2 focus-visible:ring-offset-login-panel active:not-aria-[haspopup]:translate-y-0 active:bg-zinc-300"
         >
           <span className="login-submit-content" key={busy ? "busy" : "ready"}>
@@ -543,6 +616,14 @@ async function persistLoginVaultSession(
     vaultSessionStorage(login.user.vaultAutoLockMinutes) ??
       window.sessionStorage,
   );
+}
+
+function readCredentials(form: HTMLFormElement) {
+  const data = new FormData(form);
+  return {
+    username: String(data.get("username") ?? "").trim(),
+    password: String(data.get("password") ?? ""),
+  };
 }
 
 function navigate(next: string) {

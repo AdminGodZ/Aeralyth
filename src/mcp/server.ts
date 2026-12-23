@@ -17,6 +17,7 @@
 import { execFile } from "node:child_process";
 
 import { createApiFetch, normalizeOrigin } from "@/mcp/api-fetch";
+import { createKeepAliveFetch } from "@/mcp/keep-alive";
 import { startNodeVaultWorker } from "@/mcp/node-worker-port";
 import { AeralythSession, messageOf } from "@/mcp/session";
 import { StdioMcpServer } from "@/mcp/stdio-server";
@@ -106,11 +107,16 @@ async function main(): Promise<void> {
   const password = passwordSource();
   const workerUrl = new URL("./aeralyth-vault-worker.mjs", import.meta.url);
 
+  // Loads Node's fetch while the password command runs, so that sign-in
+  // already uses the connections the first tool call will want.
+  void fetch("data:,").catch(() => undefined);
   let session: AeralythSession | null = null;
   const api = createApiFetch({
     origin,
     userAgent: `aeralyth-mcp/${VERSION}`,
+    fetch: createKeepAliveFetch(),
     onApiResponse: (status, path) => session?.noteApiResponse(status, path),
+    onApiChange: () => session?.noteApiChange(),
   });
   globalThis.fetch = api.fetch;
 

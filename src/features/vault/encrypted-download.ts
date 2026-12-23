@@ -5,7 +5,10 @@ import {
   type VaultDownloadPlan,
   type VaultManifest,
 } from "@/features/vault/protocol";
-import { ResumableDownload } from "@/features/vault/resumable-download";
+import {
+  type RenewDownloadPlan,
+  ResumableDownload,
+} from "@/features/vault/resumable-download";
 import { createTransferMetrics } from "@/features/vault/transfer-metrics";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
 import type { VaultDecryptionStart } from "@/features/vault/vault-messages";
@@ -57,12 +60,14 @@ export async function downloadEncryptedFile({
   plan,
   manifest,
   client,
+  renewPlan,
   signal,
   onProgress,
 }: {
   plan: VaultDownloadPlan;
   manifest: VaultManifest;
   client: VaultCryptoClient;
+  renewPlan?: RenewDownloadPlan;
   signal?: AbortSignal;
   onProgress?(value: number): void;
 }): Promise<void> {
@@ -98,6 +103,7 @@ export async function downloadEncryptedFile({
           plan,
           manifest,
           client,
+          renewPlan,
           signal,
           onProgress,
         }),
@@ -132,6 +138,7 @@ export async function downloadEncryptedFile({
       plan,
       manifest,
       client,
+      renewPlan,
       signal,
       onProgress,
       metrics,
@@ -194,12 +201,14 @@ export async function readEncryptedFileBlob({
   plan,
   manifest,
   client,
+  renewPlan,
   signal,
   onProgress,
 }: {
   plan: VaultDownloadPlan;
   manifest: VaultManifest;
   client: VaultCryptoClient;
+  renewPlan?: RenewDownloadPlan;
   signal?: AbortSignal;
   onProgress?(value: number): void;
 }): Promise<Blob> {
@@ -209,6 +218,7 @@ export async function readEncryptedFileBlob({
       plan,
       manifest,
       client,
+      renewPlan,
       signal,
       onProgress,
       write(plaintext) {
@@ -283,6 +293,7 @@ export function readEncryptedFileStream({
   plan,
   manifest,
   client,
+  renewPlan,
   signal,
   onProgress,
 }: {
@@ -290,6 +301,7 @@ export function readEncryptedFileStream({
   plan: VaultDownloadPlan;
   manifest: VaultManifest;
   client: VaultCryptoClient;
+  renewPlan?: RenewDownloadPlan;
   signal?: AbortSignal;
   onProgress?(value: number): void;
 }): ReadableStream<Uint8Array> {
@@ -318,6 +330,7 @@ export function readEncryptedFileStream({
           plan,
           manifest,
           client,
+          renewPlan,
           signal: operation.signal,
           onProgress,
           firstChunkTaken: immediate ? undefined : firstChunkTaken.promise,
@@ -365,6 +378,7 @@ async function decryptEncryptedFile({
   plan,
   manifest,
   client,
+  renewPlan,
   signal,
   onProgress,
   write,
@@ -375,6 +389,7 @@ async function decryptEncryptedFile({
   plan: VaultDownloadPlan;
   manifest: VaultManifest;
   client: VaultCryptoClient;
+  renewPlan?: RenewDownloadPlan;
   signal?: AbortSignal;
   onProgress?(value: number): void;
   write(plaintext: ArrayBuffer): void | Promise<void>;
@@ -392,8 +407,12 @@ async function decryptEncryptedFile({
     selectedChunks === plan.chunkCount
       ? plan.ciphertextLength
       : selectedChunks * (VAULT_CRYPTO_CHUNK_BYTES + 16);
-  const network = new ResumableDownload(plan, endExclusive, signal, (bytes) =>
-    metrics.addBytes(bytes),
+  const network = new ResumableDownload(
+    plan,
+    endExclusive,
+    signal,
+    (bytes) => metrics.addBytes(bytes),
+    { renewPlan },
   );
   const startedPromise = client.startDecryption(plan);
   const responsePromise = metrics.measure("network", () => network.open());

@@ -5,13 +5,21 @@ import { getVaultDownloadPlan } from "@/features/vault/vault-api";
 export const DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
 export const MAX_DOWNLOAD_RECOVERIES = 3;
 
+/** Requests a fresh download plan for the same file, rechecking access. */
+export type RenewDownloadPlan = (
+  nodeId: string,
+  signal: AbortSignal,
+) => Promise<VaultDownloadPlan>;
+
 class RecoverableDownloadError extends Error {}
 
 /** Keeps completed chunks in the crypto session and retries only incomplete reads. */
 export class ResumableDownload {
   private reader: ExactStreamReader | null = null;
   private request: AbortController | null = null;
-  private offset = 0;
+  private readonly start: number;
+  private readonly renewPlan: RenewDownloadPlan;
+  private offset: number;
   private recoveries = 0;
   private etag: string | null = null;
   private readonly operation = new AbortController();
@@ -23,7 +31,18 @@ export class ResumableDownload {
     private readonly endExclusive: number,
     private readonly signal?: AbortSignal,
     private readonly onBytes?: (bytes: number) => void,
+    {
+      start = 0,
+      renewPlan = getVaultDownloadPlan,
+    }: {
+      /** Where to begin reading, on a chunk boundary. */
+      start?: number;
+      renewPlan?: RenewDownloadPlan;
+    } = {},
   ) {
+    this.start = start;
+    this.offset = start;
+    this.renewPlan = renewPlan;
     if (signal?.aborted) this.abortFromParent();
     else
       signal?.addEventListener("abort", this.abortFromParent, { once: true });
@@ -89,7 +108,7 @@ export class ResumableDownload {
             });
             try {
               currentPlan = await waitForProgress(
-                () => getVaultDownloadPlan(this.plan.nodeId, renewal.signal),
+                () => this.renewPlan(this.plan.nodeId, renewal.signal),
                 renewal.signal,
                 () =>
                   renewal.abort(
@@ -133,7 +152,10 @@ export class ResumableDownload {
     this.request = request;
     const abort = () => request.abort(this.operation.signal.reason);
     this.operation.signal.addEventListener("abort", abort, { once: true });
-    const range = recovering || this.endExclusive < this.plan.ciphertextLength;
+    const range =
+      recovering ||
+      this.start > 0 ||
+      this.endExclusive < this.plan.ciphertextLength;
     let response: Response | null = null;
     try {
       response = await waitForProgress(

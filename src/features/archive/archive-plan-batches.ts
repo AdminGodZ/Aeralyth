@@ -6,7 +6,7 @@ export const ARCHIVE_PLAN_BATCH_SIZE = 64;
  * The next batch is requested once this few planned entries remain ahead, so
  * it arrives before the archive window reaches it.
  */
-export const ARCHIVE_PLAN_REFILL = 16;
+export const ARCHIVE_PLAN_REFILL = 32;
 
 type PlanEntry = { id: string; e2eeState: string };
 

@@ -49,6 +49,7 @@ export class InlineUploadsUnavailableError extends Error {
 type PendingUpload = {
   entry: InlineUploadEntry;
   attempts: number;
+  onSent?(sentBytes: number): void;
   resolve(published: VaultPublishResponse): void;
   reject(error: unknown): void;
 };
@@ -92,7 +93,14 @@ export class InlineUploadLane {
     return !this.unavailable;
   }
 
-  submit(entry: InlineUploadEntry): Promise<VaultPublishResponse> {
+  /**
+   * `onSent` hears how much of the request has left while the file travels
+   * alone; a batch is brief enough to count its files as they finish.
+   */
+  submit(
+    entry: InlineUploadEntry,
+    onSent?: (sentBytes: number) => void,
+  ): Promise<VaultPublishResponse> {
     const { signal } = this.options;
     if (signal.aborted) {
       entry.content.fill(0);
@@ -106,7 +114,7 @@ export class InlineUploadLane {
       return Promise.reject(new InlineUploadsUnavailableError());
     }
     return new Promise((resolve, reject) => {
-      this.enqueue({ entry, attempts: 0, resolve, reject });
+      this.enqueue({ entry, attempts: 0, onSent, resolve, reject });
     });
   }
 
@@ -179,6 +187,7 @@ export class InlineUploadLane {
         this.options.csrfToken,
         batch.map(({ entry }) => entry),
         this.options.signal,
+        batch.length === 1 ? batch[0].onSent : undefined,
       );
       results = response.results;
       if (!Array.isArray(results) || results.length !== batch.length) {
@@ -201,6 +210,16 @@ export class InlineUploadLane {
           INLINE_BATCH_MIN_BYTES,
           this.targetBytes / 2,
         );
+      }
+      if (timedOut && batch.length === 1) {
+        // One file cannot be split further, and the API read none of it. A
+        // storage PUT has no such deadline.
+        const [pending] = batch;
+        this.settle(pending, () =>
+          pending.reject(new InlineUploadsUnavailableError()),
+        );
+        this.schedule();
+        return;
       }
       for (const pending of batch) {
         if (timedOut && pending.attempts + 1 < INLINE_ITEM_ATTEMPTS) {

@@ -199,4 +199,38 @@ describe("vault publication API", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("repeats an unanswered publication until the connection returns", async () => {
+    vi.useFakeTimers();
+    try {
+      const record = {
+        bootstrapCbor: new Uint8Array([1]),
+        bootstrapSignature: new Uint8Array(64),
+        encryptedManifest: new Uint8Array(16),
+        wrappers: [],
+      };
+      const fetchMock = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockResolvedValueOnce(Response.json({ nodeId: "fil_test" }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const published = publishVaultUpload("csrf", "upl_test", [], record);
+      await vi.runAllTimersAsync();
+      await expect(published).resolves.toEqual({ nodeId: "fil_test" });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+
+      // An answer, even a refusal, is final.
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(new Response("conflict", { status: 409 }));
+      await expect(
+        publishVaultUpload("csrf", "upl_test", [], record),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

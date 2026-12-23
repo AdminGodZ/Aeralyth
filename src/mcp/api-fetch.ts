@@ -11,7 +11,16 @@ export type ApiFetchOptions = {
   fetch?: typeof fetch;
   /** Called with every API response status, so the session can see a 401. */
   onApiResponse?(status: number, path: string): void;
+  /** Called before and after every request that may change the vault. */
+  onApiChange?(): void;
 };
+
+// These POSTs only ask a question. Every other request that is not a GET may
+// change what a listing shows, and is treated as if it did.
+const READING_POSTS = new Set([
+  "/api/vault/nodes/metadata-plans",
+  "/api/vault/nodes/download-plans",
+]);
 
 export type ApiFetch = {
   fetch: typeof fetch;
@@ -49,6 +58,7 @@ export function createApiFetch({
   userAgent,
   fetch: baseFetch = globalThis.fetch.bind(globalThis),
   onApiResponse,
+  onApiChange,
 }: ApiFetchOptions): ApiFetch {
   const apiOrigin = normalizeOrigin(origin);
   const cookies = new Map<string, string>();
@@ -74,12 +84,22 @@ export function createApiFetch({
       );
     }
     headers.set("User-Agent", userAgent);
-    const response = await baseFetch(url, {
-      ...init,
-      headers,
-      // A redirect must never carry the session cookie to another origin.
-      redirect: "manual",
-    });
+    const method = init?.method?.toUpperCase() ?? "GET";
+    const reading =
+      method === "GET" || method === "HEAD" || READING_POSTS.has(url.pathname);
+    if (!reading) onApiChange?.();
+    let response: Response;
+    try {
+      response = await baseFetch(url, {
+        ...init,
+        headers,
+        // A redirect must never carry the session cookie to another origin.
+        redirect: "manual",
+      });
+    } finally {
+      // Also after a failure: the server may have acted before it was lost.
+      if (!reading) onApiChange?.();
+    }
     storeCookies(cookies, response.headers);
     onApiResponse?.(response.status, url.pathname);
     return response;

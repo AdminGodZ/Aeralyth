@@ -1,11 +1,12 @@
-import {
-  mapWithConcurrency,
-  WeightedSemaphore,
-} from "@/features/vault/bounded-async";
+import { WeightedSemaphore } from "@/features/vault/bounded-async";
 import { baseName, parentDirectory } from "@/lib/paths";
 
-export const UPLOAD_PATH_LOOKUP_CONCURRENCY = 4;
-export const UPLOAD_TREE_REQUEST_CONCURRENCY = 1;
+/**
+ * Existing folders listed side by side. The API runs two listings per user and
+ * admits sixteen before it sheds one, so six keep its workers busy across the
+ * round trip and leave most of the queue to browsing in the same session.
+ */
+export const UPLOAD_TREE_REQUEST_CONCURRENCY = 6;
 
 export type UploadTreeEntry = {
   id: string;
@@ -53,82 +54,61 @@ export async function resolveFolderUploadConflicts({
       }),
     ),
   );
-  const folderPaths = collectFolderPaths(filePaths);
+  const selected = groupPathsByParent(filePaths);
   const existingFolders = new Map<string, ExistingUploadNode>();
   const replacementFiles = new Map<string, ExistingUploadNode>();
-  const childrenByParent = new Map<
-    string,
-    Promise<Map<string, UploadTreeEntry[]>>
-  >();
-  // Keep local path matching parallel, but align recursive API calls with the
-  // backend's default per-user admission boundary so sibling lookups cannot
-  // shed one another with 503 responses.
   const treeRequestSlots = new WeightedSemaphore(
     UPLOAD_TREE_REQUEST_CONCURRENCY,
   );
+  let failed = false;
 
-  const childrenFor = async (parentId: string | null) => {
-    const cacheKey = parentId ?? "__root__";
-    let pending = childrenByParent.get(cacheKey);
-    if (!pending) {
-      pending = treeRequestSlots.acquire().then(async (release) => {
-        try {
-          return indexChildren(await loadChildren(parentId));
-        } finally {
-          release();
-        }
-      });
-      childrenByParent.set(cacheKey, pending);
+  // Each existing folder is listed once and everything selected directly
+  // inside it is matched from that listing. Its matched subfolders follow at
+  // once, without waiting for the rest of their level.
+  async function resolveContents(
+    folderPath: string,
+    folderId: string | null,
+  ): Promise<void> {
+    const contents = selected.get(folderPath);
+    if (!contents) return;
+    const release = await treeRequestSlots.acquire();
+    let children: Map<string, UploadTreeEntry[]>;
+    try {
+      // A conflict elsewhere already decided the upload; stop listing.
+      if (failed) return;
+      children = indexChildren(await loadChildren(folderId));
+    } finally {
+      release();
     }
-    return pending;
-  };
 
-  const foldersByDepth = groupFoldersByDepth(folderPaths);
-  async function resolveFolderDepth(depthIndex: number): Promise<void> {
-    const sameDepth = foldersByDepth[depthIndex];
-    if (!sameDepth) return;
-    await mapWithConcurrency(
-      sameDepth,
-      UPLOAD_PATH_LOOKUP_CONCURRENCY,
-      async (folderPath) => {
-        const parentPath = parentDirectory(folderPath);
-        const parentId = parentPath
-          ? existingFolders.get(parentPath)?.id
-          : parentFolderId;
-        if (parentPath && !parentId) return;
-
-        const children = await childrenFor(parentId ?? null);
-        const match = uniqueMatch(children, baseName(folderPath), folderPath);
-        if (!match) return;
-        if (match.entryType !== "folder") {
-          throw new UploadPathConflictError(folderPath, "type");
-        }
-        existingFolders.set(folderPath, match);
-      },
-    );
-    await resolveFolderDepth(depthIndex + 1);
-  }
-  await resolveFolderDepth(0);
-
-  await mapWithConcurrency(
-    filePaths,
-    UPLOAD_PATH_LOOKUP_CONCURRENCY,
-    async (filePath) => {
-      const parentPath = parentDirectory(filePath);
-      const parentId = parentPath
-        ? existingFolders.get(parentPath)?.id
-        : parentFolderId;
-      if (parentPath && !parentId) return;
-
-      const children = await childrenFor(parentId ?? null);
-      const match = uniqueMatch(children, baseName(filePath), filePath);
-      if (!match) return;
-      if (match.entryType !== "file") {
-        throw new UploadPathConflictError(filePath, "type");
+    const matchedFolders: [path: string, id: string][] = [];
+    for (const path of contents.folders) {
+      const match = uniqueMatch(children, baseName(path), path);
+      if (!match) continue;
+      if (match.entryType !== "folder") {
+        throw new UploadPathConflictError(path, "type");
       }
-      replacementFiles.set(filePath, match);
-    },
-  );
+      existingFolders.set(path, match);
+      matchedFolders.push([path, match.id]);
+    }
+    for (const path of contents.files) {
+      const match = uniqueMatch(children, baseName(path), path);
+      if (!match) continue;
+      if (match.entryType !== "file") {
+        throw new UploadPathConflictError(path, "type");
+      }
+      replacementFiles.set(path, match);
+    }
+    await Promise.all(
+      matchedFolders.map(([path, id]) => resolveContents(path, id)),
+    );
+  }
+  try {
+    await resolveContents("", parentFolderId);
+  } catch (error) {
+    failed = true;
+    throw error;
+  }
 
   return {
     existingFolders,
@@ -147,31 +127,25 @@ export function normalizeUploadPath(path: string): string {
     .join("/");
 }
 
-function collectFolderPaths(filePaths: string[]): string[] {
-  const folders = new Set<string>();
-  for (const filePath of filePaths) {
-    let current = parentDirectory(filePath);
-    while (current) {
-      folders.add(current);
-      current = parentDirectory(current);
-    }
-  }
-  return Array.from(folders).sort((left, right) => {
-    const depthDifference = pathDepth(left) - pathDepth(right);
-    return depthDifference || left.localeCompare(right);
-  });
-}
+type SelectedContents = { folders: string[]; files: string[] };
 
-function groupFoldersByDepth(folderPaths: string[]): string[][] {
-  const groups: string[][] = [];
-  for (const folderPath of folderPaths) {
-    const index = pathDepth(folderPath) - 1;
-    const group = groups[index];
-    if (group) {
-      group.push(folderPath);
-    } else {
-      groups[index] = [folderPath];
+/** The selected files and folders directly inside each selected folder. */
+function groupPathsByParent(
+  filePaths: string[],
+): Map<string, SelectedContents> {
+  const groups = new Map<string, SelectedContents>();
+  const contentsOf = (folderPath: string): SelectedContents => {
+    const existing = groups.get(folderPath);
+    if (existing) return existing;
+    const contents: SelectedContents = { folders: [], files: [] };
+    groups.set(folderPath, contents);
+    if (folderPath) {
+      contentsOf(parentDirectory(folderPath)).folders.push(folderPath);
     }
+    return contents;
+  };
+  for (const filePath of filePaths) {
+    contentsOf(parentDirectory(filePath)).files.push(filePath);
   }
   return groups;
 }
@@ -204,8 +178,4 @@ function uniqueMatch(
 
 function comparableName(name: string) {
   return name.normalize("NFC").toLocaleLowerCase();
-}
-
-function pathDepth(path: string) {
-  return path.split("/").length;
 }

@@ -92,6 +92,20 @@ export function affectsRoute(
   });
 }
 
+/** Whether the entries of one folder (null for the top level) may differ. */
+export function affectsFolder(
+  changes: RealtimeChange[],
+  folderId: string | null,
+): boolean {
+  return changes.some(
+    ({ scope, folderIds }) =>
+      scope === "vault" ||
+      scope === "security" ||
+      (scope === "files" &&
+        (folderIds.length === 0 || folderIds.includes(folderId ?? ""))),
+  );
+}
+
 /** Reconcile route snapshots that commit after their events were consumed. */
 export class SnapshotHistory {
   private changes: {
@@ -108,6 +122,11 @@ export class SnapshotHistory {
   ) {
     this.floor = BigInt(initialCursor);
     this.head = this.floor;
+  }
+
+  /** The newest cursor seen, to pass to `since` later. */
+  get cursor(): string {
+    return String(this.head);
   }
 
   checkpoint(cursor: string): void {

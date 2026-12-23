@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   decodeBootstrap,
+  decodeManifest,
   decodeShareDirectory,
   decodeShareEnvelope,
   decodeWrapper,
   encodeBootstrap,
+  encodeManifest,
   encodeShareDirectory,
   encodeShareEnvelope,
   encodeWrapper,
@@ -20,6 +22,7 @@ import {
   encryptedLength,
   equalBytes,
   fillRandomBytes,
+  fromBase64Url,
   MAX_SHARE_WRAPPERS,
   merkleRootFromLeaves,
   padmeLength,
@@ -82,6 +85,89 @@ describe("vault protocol", () => {
     expect(source.buffer).toBe(parent.buffer);
     expect(source.byteOffset).toBe(partial.byteOffset);
     expect(source.byteLength).toBe(partial.byteLength);
+  });
+
+  it("decodes base64url exactly as Node does at every length", () => {
+    const bytes = fillRandomBytes(new Uint8Array(300));
+    for (let length = 0; length <= bytes.length; length += 1) {
+      const expected = bytes.subarray(0, length);
+      const encoded = Buffer.from(expected).toString("base64url");
+
+      expect(toBase64Url(expected)).toBe(encoded);
+      const decoded = fromBase64Url(encoded);
+      expect(equalBytes(decoded, expected)).toBe(true);
+      // Callers hand the buffer on whole, so it must hold nothing else.
+      expect(decoded.buffer.byteLength).toBe(length);
+    }
+  });
+
+  it("decodes every base64url character in every position", () => {
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (const character of alphabet) {
+      for (const text of [
+        `${character}AAA`,
+        `A${character}AA`,
+        `AA${character}A`,
+        `AAA${character}`,
+      ]) {
+        expect(Buffer.from(fromBase64Url(text)).toString("hex")).toBe(
+          Buffer.from(text, "base64url").toString("hex"),
+        );
+      }
+    }
+  });
+
+  it("accepts only unpadded base64url text", () => {
+    for (let code = 0; code < 0x250; code += 1) {
+      const character = String.fromCharCode(code);
+      if (/^[A-Za-z0-9_-]$/u.test(character)) continue;
+      for (const text of [
+        `${character}AAA`,
+        `AAA${character}`,
+        `AAAA${character}A`,
+        `AAAAA${character}`,
+      ]) {
+        expect(() => fromBase64Url(text)).toThrow("Invalid base64url value.");
+      }
+    }
+    expect(() => fromBase64Url("AA==")).toThrow("Invalid base64url value.");
+    expect(() => fromBase64Url("AAA\u{1f600}")).toThrow(
+      "Invalid base64url value.",
+    );
+    // No whole byte needs a lone last character.
+    for (const text of ["A", "AAAAA"]) {
+      expect(() => fromBase64Url(text)).toThrow("Invalid base64url value.");
+    }
+  });
+
+  it("ignores unused trailing base64url bits, as atob does", () => {
+    expect(Array.from(fromBase64Url("_x"))).toEqual([255]);
+    expect(Array.from(fromBase64Url("__9"))).toEqual([255, 255]);
+  });
+
+  it("rejects invalid UTF-8 names without affecting the next one", () => {
+    const manifest = {
+      name: "Zoë – 写真.jpg",
+      mimeType: "image/jpeg",
+      entryType: "file" as const,
+      plaintextBytes: 12,
+      paddedBytes: 32,
+      lastModified: 1_700_000_000_000,
+      parentId: null,
+      chunkCount: 1,
+      generationId: new Uint8Array(16).fill(1),
+      createdAt: 1_700_000_000_001,
+    };
+    const encoded = encodeManifest(manifest);
+    const invalid = encoded.slice();
+    // Cut the two-byte "ë" short: its lead byte is then followed by a space.
+    const lead = invalid.indexOf(0xc3);
+    expect(lead).toBeGreaterThan(0);
+    invalid[lead + 1] = 0x20;
+
+    expect(() => decodeManifest(invalid)).toThrow(TypeError);
+    expect(decodeManifest(encoded)).toEqual(manifest);
   });
 
   it("encodes the canonical bootstrap vector accepted by the Rust decoder", () => {

@@ -8,6 +8,7 @@ import {
   encodeNodePublication,
   encodePublishEpochPublication,
   encodeShareDirectoryPublication,
+  VAULT_INLINE_UPLOAD_MAX_BYTES,
 } from "@/features/vault/vault-wire";
 
 describe("vault binary publication wire", () => {
@@ -123,7 +124,10 @@ describe("vault binary publication wire", () => {
     ).toThrow();
     expect(() =>
       encodeInlineUploadBatch([
-        { ...upload, content: new Uint8Array(2 * 1024 * 1024 + 1) },
+        {
+          ...upload,
+          content: new Uint8Array(VAULT_INLINE_UPLOAD_MAX_BYTES + 1),
+        },
       ]),
     ).toThrow();
   });

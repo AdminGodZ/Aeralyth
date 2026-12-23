@@ -11,7 +11,8 @@ const FOLDER_BATCH = 5;
 const INLINE_UPLOAD_BATCH = 6;
 const CREATE_SHARE_LINK = 7;
 export const VAULT_INLINE_UPLOAD_MAX_FILES = 64;
-export const VAULT_INLINE_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+// One full crypto chunk and its tag, rounded up; the API reads the same limit.
+export const VAULT_INLINE_UPLOAD_MAX_BYTES = 4 * 1024 * 1024 + 64 * 1024;
 const NULL_LENGTH = 0xffff_ffff;
 const HEADER_BYTES = 8;
 const encoder = new TextEncoder();

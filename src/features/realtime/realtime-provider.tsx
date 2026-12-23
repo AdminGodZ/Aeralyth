@@ -16,6 +16,7 @@ import {
 } from "react";
 
 import {
+  affectsFolder,
   affectsRoute,
   mergeChanges,
   type RealtimeChange,
@@ -27,10 +28,22 @@ import {
   validCursor,
 } from "@/features/realtime/connection";
 import { useVault } from "@/features/vault/vault-provider";
+import { RouteSettledContext } from "./route-settled";
 import { SnapshotRetry } from "./snapshot-retry";
 import { type FileSummary, SummaryResource } from "./summary-resource";
 
 const noopEnd = () => {};
+
+/** Well above the least time between two refreshes of a burst. */
+const SETTLED_AFTER_MS = 1_000;
+
+/**
+ * Starts watching a folder (null for the top level) and returns a check that
+ * holds while its entries are known not to have changed since. It never holds
+ * while the event stream is down, because silence proves nothing then.
+ */
+export type FolderWatch = (folderId: string | null) => () => boolean;
+
 const MutationContext = createContext<() => () => void>(() => noopEnd);
 const RefreshContext = createContext<
   ((changes: RealtimeChange[]) => Promise<void>) | null
@@ -39,6 +52,7 @@ const SummaryContext = createContext<SummaryResource | null>(null);
 const FolderScopeContext = createContext<
   (folders: readonly string[]) => () => void
 >(() => noopEnd);
+const FolderWatchContext = createContext<FolderWatch>(() => () => false);
 const SnapshotContext = createContext<
   (cursor: string | undefined, ready: boolean) => void
 >(() => {});
@@ -94,6 +108,14 @@ export function useRealtimeMutation(): () => () => void {
 }
 
 /**
+ * Lets a dialog read a folder while the visitor is still typing or choosing,
+ * and use that listing later only if nothing changed in the meantime.
+ */
+export function useFolderWatch(): FolderWatch {
+  return useContext(FolderWatchContext);
+}
+
+/**
  * Refresh the route after a mutation the caller has confirmed committed,
  * serialized with realtime refreshes but without their batching delay.
  * Outside the dashboard there is no coordinator, so this refreshes directly.
@@ -131,6 +153,7 @@ export function RealtimeProvider({
   const vault = useVault();
   const [isRefreshing, startTransition] = useTransition();
   const coordinatorRef = useRef<RefreshCoordinator | null>(null);
+  const connectionRef = useRef<RealtimeConnection | null>(null);
   const snapshotCursor = useRef(initialCursor);
   const snapshotRetryRef = useRef<SnapshotRetry | null>(null);
   const snapshotReadyRef = useRef(true);
@@ -173,6 +196,18 @@ export function RealtimeProvider({
       if (scopeRef.current === scope) scopeRef.current = null;
     };
   }, []);
+  const watchFolder = useCallback<FolderWatch>(
+    (folderId) => {
+      const cursor = history.cursor;
+      const wasLive = connectionRef.current?.live ?? false;
+      return () => {
+        if (!wasLive || !connectionRef.current?.live) return false;
+        const { changes, reset } = history.since(cursor);
+        return !reset && !affectsFolder(changes, folderId);
+      };
+    },
+    [history],
+  );
   const expireSession = useEffectEvent(() => {
     void vault.lock().finally(() => router.replace("/login"));
   });
@@ -220,6 +255,16 @@ export function RealtimeProvider({
     coordinatorRef.current?.setRefreshing(isRefreshing);
   }, [isRefreshing]);
 
+  const [settled, setSettled] = useState(true);
+  useEffect(() => {
+    if (isRefreshing) {
+      setSettled(false);
+      return;
+    }
+    const timer = setTimeout(() => setSettled(true), SETTLED_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [isRefreshing]);
+
   useEffect(() => {
     const coordinator = new RefreshCoordinator((changes, reset) =>
       refresh(changes, reset),
@@ -242,6 +287,7 @@ export function RealtimeProvider({
         else history.checkpoint(cursor);
       },
     );
+    connectionRef.current = connection;
     const resume = () => {
       const active = !document.hidden && navigator.onLine;
       coordinator.setVisible(active);
@@ -267,6 +313,7 @@ export function RealtimeProvider({
     window.addEventListener("pageshow", resume);
     return () => {
       connection.dispose();
+      if (connectionRef.current === connection) connectionRef.current = null;
       retry.setActive(false);
       if (snapshotRetryRef.current === retry) snapshotRetryRef.current = null;
       summaryResource.setActive(false);
@@ -287,9 +334,13 @@ export function RealtimeProvider({
       <RefreshContext value={refreshNow}>
         <SummaryContext value={summaryResource}>
           <FolderScopeContext value={registerScope}>
-            <SnapshotContext value={reconcileSnapshot}>
-              {children}
-            </SnapshotContext>
+            <FolderWatchContext value={watchFolder}>
+              <SnapshotContext value={reconcileSnapshot}>
+                <RouteSettledContext value={settled}>
+                  {children}
+                </RouteSettledContext>
+              </SnapshotContext>
+            </FolderWatchContext>
           </FolderScopeContext>
         </SummaryContext>
       </RefreshContext>

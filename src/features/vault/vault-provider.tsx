@@ -74,6 +74,7 @@ import {
   writeVaultResumeMarker,
 } from "@/features/vault/vault-session";
 import { VaultUnlockPrewarm } from "@/features/vault/vault-unlock-prewarm";
+import { documentStreamed } from "@/lib/document-streamed";
 
 type VaultState =
   | "off"
@@ -296,13 +297,23 @@ function useVaultProviderController({
     if (!enabled || !vaultConfigured) return;
     const storage = vaultSessionStorage(serverAutoLockMinutesRef.current);
     const marker = storage ? readVaultResumeMarker(storage) : null;
+    let cancelled = false;
+    // The first change of the vault's state waits for a page still streaming
+    // in, which it would otherwise delay. The dialog does not wait.
+    const streamed = documentStreamed();
     if (!marker) {
-      setState("locked");
       setDialogOpen(true);
-      return;
+      const submitVersion = submitVersionRef.current;
+      void streamed.then(() => {
+        // A password submitted meanwhile has moved the state on.
+        if (cancelled || submitVersionRef.current !== submitVersion) return;
+        setState("locked");
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
-    let cancelled = false;
     const restore = async () => {
       let client: VaultCryptoClient | null = null;
       try {
@@ -313,6 +324,7 @@ function useVaultProviderController({
           csrfToken,
           material,
         );
+        await streamed;
         if (cancelled || clientRef.current !== client) return;
         if (!resumed.resumed) {
           if (storage) clearVaultResumeMarker(storage);

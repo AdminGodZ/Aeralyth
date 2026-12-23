@@ -176,13 +176,19 @@ describe("streamDownload", () => {
 describe("download service worker", () => {
   type Listener = (event: unknown) => void;
 
-  function loadWorker() {
+  type Frame = {
+    url: string;
+    postMessage(message: unknown, transfer: MessagePort[]): void;
+  };
+
+  function loadWorker(frames: Frame[] = []) {
     const listeners = new Map<string, Listener>();
     const self = {
       location: { origin: "https://cloud.example" },
       addEventListener: (type: string, listener: Listener) =>
         listeners.set(type, listener),
       skipWaiting: vi.fn(),
+      clients: { matchAll: async () => frames },
     };
     runInNewContext(
       readFileSync(
@@ -194,7 +200,9 @@ describe("download service worker", () => {
       {
         self,
         ReadableStream,
+        MessageChannel,
         MessagePort,
+        Blob,
         Headers,
         Response,
         URL,
@@ -204,17 +212,22 @@ describe("download service worker", () => {
     );
     const register = (data: unknown, origin = self.location.origin) =>
       listeners.get("message")?.({ origin, data });
-    const fetch = (url: string) => {
-      let response: Response | null = null;
+    const request = (
+      url: string,
+      headers: Record<string, string> = {},
+      signal = new AbortController().signal,
+    ) => {
+      let response: Response | Promise<Response> | null = null;
       listeners.get("fetch")?.({
-        request: { url },
-        respondWith: (value: Response) => {
+        request: { url, headers: new Headers(headers), signal },
+        respondWith: (value: Response | Promise<Response>) => {
           response = value;
         },
       });
-      return response as Response | null;
+      return response as Response | Promise<Response> | null;
     };
-    return { register, fetch };
+    const fetch = (url: string) => request(url) as Response | null;
+    return { register, fetch, request };
   }
 
   function nextMessage(port: MessagePort): Promise<{ type: string }> {
@@ -294,5 +307,90 @@ describe("download service worker", () => {
     });
     expect(await reply).toEqual({ type: "rejected" });
     channel.port1.close();
+  });
+
+  describe("feeding a player", () => {
+    const player = `https://cloud.example/download-stream/player/${id}`;
+    const media = `https://cloud.example/download-stream/media/${id}`;
+
+    it("answers a media range from the frame that holds the player", async () => {
+      const asked: unknown[] = [];
+      const other = {
+        url: player.replace(id, "f".repeat(32)),
+        postMessage: vi.fn(),
+      };
+      const sw = loadWorker([
+        other,
+        {
+          url: player,
+          postMessage(message, [port]) {
+            asked.push(message);
+            port.postMessage({
+              blob: new Blob([new Uint8Array([5, 6])]),
+              start: 4,
+              size: 100,
+              type: "video/mp4",
+            });
+          },
+        },
+      ]);
+
+      const response = await sw.request(media, { Range: "bytes=4-" });
+      expect(asked).toEqual([{ type: "media-range", start: 4, end: null }]);
+      expect(other.postMessage).not.toHaveBeenCalled();
+      expect(response?.status).toBe(206);
+      expect(response?.headers.get("Content-Range")).toBe("bytes 4-5/100");
+      expect(response?.headers.get("Content-Length")).toBe("2");
+      expect(response?.headers.get("Content-Type")).toBe("video/mp4");
+      expect(response?.headers.get("Cache-Control")).toBe("no-store");
+    });
+
+    it("tells the app when a player abandons a range", async () => {
+      const abandon = new AbortController();
+      let canceled: Promise<{ type: string }> | null = null;
+      const sw = loadWorker([
+        {
+          url: player,
+          postMessage(_message, [port]) {
+            canceled = nextMessage(port);
+          },
+        },
+      ]);
+      const response = sw.request(
+        media,
+        { Range: "bytes=0-1" },
+        abandon.signal,
+      );
+      await vi.waitFor(() => expect(canceled).not.toBeNull());
+      abandon.abort();
+      expect((await response)?.status).toBe(404);
+      expect(await canceled).toEqual({ type: "cancel" });
+    });
+
+    it("refuses media without a frame, and frames without a valid id", async () => {
+      const sw = loadWorker();
+      expect((await sw.request(media, { Range: "bytes=0-" }))?.status).toBe(
+        404,
+      );
+      expect((await sw.request(media))?.status).toBe(416);
+      expect(sw.request(`${player}x`)).toBeNull();
+    });
+
+    it("serves a player document that can load media and nothing else", async () => {
+      const response = await loadWorker().request(player);
+      const policy = response?.headers.get("Content-Security-Policy");
+      expect(policy).toContain("default-src 'none'");
+      expect(policy).toContain("media-src 'self'");
+      expect(policy).not.toContain("script-src");
+      expect(await response?.text()).not.toContain("<script");
+    });
+
+    it("says that it supports players when asked", async () => {
+      const channel = new MessageChannel();
+      const reply = nextMessage(channel.port1);
+      loadWorker().register({ type: "media-support", port: channel.port2 });
+      expect(await reply).toEqual({ type: "media-supported" });
+      channel.port1.close();
+    });
   });
 });

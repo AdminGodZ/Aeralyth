@@ -17,6 +17,7 @@ type Publish = (
   csrfToken: string,
   uploads: InlineUploadEntry[],
   signal?: AbortSignal,
+  onSent?: (sentBytes: number) => void,
 ) => Promise<{ results: VaultInlineUploadResult[] }>;
 
 function entry(marker: number, bytes = 8): InlineUploadEntry {
@@ -337,6 +338,55 @@ describe("inline upload lane", () => {
     ]);
     // One mebibyte timed out; the retry fits half a mebibyte per request.
     expect(sizes).toEqual([4, 2, 2]);
+  });
+
+  it("hands a lone file that outlasts the body deadline back at once", async () => {
+    const publish = vi
+      .fn<Publish>()
+      .mockRejectedValueOnce(
+        new VaultApiError("control body deadline exceeded", 408),
+      )
+      .mockImplementation(async (_csrf, uploads) => ({
+        results: uploads.map(published),
+      }));
+    const uploads = lane(publish);
+
+    const slow = uploads.submit(entry(1, 3 * 1024 * 1024));
+    const outcome = expect(slow).rejects.toBeInstanceOf(
+      InlineUploadsUnavailableError,
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    await outcome;
+    expect(publish).toHaveBeenCalledOnce();
+
+    // Only that file was too slow; the lane keeps taking smaller ones.
+    expect(uploads.available).toBe(true);
+    const next = uploads.submit(entry(2));
+    await vi.advanceTimersByTimeAsync(10);
+    expect((await next).nodeId).toBe("node-2");
+  });
+
+  it("reports sent bytes only for a file that travels alone", async () => {
+    const publish: Publish = async (_csrf, uploads, _signal, onSent) => {
+      onSent?.(5);
+      return { results: uploads.map(published) };
+    };
+    const uploads = lane(publish);
+    const sent = [vi.fn(), vi.fn(), vi.fn()];
+
+    const alone = uploads.submit(entry(1), sent[0]);
+    await vi.advanceTimersByTimeAsync(10);
+    await alone;
+    const together = Promise.all([
+      uploads.submit(entry(2), sent[1]),
+      uploads.submit(entry(3), sent[2]),
+    ]);
+    await vi.advanceTimersByTimeAsync(10);
+    await together;
+
+    expect(sent[0]).toHaveBeenCalledExactlyOnceWith(5);
+    expect(sent[1]).not.toHaveBeenCalled();
+    expect(sent[2]).not.toHaveBeenCalled();
   });
 
   it("rejects queued and retrying files when the upload is cancelled", async () => {

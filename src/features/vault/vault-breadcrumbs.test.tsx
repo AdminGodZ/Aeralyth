@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +17,26 @@ vi.mock("@/features/vault/vault-provider", () => ({
     peekMetadata: (references: Parameters<VaultMetadataResolver["peek"]>[0]) =>
       vaultMock.resolver?.peek(references) ?? [],
   }),
+}));
+
+// Static markup leaves out what a link prefetches, so expose it.
+vi.mock("next/link", () => ({
+  default: ({
+    href,
+    prefetch,
+    children,
+  }: {
+    href: { query?: { folder?: string } };
+    prefetch: boolean | null;
+    children: ReactNode;
+  }) => (
+    <a
+      href={`#${href.query?.folder ?? "top"}`}
+      data-prefetch={String(prefetch)}
+    >
+      {children}
+    </a>
+  ),
 }));
 
 afterEach(() => {
@@ -63,6 +84,31 @@ describe("VaultBreadcrumbs metadata loading", () => {
 
     expect(markup).toContain('data-slot="skeleton"');
     expect(markup).not.toContain("Quarterly reports");
+  });
+});
+
+describe("VaultBreadcrumbs prefetching", () => {
+  const prefetched = (...ids: string[]) => {
+    const markup = renderToStaticMarkup(
+      <VaultBreadcrumbs
+        breadcrumbs={ids.map((id) => ({
+          ...encryptedFolder,
+          id,
+          name: id,
+          e2eeState: "legacy" as const,
+        }))}
+      />,
+    );
+    return [...markup.matchAll(/href="#(\w+)" data-prefetch="true"/g)].map(
+      ([, id]) => id,
+    );
+  };
+
+  it("fetches only the parent folder ahead of a click", () => {
+    expect(prefetched()).toEqual([]);
+    expect(prefetched("a")).toEqual(["top"]);
+    expect(prefetched("a", "b")).toEqual(["a"]);
+    expect(prefetched("a", "b", "c")).toEqual(["b"]);
   });
 });
 

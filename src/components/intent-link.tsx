@@ -2,8 +2,15 @@
 
 import { LoaderCircle } from "lucide-react";
 import Link, { useLinkStatus } from "next/link";
-import { type ComponentProps, useEffect, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
+import { RouteSettledContext } from "@/features/realtime/route-settled";
 import { cn } from "@/lib/utils";
 
 /**
@@ -15,9 +22,13 @@ const HOVER_INTENT_MS = 50;
 type IntentLinkProps = Omit<ComponentProps<typeof Link>, "prefetch"> & {
   /**
    * What is fetched before any sign of intent: nothing (`false`, the default,
-   * for lists of links) or the route's loading shell (`null`).
+   * for lists of links), the route's loading shell (`null`), or the whole page
+   * (`true`, for the one or two links a visitor is most likely to follow next).
+   * A route refresh empties the router's cache, after which visible links fetch
+   * theirs again, so a `true` link stays instant after a change too. While one
+   * refresh follows another, nothing is fetched without a sign of intent.
    */
-  idlePrefetch?: false | null;
+  idlePrefetch?: boolean | null;
 };
 
 /**
@@ -38,14 +49,19 @@ export function IntentLink({
   onFocus,
   ...props
 }: IntentLinkProps) {
+  const settled = useContext(RouteSettledContext);
   const [intent, setIntent] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timerRef.current), []);
+  // Otherwise every link hovered earlier fetches its page on every refresh.
+  useEffect(() => {
+    if (!settled) setIntent(false);
+  }, [settled]);
 
   return (
     <Link
       {...props}
-      prefetch={intent ? true : idlePrefetch}
+      prefetch={intent || (settled && idlePrefetch)}
       onPointerEnter={(event) => {
         onPointerEnter?.(event);
         if (intent) return;
@@ -59,6 +75,7 @@ export function IntentLink({
       onPointerLeave={(event) => {
         onPointerLeave?.(event);
         clearTimeout(timerRef.current);
+        if (!settled) setIntent(false);
       }}
       onPointerDown={(event) => {
         onPointerDown?.(event);

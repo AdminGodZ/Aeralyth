@@ -1,20 +1,22 @@
 //! Large tree mutations publish a durable root fence and advance in short transactions.
 //! The HTTP path only probes a small tree. Workers never retain the entire tree in RAM.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 use deadpool_postgres::GenericClient;
+use futures_util::future::try_join_all;
 use tokio::sync::watch;
 
 use crate::auth::require_principal;
 use crate::db::{
     Database, DatabaseError, execute_cached, query_cached, query_one_cached, query_opt_cached,
 };
+use crate::pipeline::{Statement, pipeline, statement};
 use crate::state::AppState;
 
 use super::files::DELETE_TREE_BATCH_QUERY;
-use super::tree_walk::{TreeWalkNode, TreeWalkScope, update_tree_state, walk_subtree};
+use super::tree_walk::{TreeWalk, TreeWalkNode, TreeWalkScope, update_tree_state, walk_subtree};
 
 pub(crate) const SYNC_NODE_LIMIT: usize = 256;
 const JOB_BATCH_SIZE: i64 = 256;
@@ -63,6 +65,53 @@ pub(crate) enum MutationResult {
     Queued(i64),
 }
 
+const OPERATION_TIMEOUTS_QUERY: &str =
+    "SELECT set_config('statement_timeout', '2s', true), set_config('lock_timeout', '1s', true)";
+
+/// Lasts only for admission and at most 256 synchronous nodes. All physical
+/// writers take the shared side in the database guard.
+fn tree_operation_lock(owner_id: &str) -> Statement<'_> {
+    statement(
+        "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:tree-operation:' || $1::text, 0))",
+    )
+    .bind(owner_id)
+}
+
+/// Removes everything that refers to a small tree about to be deleted. Each
+/// drain clears one bounded page of one kind of reference and returns false
+/// until nothing is left, so the loop runs inside the database. When eight
+/// pages are not enough, nothing is removed and a durable job must do it.
+async fn drain_small_tree(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    owner_id: &str,
+    node_ids: &[&str],
+) -> std::result::Result<bool, tokio_postgres::Error> {
+    let [_, drained] = pipeline(
+        transaction,
+        [
+            statement("SAVEPOINT small_tree_dependencies"),
+            statement(
+                "SELECT EXISTS (
+                   SELECT 1 FROM generate_series(1, 8)
+                   WHERE tree_operation_drain_dependencies($1, $2, $3)
+                 )",
+            )
+            .bind(owner_id)
+            .bind(node_ids)
+            .bind(256_i32),
+        ],
+    )
+    .await?;
+    let ready = drained.first().is_some_and(|row| row.get(0));
+    if !ready {
+        transaction
+            .batch_execute("ROLLBACK TO SAVEPOINT small_tree_dependencies")
+            .await?;
+    }
+    // The transaction's commit releases the savepoint.
+    Ok(ready)
+}
+
 /// Caller authenticates the actor first. A shared-link caller also supplies its
 /// grant ID so authorization is checked again under the publication lock.
 pub(crate) async fn mutate(
@@ -79,33 +128,32 @@ pub(crate) async fn mutate(
         .await
         .map_err(error::ErrorInternalServerError)?;
     let result = tokio::time::timeout(OPERATION_DEADLINE, async {
-        transaction.batch_execute("SET LOCAL statement_timeout = '2s'; SET LOCAL lock_timeout = '1s';").await.map_err(retryable_database_error)?;
-        // This lock lasts only for admission and at most 256 synchronous nodes.
-        // All physical writers take the shared side in the database guard.
-        query_one_cached(&transaction, "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:tree-operation:' || $1::text, 0))",
-            &[&owner_id],
-        ).await.map_err(retryable_database_error)?;
-        if let Some(job) = query_opt_cached(&transaction, "SELECT id, root_id, action FROM tree_operation_jobs WHERE owner_id = $1 AND status IN ('pending','running')",
-            &[&owner_id],
-        ).await.map_err(retryable_database_error)? {
+        let invalid_parent = if matches!(action, Action::Restore) {
+            statement("SELECT EXISTS(SELECT 1 FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = $1 AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id)))")
+                .bind(root_id).bind(owner_id)
+        } else {
+            statement("SELECT FALSE")
+        };
+        let [_, _, job, root, invalid_parent] = pipeline(&transaction, [
+            statement(OPERATION_TIMEOUTS_QUERY),
+            tree_operation_lock(owner_id),
+            statement("SELECT id, root_id, action FROM tree_operation_jobs WHERE owner_id = $1 AND status IN ('pending','running')")
+                .bind(owner_id),
+            statement("SELECT entry_type FROM visible_files AS files WHERE id = $1 AND owner_id = $2 AND state = $3 FOR UPDATE")
+                .bind(root_id).bind(owner_id).bind(action.root_state()),
+            invalid_parent,
+        ]).await.map_err(retryable_database_error)?;
+        if let Some(job) = job.first() {
             if job.get::<_, String>("root_id") == root_id && job.get::<_, String>("action") == action.as_str() {
                 return Ok(MutationResult::Queued(job.get("id")));
             }
             return Err(error::ErrorConflict("another tree operation is still processing"));
         }
-        let root = query_opt_cached(&transaction, "SELECT id FROM visible_files AS files WHERE id = $1 AND owner_id = $2 AND state = $3 FOR UPDATE",
-            &[&root_id, &owner_id, &action.root_state()],
-        ).await.map_err(retryable_database_error)?;
-        if root.is_none() {
+        let Some(root) = root.first() else {
             return Ok(MutationResult::Missing);
-        }
-        if matches!(action, Action::Restore) {
-            let invalid_parent: bool = query_one_cached(&transaction, "SELECT EXISTS(SELECT 1 FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = $1 AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id)))",
-                &[&root_id, &owner_id],
-            ).await.map_err(retryable_database_error)?.get(0);
-            if invalid_parent {
-                return Err(error::ErrorConflict("restore the parent folder first"));
-            }
+        };
+        if invalid_parent.first().is_some_and(|row| row.get(0)) {
+            return Err(error::ErrorConflict("restore the parent folder first"));
         }
         if let Some(grant) = editor_grant {
             let authorized = query_opt_cached(&transaction, "WITH RECURSIVE ancestors AS (
@@ -122,25 +170,19 @@ pub(crate) async fn mutate(
                 return Err(error::ErrorForbidden("share authorization changed"));
             }
         }
-        let tree = walk_subtree(&transaction, TreeWalkScope {
-            owner_id, root_id, root_state: Some(action.root_state()), child_state,
-            e2ee_state: None, max_nodes: SYNC_NODE_LIMIT,
-        }).await.map_err(retryable_database_error)?;
+        let tree = if root.get::<_, String>("entry_type") == "folder" {
+            walk_subtree(&transaction, TreeWalkScope {
+                owner_id, root_id, root_state: Some(action.root_state()), child_state,
+                e2ee_state: None, max_nodes: SYNC_NODE_LIMIT,
+            }).await.map_err(retryable_database_error)?
+        } else {
+            Some(TreeWalk::of_file(root_id))
+        };
         let Some(mut tree) = tree else { return Ok(MutationResult::Missing); };
         let mut requires_job = tree.truncated;
         if !requires_job && matches!(action,Action::Delete) {
-            transaction.batch_execute("SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
             let ids = tree.nodes.iter().map(|node| node.id.as_str()).collect::<Vec<_>>();
-            let mut ready = false;
-            for _ in 0..8 {
-                ready = query_one_cached(&transaction, "SELECT tree_operation_drain_dependencies($1,$2,$3)", &[&owner_id,&ids,&256_i32]).await.map_err(retryable_database_error)?.get(0);
-                if ready { break; }
-            }
-            if !ready {
-                transaction.batch_execute("ROLLBACK TO SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
-                requires_job = true;
-            }
-            transaction.batch_execute("RELEASE SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
+            requires_job = !drain_small_tree(&transaction, owner_id, &ids).await.map_err(retryable_database_error)?;
         }
         if requires_job {
             let id: i64 = query_one_cached(&transaction, "INSERT INTO tree_operation_jobs(owner_id,root_id,action,child_state) VALUES($1,$2,$3,$4) RETURNING id",
@@ -193,6 +235,8 @@ pub(crate) async fn mutate(
 }
 
 pub(crate) const BATCH_ROOT_LIMIT: usize = 256;
+/// Selected folders walked at once on the transaction's connection.
+const CONCURRENT_WALKS: usize = 32;
 
 #[derive(Debug, Default)]
 pub(crate) struct BatchMutation {
@@ -220,50 +264,73 @@ pub(crate) async fn mutate_many(
         .await
         .map_err(error::ErrorInternalServerError)?;
     let result = tokio::time::timeout(OPERATION_DEADLINE, async {
-        transaction.batch_execute("SET LOCAL statement_timeout = '2s'; SET LOCAL lock_timeout = '1s';").await.map_err(retryable_database_error)?;
-        query_one_cached(&transaction, "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:tree-operation:' || $1::text, 0))",
-            &[&owner_id],
-        ).await.map_err(retryable_database_error)?;
+        let blocked = if matches!(action, Action::Restore) {
+            statement("SELECT node.id FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = ANY($1::text[]) AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id))")
+                .bind(root_ids).bind(owner_id)
+        } else {
+            statement("SELECT NULL::text WHERE FALSE")
+        };
+        let [_, _, job, found, blocked] = pipeline(&transaction, [
+            statement(OPERATION_TIMEOUTS_QUERY),
+            tree_operation_lock(owner_id),
+            statement("SELECT id FROM tree_operation_jobs WHERE owner_id = $1 AND status IN ('pending','running')")
+                .bind(owner_id),
+            statement("SELECT id, entry_type FROM visible_files AS files WHERE id = ANY($1::text[]) AND owner_id = $2 AND state = $3 ORDER BY id FOR UPDATE")
+                .bind(root_ids).bind(owner_id).bind(action.root_state()),
+            blocked,
+        ]).await.map_err(retryable_database_error)?;
         let mut batch = BatchMutation::default();
-        if query_opt_cached(&transaction, "SELECT id FROM tree_operation_jobs WHERE owner_id = $1 AND status IN ('pending','running')",
-            &[&owner_id],
-        ).await.map_err(retryable_database_error)?.is_some() {
+        if job.first().is_some() {
             batch.deferred = root_ids.to_vec();
             return Ok(batch);
         }
-        let found = query_cached(&transaction, "SELECT id FROM visible_files AS files WHERE id = ANY($1::text[]) AND owner_id = $2 AND state = $3 ORDER BY id FOR UPDATE",
-            &[&root_ids, &owner_id, &action.root_state()],
-        ).await.map_err(retryable_database_error)?
-            .into_iter().map(|row| row.get::<_, String>("id")).collect::<HashSet<_>>();
-        let blocked = if matches!(action, Action::Restore) {
-            query_cached(&transaction, "SELECT node.id FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = ANY($1::text[]) AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id))",
-                &[&root_ids, &owner_id],
-            ).await.map_err(retryable_database_error)?
-                .into_iter().map(|row| row.get::<_, String>("id")).collect::<HashSet<_>>()
-        } else {
-            HashSet::new()
-        };
+        let found = found.rows.iter()
+            .map(|row| (row.get::<_, String>("id"), row.get::<_, String>("entry_type") == "folder"))
+            .collect::<HashMap<_, _>>();
+        let blocked = blocked.rows.iter().map(|row| row.get::<_, String>(0)).collect::<HashSet<_>>();
 
         let mut seen = HashSet::new();
         let mut nodes: Vec<TreeWalkNode> = Vec::new();
-        for root_id in root_ids {
-            if !found.contains(root_id) {
-                batch.missing.push(root_id.clone());
-            } else if blocked.contains(root_id) {
-                batch.deferred.push(root_id.clone());
-            } else if seen.contains(root_id) {
-                // A selected descendant of an earlier selected root.
-                batch.completed.push(root_id.clone());
+        for root_ids in root_ids.chunks(CONCURRENT_WALKS) {
+            // The folders of a chunk are walked side by side. Each walk may
+            // use the whole budget; what is left of it decides below.
+            let mut trees = if seen.len() >= SYNC_NODE_LIMIT {
+                HashMap::new()
             } else {
+                let transaction = &transaction;
+                try_join_all(root_ids.iter()
+                    .filter(|root_id| found.get(*root_id) == Some(&true)
+                        && !blocked.contains(*root_id) && !seen.contains(*root_id))
+                    .map(|root_id| async move {
+                        walk_subtree(transaction, TreeWalkScope {
+                            owner_id, root_id, root_state: Some(action.root_state()), child_state: None,
+                            e2ee_state: None, max_nodes: SYNC_NODE_LIMIT,
+                        }).await.map(|tree| (root_id.as_str(), tree))
+                    })
+                ).await.map_err(retryable_database_error)?.into_iter().collect::<HashMap<_, _>>()
+            };
+            for root_id in root_ids {
+                let Some(is_folder) = found.get(root_id) else {
+                    batch.missing.push(root_id.clone());
+                    continue;
+                };
+                if blocked.contains(root_id) {
+                    batch.deferred.push(root_id.clone());
+                    continue;
+                }
+                if seen.contains(root_id) {
+                    // A selected descendant of an earlier selected root.
+                    batch.completed.push(root_id.clone());
+                    continue;
+                }
                 let budget = SYNC_NODE_LIMIT.saturating_sub(seen.len());
-                let tree = if budget == 0 { None } else {
-                    walk_subtree(&transaction, TreeWalkScope {
-                        owner_id, root_id, root_state: Some(action.root_state()), child_state: None,
-                        e2ee_state: None, max_nodes: budget,
-                    }).await.map_err(retryable_database_error)?
+                let tree = if *is_folder {
+                    trees.remove(root_id.as_str()).flatten()
+                } else {
+                    Some(TreeWalk::of_file(root_id))
                 };
                 match tree {
-                    Some(tree) if !tree.truncated => {
+                    Some(tree) if !tree.truncated && tree.nodes.len() <= budget => {
                         for node in tree.nodes {
                             if seen.insert(node.id.clone()) {
                                 nodes.push(node);
@@ -284,19 +351,11 @@ pub(crate) async fn mutate_many(
             }
             Action::Delete => {
                 let ids = nodes.iter().map(|node| node.id.as_str()).collect::<Vec<_>>();
-                transaction.batch_execute("SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
-                let mut ready = false;
-                for _ in 0..8 {
-                    ready = query_one_cached(&transaction, "SELECT tree_operation_drain_dependencies($1,$2,$3)", &[&owner_id,&ids,&256_i32]).await.map_err(retryable_database_error)?.get(0);
-                    if ready { break; }
-                }
-                if !ready {
+                if !drain_small_tree(&transaction, owner_id, &ids).await.map_err(retryable_database_error)? {
                     // Per-root deletion can fall back to a durable job.
-                    transaction.batch_execute("ROLLBACK TO SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
                     batch.deferred.append(&mut batch.completed);
                     return Ok(batch);
                 }
-                transaction.batch_execute("RELEASE SAVEPOINT small_tree_dependencies").await.map_err(retryable_database_error)?;
                 // One statement: foreign keys see the whole set at once.
                 query_one_cached(&transaction, DELETE_TREE_BATCH_QUERY, &[&ids, &owner_id]).await.map_err(retryable_database_error)?;
             }
@@ -783,6 +842,33 @@ mod tests {
         assert!(states(&["tb_b", "tb_child", "tb_folder"]).await.is_empty());
         let queued: i64 = db.query_one("SELECT count(*) FROM storage_deletion_jobs WHERE object_key IN ('usr_tree_batch/tb/b','tb/b','usr_tree_batch/tb/child','tb/child')", &[]).await.unwrap().get(0);
         assert_eq!(queued, 2, "deleted files queue their stored objects");
+
+        // Folders walked together still share one budget in selection order: the
+        // third does not fit any more, the file behind it does.
+        db.execute("INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,entry_type,parent_id) VALUES
+            ('tb_many_1',$1,'many-1','tb/many-1',0,'folder',NULL),
+            ('tb_many_2',$1,'many-2','tb/many-2',0,'folder',NULL),
+            ('tb_many_3',$1,'many-3','tb/many-3',0,'folder',NULL),
+            ('tb_nested',$1,'nested','tb/nested',0,'folder','tb_many_2'),
+            ('tb_tail',$1,'tail','tb/tail',1,'file',NULL)", &[&owner]).await.unwrap();
+        db.execute("INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,parent_id) SELECT 'tb_leaf_'||folder||'_'||n,$1,'leaf','tb/leaf/'||folder||'/'||n,1,'tb_many_'||folder FROM generate_series(1,3) folder, generate_series(1,100) n", &[&owner]).await.unwrap();
+        let selection = ids(&[
+            "tb_many_1",
+            "tb_many_2",
+            "tb_nested",
+            "tb_many_3",
+            "tb_tail",
+        ]);
+        let together = mutate_many(&db, owner, &selection, Action::Trash)
+            .await
+            .unwrap();
+        assert_eq!(
+            together.completed,
+            ids(&["tb_many_1", "tb_many_2", "tb_nested", "tb_tail"])
+        );
+        assert_eq!(together.deferred, ids(&["tb_many_3"]));
+        let trashed: i64 = db.query_one("SELECT count(*) FROM files WHERE owner_id = $1 AND state = 'trashed' AND id LIKE 'tb\\_leaf\\_%'", &[&owner]).await.unwrap().get(0);
+        assert_eq!(trashed, 200, "only the folders that fit were trashed");
 
         db.execute("DELETE FROM users WHERE id = $1", &[&owner])
             .await
