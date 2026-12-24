@@ -7949,6 +7949,10 @@ fn verify_share_wrapper_snapshots(
             "share-wrapper directory is missing",
         ));
     }
+    // The directory lists the shares there were when the item was added or
+    // changed. A share made since then has its wrappers in its own epoch. A
+    // client wants a proof from every directory it gets, so it gets none here.
+    let directory_snapshot = directory_snapshot.filter(|_| uses_directory);
     let epoch_root = context
         .epoch_wrapper_set_root
         .map(<[u8; 32]>::try_from)
@@ -10964,6 +10968,54 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].wrapper_hash < pair[1].wrapper_hash)
         );
+    }
+
+    #[test]
+    fn a_later_share_is_answered_without_the_directory_of_earlier_ones() {
+        let cbors = [vec![1_u8; 8], vec![2_u8; 8]];
+        let commitment =
+            wrapper_set_commitment(&cbors.each_ref().map(|cbor| sha256(cbor))).unwrap();
+        let wrappers = cbors
+            .into_iter()
+            .map(|canonical_cbor| {
+                let hash = sha256(&canonical_cbor);
+                let proof = commitment
+                    .proofs
+                    .iter()
+                    .find(|proof| proof.wrapper_hash == hash)
+                    .unwrap();
+                SharedWrapperSnapshot {
+                    canonical_cbor,
+                    merkle_leaf_index: Some(proof.leaf_index),
+                    merkle_proof: Some(proof.proof.clone()),
+                    commitment_source: "epoch".to_owned(),
+                }
+            })
+            .collect();
+        let verified = verify_share_wrapper_snapshots(
+            &ShareWrapperContext {
+                node_id: "fil_added",
+                node_record_version: 1,
+                record_hash: &[3; 32],
+                generation_id: &[4; 16],
+                generation_number: 1,
+                signer_ed25519_public_key: &[5; 32],
+                epoch_protocol_version: SHARE_ENVELOPE_VERSION as i16,
+                epoch_wrapper_set_root: Some(&commitment.root),
+                epoch_wrapper_count: Some(commitment.count),
+            },
+            wrappers,
+            Some(SharedDirectorySnapshot {
+                canonical_cbor: vec![6],
+                signature: vec![7; 64],
+                wrapper_set_root: vec![8; 32],
+                wrapper_count: 2,
+                signer_key_version: 1,
+            }),
+        )
+        .unwrap();
+        assert!(verified.directory.is_none());
+        assert!(verified.wrapper_proofs.iter().all(Option::is_some));
     }
 
     #[test]

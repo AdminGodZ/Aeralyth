@@ -295,6 +295,8 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
   const password = `mcp-${randomBytes(18).toString("base64url")}`;
   const peerUsername = `mcp-peer-${suffix}`;
   const peerPassword = `mcp-${randomBytes(18).toString("base64url")}`;
+  const lateUsername = `mcp-late-${suffix}`;
+  const latePassword = `mcp-${randomBytes(18).toString("base64url")}`;
   let child: ChildProcess;
   let mcp: McpClient;
   let peerChild: ChildProcess | undefined;
@@ -329,6 +331,11 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       await createAccount(client, api, {
         username: peerUsername,
         password: peerPassword,
+        role: "user",
+      });
+      await createAccount(client, api, {
+        username: lateUsername,
+        password: latePassword,
         role: "user",
       });
     } finally {
@@ -873,6 +880,68 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       throw failure;
     }
   }, 600_000);
+
+  it("shows people who are invited later what was added before", async () => {
+    const [first, late] = await Promise.all([
+      startServer(peerUsername, peerPassword, ownFolders),
+      startServer(lateUsername, latePassword, ownFolders),
+    ]);
+    const share = async (session: McpClient, name: string) => {
+      const fingerprint = (await session.text("account_info")).match(
+        /^Key fingerprint: ([A-Za-z0-9_-]{43})$/mu,
+      )?.[1];
+      await mcp.text("share_with_user", {
+        path: "/Crew",
+        username: name,
+        fingerprint,
+      });
+    };
+    // The keys of a new item reach the people a moment after the item.
+    const reads = (session: McpClient) =>
+      expect
+        .poll(
+          async () => {
+            try {
+              const shared = await session.text("list_folder", {
+                view: "shared",
+              });
+              const inside = await session.text("list_folder", {
+                id: idIn(shared, "Crew/"),
+                view: "shared",
+              });
+              return await session.text("read_file", {
+                id: idIn(inside, "added.md"),
+              });
+            } catch (failure) {
+              return String(failure);
+            }
+          },
+          { timeout: 30_000, interval: 500 },
+        )
+        .toContain("added later\n");
+    try {
+      await mcp.text("write_file", { path: "/Crew/start.md", content: "a\n" });
+      await share(first.mcp, peerUsername);
+      await mcp.text("write_file", {
+        path: "/Crew/added.md",
+        content: "added later\n",
+      });
+      await reads(first.mcp);
+
+      await share(late.mcp, lateUsername);
+      await reads(late.mcp);
+      await reads(first.mcp);
+
+      // The one who stays gets new keys when the other one leaves.
+      await mcp.text("unshare", { path: "/Crew", username: peerUsername });
+      await reads(late.mcp);
+    } finally {
+      for (const { child: server } of [first, late]) {
+        server.stdin?.end();
+        server.kill();
+      }
+    }
+  }, 300_000);
 
   it("stays right while another session changes the same vault", async () => {
     const other = await startServer(username, password, ownFolders);

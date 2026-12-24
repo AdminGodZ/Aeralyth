@@ -192,7 +192,7 @@ On [Railway](https://railway.com), migrations run as a pre-deploy command and a 
 - A CDN in front of Railway does not stop anyone from connecting to Railway's edge directly with the custom domain as the host name. Set `AERALYTH_ALLOWED_EDGE_RANGES` to the CDN's address ranges and Caddy answers 403 to every other caller, except on the health endpoints Railway probes itself.
 - The CDN's addresses serve all of its customers. To admit only your own zone, let it add a secret, in this order:
   1. Generate one with `openssl rand -hex 32`.
-  2. In Cloudflare, open your domain, then **Rules → Overview → Create rule → Request header transform rule**. Apply it to all incoming requests and choose **Set static** with the header name `X-Aeralyth-Edge-Secret` and the secret as its value. Deploy the rule.
+  2. In Cloudflare, open your domain, then **Rules → Overview → Create rule → Request header transform rule**. Let it match a custom filter expression, **Hostname equals** your app's domain, so that no other site of the zone gets the secret. Choose **Set static** with the header name `X-Aeralyth-Edge-Secret` and the secret as its value. Deploy the rule.
   3. In Railway, set `AERALYTH_EDGE_SECRET` on the service to the same value and deploy. From then on every request without it gets a 403, except the health checks. Caddy removes the header before it passes a request on.
   4. A domain that Railway generated for the service does not go through Cloudflare and stops working; remove it.
 
