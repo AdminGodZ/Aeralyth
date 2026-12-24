@@ -531,7 +531,20 @@ jobs:
             aeralyth-ci:latest \
             caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
           trap 'docker logs aeralyth-edge-smoke; docker rm --force aeralyth-edge-smoke' EXIT
+          timeout 20 bash -c 'until curl --silent --output /dev/null http://127.0.0.1:18082/health; do sleep 0.2; done'
           node scripts/test-edge-http.mjs http://127.0.0.1:18082 --proxy-only
+      - name: Verify that the proxy admits only the edge network
+        env:
+          AERALYTH_ALLOWED_EDGE_RANGES: 173.245.48.0/20
+        run: |
+          docker run --detach --name aeralyth-ranges-smoke \
+            --publish 18083:8080 -e AERALYTH_ALLOWED_EDGE_RANGES \
+            -e AERALYTH_TRUSTED_PROXY_RANGES=private_ranges \
+            aeralyth-ci:latest \
+            caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+          trap 'docker logs aeralyth-ranges-smoke; docker rm --force aeralyth-ranges-smoke' EXIT
+          timeout 20 bash -c 'until curl --silent --output /dev/null http://127.0.0.1:18083/health; do sleep 0.2; done'
+          node scripts/test-edge-http.mjs http://127.0.0.1:18083 --proxy-only
       - name: Show container log on failure
         if: failure()
         run: |

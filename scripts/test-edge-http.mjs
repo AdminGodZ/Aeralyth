@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { request } from "node:http";
 
 // Checks what the proxy itself decides: which addresses it passes on, which
-// headers every answer carries and, if a secret is set, who gets through.
+// headers every answer carries and, if a secret or the ranges of an edge
+// network are set, who gets through.
 // With --proxy-only nothing runs behind the proxy, so 502 means "passed on".
 const [origin, option] = process.argv.slice(2);
 if (!origin) {
@@ -11,7 +12,13 @@ if (!origin) {
   );
 }
 const secret = process.env.AERALYTH_EDGE_SECRET;
-const passed = secret ? { "x-aeralyth-edge-secret": secret } : {};
+const locked = Boolean(process.env.AERALYTH_ALLOWED_EDGE_RANGES);
+// What Railway sends on: its caller, then a hop of its own.
+const throughEdge = "173.245.48.10, 198.51.100.7";
+const passed = {
+  ...(secret ? { "x-aeralyth-edge-secret": secret } : {}),
+  ...(locked ? { "x-forwarded-for": throughEdge } : {}),
+};
 const proxyOnly = option === "--proxy-only";
 
 // fetch() tidies an address before it sends it, so these go out as written.
@@ -78,6 +85,22 @@ if (!proxyOnly) {
   assert.match(single(prefetch, "content-security-policy"), /default-src/u);
 }
 
+if (locked) {
+  for (const address of [
+    undefined,
+    "203.0.113.5",
+    "203.0.113.5, 198.51.100.7",
+    "203.0.113.5, 173.245.48.10",
+  ]) {
+    const headers = { ...passed, "x-forwarded-for": address };
+    if (!address) delete headers["x-forwarded-for"];
+    for (const path of ["/login", "/api/health", "/health/other"]) {
+      assert.equal((await get(path, headers)).status, 403, address ?? "none");
+    }
+    assert.notEqual((await get("/health", headers)).status, 403);
+  }
+}
+
 if (secret) {
   for (const path of ["/health", "/health/live", "/health/ready"]) {
     assert.notEqual((await get(path)).status, 403, `${path} stays open`);
@@ -103,5 +126,5 @@ if (secret) {
   }
 }
 console.log(
-  `Verified the addresses${secret ? ", the edge secret" : ""} and the headers the proxy answers with.`,
+  `Verified the addresses${secret ? ", the edge secret" : ""}${locked ? ", the edge ranges" : ""} and the headers the proxy answers with.`,
 );

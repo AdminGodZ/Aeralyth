@@ -5,10 +5,11 @@
 	servers {
 		# Railway's edge reaches the container from its private ingress range
 		# and records the client in X-Forwarded-For. Only that hop is trusted to
-		# supply {client_ip}; any other peer is the client itself. The header is
-		# read from the end, where the nearest hop adds what it saw.
+		# supply {client_ip}; any other peer is the client itself. The edge
+		# replaces what a caller sent with the caller's address, followed by hops
+		# of its own from ranges it does not publish. So the first address counts,
+		# and reading from the end (trusted_proxies_strict) finds such a hop.
 		trusted_proxies static {$AERALYTH_TRUSTED_PROXY_RANGES:100.64.0.0/10}
-		trusted_proxies_strict
 		client_ip_headers X-Forwarded-For
 		max_header_size 64KB
 		timeouts {
