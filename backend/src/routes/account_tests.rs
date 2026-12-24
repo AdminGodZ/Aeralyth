@@ -622,6 +622,7 @@ async fn a_password_someone_else_typed_is_replaced_before_the_vault() {
         .uri("/api/admin/users/one-password")
         .set_json(json!({
             "username": name,
+            "authVersion": 2,
             "credential": credential(5),
             "salt": URL_SAFE_NO_PAD.encode([5_u8; 16]),
             "role": "user",
@@ -635,29 +636,47 @@ async fn a_password_someone_else_typed_is_replaced_before_the_vault() {
         .unwrap()
         .get(0);
 
-    let (status, _, body) = send!(app, sign_in(&name, "credential", &credential(5)));
+    let sign_in = |seed| {
+        sign_in_with(
+            &name,
+            json!({ "passwordCredential": credential(seed), "passwordSalt": salt(seed) }),
+        )
+    };
+    let set_up_vault = |token: &str| {
+        let mut body = maximum_setup_json();
+        body["currentPasswordCredential"] = credential(6).into();
+        let request = TestRequest::post().uri("/api/vault/setup").set_json(body);
+        signed_in(request, token)
+    };
+    let (status, _, body) = send!(app, sign_in(5));
     assert_eq!(status, 200);
     let login: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(login["user"]["passwordChangeRequired"], true);
     assert_eq!(login["user"]["vaultConfigured"], false);
 
     let token = add_session(&state, &user).await;
-    let (status, _, body) = send!(app, set_up_vault(&token, &credential(5)));
+    let (status, _, body) = send!(app, set_up_vault(&token));
     assert_eq!(status, 409);
     assert!(body.starts_with("choose a new password first"), "{body}");
-    let change = change_password(&token, &credential(5), &credential(6));
-    assert_eq!(send!(app, change).0, 204);
+    let change = TestRequest::post()
+        .uri("/api/vault/change-one-password")
+        .set_json(json!({
+            "currentPasswordCredential": credential(5),
+            "newAuthVersion": 2,
+            "newCredential": credential(6),
+            "newSalt": salt(6),
+        }));
+    assert_eq!(send!(app, signed_in(change, &token)).0, 204);
     assert!(sessions(&state, &user).await.is_empty());
 
     // From here on it is an account like any other, with the new password.
-    let old = sign_in(&name, "credential", &credential(5));
-    assert_eq!(send!(app, old).0, 401);
-    let (status, _, body) = send!(app, sign_in(&name, "credential", &credential(6)));
+    assert_eq!(send!(app, sign_in(5)).0, 401);
+    let (status, _, body) = send!(app, sign_in(6));
     assert_eq!(status, 200);
     let login: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(login["user"]["passwordChangeRequired"], false);
     let token = add_session(&state, &user).await;
-    assert_eq!(send!(app, set_up_vault(&token, &credential(6))).0, 201);
+    assert_eq!(send!(app, set_up_vault(&token)).0, 201);
     remove_user(&state, &user).await;
     remove_user(&state, &admin).await;
 }

@@ -32,7 +32,9 @@ const client = {
     async (_username: string, password: string, salt: string) =>
       `${password}/${salt}`,
   ),
-  derivePasswordCredential: vi.fn(async () => "unused"),
+  derivePasswordCredential: vi.fn(
+    async (password: string, salt: string) => `${password}/${salt}`,
+  ),
 };
 
 beforeEach(() => {
@@ -108,7 +110,7 @@ describe("chooseFirstPassword", () => {
     expect(bodies[0]).toEqual({
       currentCredential: "temporary-credential",
       currentPasswordCredential: "temporary-password-credential",
-      newAuthVersion: 1,
+      newAuthVersion: 2,
       newCredential,
       newSalt,
     });
@@ -116,14 +118,15 @@ describe("chooseFirstPassword", () => {
     expect(newCredential).toBe(`my own password/${newSalt}`);
     expect(bodies[1]).toEqual({
       username: "ada",
-      credential: newCredential,
+      passwordCredential: newCredential,
+      passwordSalt: newSalt,
       remember: true,
       next: "/s/token",
     });
     // What creates the vault afterwards.
     expect(renewed).toEqual({
       login: RENEWED,
-      proof: { credential: newCredential },
+      proof: { passwordCredential: newCredential, passwordSalt: newSalt },
     });
   });
 

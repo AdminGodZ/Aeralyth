@@ -53,7 +53,7 @@
 | Record integrity   | Ed25519 signatures                    |
 | Upload integrity   | Incremental SHA-256 of the ciphertext |
 
-All crypto runs in a dedicated Web Worker. Encryption cannot be turned off: `AERALYTH_E2EE_MODE` only chooses how plaintext from an earlier deployment is handled. `migrate` (the default) converts it as each account signs in, and `required` refuses to start while any remains.
+All crypto runs in a dedicated Web Worker. Signing in and opening the vault come from one Argon2id calculation, and the server only ever sees the half for signing in, so guessing a password costs as much there as it does at the vault. Names are padded before they are encrypted. Encryption cannot be turned off: `AERALYTH_E2EE_MODE` only chooses how plaintext from an earlier deployment is handled. `migrate` (the default) converts it as each account signs in, and `required` refuses to start while any remains.
 
 Before you share with someone for the first time, you compare their key fingerprint with the one in their profile settings under **Security**. Your client signs that decision, and from then on it only encrypts share keys for people whose keys carry your own signature.
 

@@ -151,12 +151,15 @@ describe("signInWithOlderAccount", () => {
     const enrollment = bodyOf("/api/auth/enroll-one-password");
     expect(enrollment).toEqual({
       currentPassword: PASSWORD,
-      authVersion: 1,
-      credential: proof.credential,
-      salt: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+      authVersion: 2,
+      credential: proof.passwordCredential,
+      salt: proof.passwordSalt,
     });
-    expect(proof.credential).toBe(`credential/tim/${enrollment.salt}`);
-    expect(client.deriveAuthCredential).toHaveBeenCalledTimes(1);
+    expect(proof.passwordSalt).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(proof.passwordCredential).toBe(
+      `password-credential/${enrollment.salt}`,
+    );
+    expect(client.derivePasswordCredential).toHaveBeenCalledTimes(1);
   });
 
   it("makes a new salt for every account it moves over", async () => {

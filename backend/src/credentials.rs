@@ -11,7 +11,7 @@ use actix_web::{Result, error};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 /// The version accounts of version 1 move to when somebody signs in to them.
-pub const SIGN_IN_VERSION: i16 = 1;
+pub const SIGN_IN_VERSION: i16 = 2;
 
 const CREDENTIAL_BYTES: usize = 32;
 const SALT_BYTES: usize = 16;

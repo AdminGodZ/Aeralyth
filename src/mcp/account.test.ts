@@ -41,6 +41,7 @@ function fakeWorker(): VaultWorkerPort {
       };
       const results: Record<string, object> = {
         deriveAuthCredential: { credential: credentialOf(password ?? "") },
+        derivePasswordCredential: { credential: credentialOf(password ?? "") },
         unlock: { result: { vaultVersion: 1, identityFingerprint: "AAAA" } },
         rewrapPassword: { result: { payload: { passwordWrapper: "new" } } },
       };
@@ -53,6 +54,7 @@ function fakeWorker(): VaultWorkerPort {
 
 /** Accounts and sessions as the API keeps them. */
 class FakeApi {
+  authVersion = 1;
   credential = credentialOf(PASSWORD);
   readonly requests: Array<{ path: string; body: string }> = [];
   readonly sessions = new Set<string>();
@@ -79,10 +81,13 @@ class FakeApi {
 
   private act(path: string, body: string): Response {
     if (path.startsWith("/api/auth/info")) {
-      return Response.json({ authVersion: 1, salt: "salt" });
+      return Response.json({ authVersion: this.authVersion, salt: "salt" });
     }
     if (path === "/api/auth/login-json") {
-      if (JSON.parse(body).credential !== this.credential) {
+      const proof = JSON.parse(body);
+      const credential =
+        this.authVersion === 1 ? proof.credential : proof.passwordCredential;
+      if (credential !== this.credential) {
         return new Response("refused", { status: 401 });
       }
       this.count += 1;
@@ -107,10 +112,15 @@ class FakeApi {
     }
     if (path === "/api/vault/change-one-password") {
       const change = JSON.parse(body);
-      if (change.currentCredential !== this.credential) {
+      const current =
+        this.authVersion === 1
+          ? change.currentCredential
+          : change.currentPasswordCredential;
+      if (current !== this.credential) {
         return new Response("Wrong password", { status: 403 });
       }
       this.credential = change.newCredential;
+      this.authVersion = change.newAuthVersion;
       this.sessions.clear();
       return Response.json({});
     }

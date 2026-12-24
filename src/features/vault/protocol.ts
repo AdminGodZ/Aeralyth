@@ -11,7 +11,7 @@ export const VAULT_FORMAT_VERSION = 1;
  */
 export const VAULT_PADDED_RECORD_VERSION = 2;
 /** The node record format this release writes. */
-export const VAULT_NODE_RECORD_VERSION: number = VAULT_FORMAT_VERSION;
+export const VAULT_NODE_RECORD_VERSION: number = VAULT_PADDED_RECORD_VERSION;
 /** Padded manifests are a multiple of this, so a name's length stays private. */
 export const VAULT_MANIFEST_PADDING_BYTES = 256;
 export const VAULT_SHARE_ENVELOPE_VERSION = 2;

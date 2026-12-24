@@ -8,11 +8,10 @@ import {
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
 
 /**
- * The sign-in version new passwords are stored with. Everything that reads
- * already understands the second one, whose credential comes from the
- * calculation that also opens the vault.
+ * The sign-in version new passwords are stored with. Its credential comes from
+ * the calculation that also opens the vault.
  */
-export const ACCOUNT_CREDENTIAL_VERSION: 1 | 2 = 1;
+export const ACCOUNT_CREDENTIAL_VERSION: 1 | 2 = 2;
 
 export type CredentialSource = Pick<
   VaultCryptoClient,
