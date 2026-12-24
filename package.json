@@ -153,6 +153,7 @@
     "@vercel/config": "^0.15.2",
     "esbuild": "^0.28.2",
     "playwright-core": "^1.65.2",
+    "railway": "^3.26.0",
     "tailwindcss": "^4",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

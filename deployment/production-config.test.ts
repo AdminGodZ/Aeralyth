@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createRailwayContext, project } from "railway/iac";
 import { describe, expect, it } from "vitest";
+import railwayConfig from "../.railway/railway";
 import { storageCors } from "../scripts/storage-cors.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -421,28 +423,23 @@ describe("Railway production deployment", () => {
     );
   });
 
-  it("blocks activation unless migrations and health checks succeed", () => {
-    const config = JSON.parse(read("railway.json")) as {
-      build: { builder: string; dockerfilePath: string };
+  it("blocks activation unless migrations and health checks succeed", async () => {
+    const { resources = [] } = await railwayConfig(
+      createRailwayContext(),
+      project,
+    );
+    expect(resources).toHaveLength(1);
+    expect(resources[0]).toMatchObject({
+      address: "service.aeralyth",
+      build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
       deploy: {
-        preDeployCommand: string[];
-        healthcheckPath: string;
-        restartPolicyType: string;
-        overlapSeconds: number;
-        drainingSeconds: number;
-      };
-    };
-    expect(config.build).toEqual({
-      builder: "DOCKERFILE",
-      dockerfilePath: "Dockerfile",
+        preDeployCommand: ["/app/scripts/migrate-production.sh"],
+        healthcheckPath: "/health/ready",
+        restartPolicyType: "ON_FAILURE",
+        overlapSeconds: 0,
+        drainingSeconds: 30,
+      },
     });
-    expect(config.deploy.preDeployCommand).toEqual([
-      "/app/scripts/migrate-production.sh",
-    ]);
-    expect(config.deploy.healthcheckPath).toBe("/health/ready");
-    expect(config.deploy.restartPolicyType).toBe("ON_FAILURE");
-    expect(config.deploy.overlapSeconds).toBe(0);
-    expect(config.deploy.drainingSeconds).toBe(30);
   });
 
   it("gates every master deployment on the complete GitHub workflow", () => {

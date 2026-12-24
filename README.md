@@ -159,11 +159,11 @@ One image runs **Caddy**, the standalone **Next.js** server, and the **Actix** A
 
 The container starts as root only to give each of the three a user of its own. None of them has capabilities or can change a file of the image, and each sees only the variables listed for it in [`scripts/start-production.sh`](scripts/start-production.sh). A new variable has to be added there; the log names every `AERALYTH_*` variable that no part reads.
 
-On [Railway](https://railway.com), migrations run as a pre-deploy command and a deployment only goes live once `/health/ready` passes.
+On [Railway](https://railway.com), migrations run as a pre-deploy command and a deployment only goes live once `/health/ready` passes. The settings for that are in `.railway/railway.ts`. Railway does not read the file itself: after a change to it, `railway config plan` shows what is different and `railway config apply` stores it. Variables, the database and the bucket are not part of it.
 
 | File                                                         | Contents                                 |
 | :----------------------------------------------------------- | :--------------------------------------- |
-| [`railway.json`](railway.json)                               | Build and deploy settings                |
+| [`.railway/railway.ts`](.railway/railway.ts)                 | Build and deploy settings                |
 | [`Dockerfile`](Dockerfile)                                   | The production image                     |
 | [`deployment/Caddyfile`](deployment/Caddyfile)               | Ingress routing                          |
 | [`scripts/start-production.sh`](scripts/start-production.sh) | Users, variables and order of the parts  |

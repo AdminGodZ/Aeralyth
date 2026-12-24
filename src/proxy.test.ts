@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { NextRequest } from "next/server";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { config, proxy, WORKER_SECURITY_POLICY } from "./proxy";
 
@@ -99,6 +99,15 @@ describe("worker scripts", () => {
 });
 
 describe("page budget", () => {
+  // Budgets refill by the clock, so on a slow machine a refused address could
+  // have a page again by the next line.
+  beforeAll(() => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+  });
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
   const open = (address: string, path = "/login", cookie?: string) =>
     proxy(
       new NextRequest(`https://cloud.example${path}`, {
@@ -118,8 +127,7 @@ describe("page budget", () => {
 
   it("refuses an address that asks for too many pages before rendering", async () => {
     const pages = allowance("203.0.113.1");
-    expect(pages).toBeGreaterThanOrEqual(300);
-    expect(pages).toBeLessThan(400);
+    expect(pages).toBe(300);
 
     const refused = open("203.0.113.1", "/s/token");
     expect(refused.status).toBe(429);
@@ -136,7 +144,7 @@ describe("page budget", () => {
   it("gives signed-in visitors a budget of their own", () => {
     const visitor = allowance("203.0.113.10");
     const session = allowance("203.0.113.10", "__Host-aeralyth_session=x");
-    expect(session).toBeGreaterThanOrEqual(visitor * 3);
+    expect(session).toBe(visitor * 4);
     expect(open("203.0.113.10", "/files", "aeralyth_session=x").status).toBe(
       429,
     );

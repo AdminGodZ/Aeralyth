@@ -1,43 +1,44 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
-const config = JSON.parse(
-  await readFile(new URL("../railway.json", import.meta.url), "utf8"),
-);
-const dockerfile = await readFile(
-  new URL("../Dockerfile", import.meta.url),
-  "utf8",
+import { project } from "railway/iac";
+
+import evaluate, { partial } from "../.railway/railway.ts";
+
+const at = (path) => new URL(`../${path}`, import.meta.url);
+const dockerfile = await readFile(at("Dockerfile"), "utf8");
+
+// Railway lets one of these win over the settings that were applied.
+for (const file of ["railway.json", "railway.toml"]) {
+  assert.ok(!existsSync(at(file)), `${file} would replace .railway/railway.ts`);
+}
+
+const { name, variables, resources } = await evaluate({}, project);
+// Without a partial name an apply would delete what the file leaves out.
+assert.equal(partial, "aeralyth");
+assert.equal(name, "Aeralyth");
+assert.deepEqual(variables, { managed: false });
+assert.deepEqual(
+  resources.map(({ address }) => address),
+  ["service.aeralyth"],
 );
 
-assert.equal(
-  config.$schema,
-  "https://railway.com/railway.schema.json",
-  "railway.json must use Railway's current schema",
-);
-assert.equal(config.build?.builder, "DOCKERFILE");
-assert.equal(config.build?.dockerfilePath, "Dockerfile");
-assert.deepEqual(config.deploy?.preDeployCommand, [
+const [{ source, build, deploy }] = resources;
+assert.equal(source.branch, "master");
+assert.equal(source.checkSuites, true, "a deployment must wait for CI");
+assert.equal(build.builder, "DOCKERFILE");
+assert.equal(build.dockerfilePath, "Dockerfile");
+assert.deepEqual(deploy.preDeployCommand, [
   "/app/scripts/migrate-production.sh",
 ]);
-assert.equal(config.deploy?.startCommand, "/app/scripts/start-production.sh");
-assert.equal(config.deploy?.healthcheckPath, "/health/ready");
-assert.equal(config.deploy?.healthcheckTimeout, 300);
-assert.equal(config.deploy?.restartPolicyType, "ON_FAILURE");
-assert.equal(config.deploy?.restartPolicyMaxRetries, 5);
-assert.equal(config.deploy?.overlapSeconds, 0);
-assert.equal(config.deploy?.drainingSeconds, 30);
-
-for (const [name, value] of [
-  ["healthcheckTimeout", config.deploy.healthcheckTimeout],
-  ["restartPolicyMaxRetries", config.deploy.restartPolicyMaxRetries],
-  ["overlapSeconds", config.deploy.overlapSeconds],
-  ["drainingSeconds", config.deploy.drainingSeconds],
-]) {
-  assert.ok(
-    Number.isInteger(value) && value >= 0,
-    `deploy.${name} must be a non-negative integer`,
-  );
-}
+assert.equal(deploy.startCommand, "/app/scripts/start-production.sh");
+assert.equal(deploy.healthcheckPath, "/health/ready");
+assert.equal(deploy.healthcheckTimeout, 300);
+assert.equal(deploy.restartPolicyType, "ON_FAILURE");
+assert.equal(deploy.restartPolicyMaxRetries, 5);
+assert.equal(deploy.overlapSeconds, 0);
+assert.equal(deploy.drainingSeconds, 30);
 
 // Railway parses the Dockerfile itself and fails the deployment on RUN flags
 // that a local or CI BuildKit accepts. Only cache mounts are known to work.
