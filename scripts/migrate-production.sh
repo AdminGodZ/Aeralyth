@@ -17,15 +17,34 @@ fi
 
 migration_pgoptions="${PGOPTIONS:+${PGOPTIONS} }-c client_min_messages=warning"
 
+# The release that still answers requests locks the same tables. When that ends
+# in a deadlock, PostgreSQL cancels one side. A migration is one transaction, so
+# it left nothing behind and can run again.
+error_log="$(mktemp)"
+trap 'rm -f -- "${error_log}"' EXIT
+apply_migration() {
+  local attempt status
+  for attempt in 1 2 3 4 5; do
+    status=0
+    PGOPTIONS="${migration_pgoptions}" "$@" 2>"${error_log}" || status=$?
+    cat -- "${error_log}" >&2
+    if [[ "${status}" -eq 0 ]] || ! grep -q "deadlock detected" "${error_log}"; then
+      return "${status}"
+    fi
+    echo "The running release was in the way (attempt ${attempt} of 5)" >&2
+    sleep "${attempt}"
+  done
+  return "${status}"
+}
+
 for migration in "${migrations[@]}"; do
   echo "Applying $(basename -- "${migration}")"
   case "${migration##*/}" in
     004_repositories.sql|005_repository_metadata.sql)
-      PGOPTIONS="${migration_pgoptions}" bash "${project_root}/database/init/legacy-repository-migration.bash" "${migration}" \
+      apply_migration bash "${project_root}/database/init/legacy-repository-migration.bash" "${migration}" \
         psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 ;;
     *)
-      PGOPTIONS="${migration_pgoptions}" \
-        psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 -f "${migration}" ;;
+      apply_migration psql "${DATABASE_URL}" -X -v ON_ERROR_STOP=1 -f "${migration}" ;;
   esac
 done
 

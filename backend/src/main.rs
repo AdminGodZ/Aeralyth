@@ -56,9 +56,15 @@ async fn main() -> std::io::Result<()> {
         .map_err(|error| io::Error::other(format!("failed to initialize logging: {error}")))?;
     let metrics = observability::Metrics::new(&config);
     let bind_addr = config.bind_addr();
+    // Visitors of share links get connections of their own on top, so together
+    // with browsing and bulk work they never hold the ones left for the rest.
+    let link_workers = QueuedMutationLimiter::link_workers(
+        config.recursive_operation_concurrency,
+        config.recursive_operation_per_user,
+    );
     let request_pool_settings = db::DatabasePoolSettings {
         role: db::PoolRole::Request,
-        max_size: config.database_pool_max,
+        max_size: config.database_pool_max + link_workers,
         min_size: config.database_pool_min,
         checkout_queue_capacity: config.database_pool_queue_capacity,
         wait_timeout: Duration::from_millis(config.database_pool_wait_ms),
@@ -127,6 +133,12 @@ async fn main() -> std::io::Result<()> {
             config.recursive_operation_queue_capacity,
             config.recursive_operation_per_user_queue_capacity,
         );
+    let link_operation_limiter = QueuedMutationLimiter::for_links(
+        config.recursive_operation_concurrency,
+        config.recursive_operation_per_user,
+        config.recursive_operation_queue_capacity,
+        config.recursive_operation_per_user_queue_capacity,
+    );
     let cpu_workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
@@ -137,6 +149,8 @@ async fn main() -> std::io::Result<()> {
     let interactive_validation =
         interactive_validation.observed(metrics.clone(), "interactive_cpu");
     let vault_validation = vault_validation.observed(metrics.clone(), "publication_cpu");
+    let link_validation =
+        VaultValidationService::for_links(cpu_workers, 2, 32).observed(metrics.clone(), "link_cpu");
     let request_pool = db.clone();
     let state = web::Data::new(AppState {
         config: config.clone(),
@@ -156,6 +170,7 @@ async fn main() -> std::io::Result<()> {
         ),
         recursive_operation_limiter,
         interactive_operation_limiter,
+        link_operation_limiter,
         storage_operations: AsyncOperationService::new(
             config.storage_operation_concurrency,
             config.storage_operation_per_user,
@@ -170,6 +185,7 @@ async fn main() -> std::io::Result<()> {
         ),
         vault_validation,
         interactive_validation,
+        link_validation,
     });
 
     tracing::info!(bind_addr, "starting Aeralyth API");

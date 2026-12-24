@@ -134,6 +134,7 @@ class FakeWorker {
     if (!FakeWorker.respondToMetadata) return;
     const results = request.plans.map((metadataPlan) => ({
       status: "ready" as const,
+      access: "owned" as const,
       nodeId: metadataPlan.nodeId,
       recordHash: metadataPlan.recordHash,
       manifest,
@@ -269,7 +270,7 @@ describe("vault metadata worker client", () => {
           x25519PublicKey: "x25519",
           ed25519PublicKey: "ed25519",
           fingerprintSha256: "fingerprint",
-          trustStatus: "accepted",
+          acceptanceSignature: "acceptance",
         },
         nodes,
         plans,

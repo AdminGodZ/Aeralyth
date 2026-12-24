@@ -1,9 +1,15 @@
-import { ONE_PASSWORD_AUTH_VERSION } from "@/features/auth/account-password";
-import { getAccountAuthInfo, loginAccount } from "@/features/auth/auth-api";
+import {
+  getAccountAuthInfo,
+  INVALID_CREDENTIALS_MESSAGE,
+  loginAccount,
+} from "@/features/auth/auth-api";
 import { WeightedSemaphore } from "@/features/vault/bounded-async";
 import { BoundedLruCache } from "@/features/vault/bounded-lru-cache";
 import {
+  assertPlanAccess,
+  planAccess,
   toBase64Url,
+  type VaultAccess,
   type VaultDownloadPlan,
   type VaultManifest,
   type VaultMetadataPlan,
@@ -13,6 +19,7 @@ import {
   getUnlockMaterial,
   getVaultDownloadPlan,
   getVaultDownloadPlans,
+  getVaultMetadataPlans,
   MAX_VAULT_DOWNLOAD_PLAN_BATCH,
   VaultApiError,
 } from "@/features/vault/vault-api";
@@ -30,6 +37,7 @@ import {
   MAX_FOLDER_ENTRIES,
 } from "@/mcp/call-scope";
 import { ContentCache } from "@/mcp/content-cache";
+import { printable, printableMessage, printableName } from "@/mcp/printable";
 
 /** A file or folder as the tools present it, with its decrypted name. */
 export type VaultEntry = {
@@ -63,7 +71,7 @@ export type VaultEntry = {
 
 export type FolderListing = {
   folderId: string | null;
-  /** "/" for the root; null when the listing is not a folder view. */
+  /** As printed; "/" for the root, null when this is not a folder view. */
   path: string | null;
   entries: VaultEntry[];
   truncated: boolean;
@@ -116,6 +124,10 @@ const API_RETRY_ATTEMPTS = 4;
 const LISTING_REQUESTS = 6;
 const REMEMBERED_NAMES = 20_000;
 const REMEMBERED_PAGED_FOLDERS = 200;
+// The server gives one answer to a wrong password and to an account whose
+// older sign-in only a browser still offers, so this has to help with both.
+const SIGN_IN_REFUSED =
+  "The username or password was not accepted. Check AERALYTH_USERNAME and the password this server is given. If both are right, the account may still use the older sign-in: sign in once in a browser, use the older sign-in offered there, then try again.";
 
 export class AeralythSession {
   private readonly resolver = new VaultMetadataResolver();
@@ -136,6 +148,10 @@ export class AeralythSession {
   );
   private readonly pageCursors = new BoundedLruCache<string, string[]>(
     REMEMBERED_PAGED_FOLDERS,
+  );
+  /** Who shared an item, as listings of shared items said. */
+  private readonly owners = new BoundedLruCache<string, string>(
+    REMEMBERED_NAMES,
   );
   readonly contents = new ContentCache();
   /** Counts what this process sent that may have changed the vault. */
@@ -265,21 +281,23 @@ export class AeralythSession {
     const client = this.getClient();
     const password = await this.password();
     const username = this.config.username.trim();
-    const authInfo = await getAccountAuthInfo(username);
-    const credential =
-      authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION
-        ? await client.deriveAuthCredential(username, password, authInfo.salt)
-        : null;
+    // The password also unlocks the vault, so the server only ever gets the
+    // credential derived from it, whatever sign-in it says the account uses.
+    const { salt } = await getAccountAuthInfo(username);
+    const credential = await client.deriveAuthCredential(
+      username,
+      password,
+      salt,
+    );
     let login: Awaited<ReturnType<typeof loginAccount>>;
     try {
-      login = await loginAccount({
-        username,
-        ...(credential ? { credential } : { legacyPassword: password }),
-        remember: true,
-      });
+      login = await loginAccount({ username, credential, remember: true });
     } catch (failure) {
+      const reason = messageOf(failure);
       throw new Error(
-        `Signing in to Aeralyth as “${username}” failed: ${messageOf(failure)}`,
+        `Signing in to Aeralyth as “${username}” failed: ${
+          reason === INVALID_CREDENTIALS_MESSAGE ? SIGN_IN_REFUSED : reason
+        }`,
       );
     }
     this.sessionExpired = false;
@@ -305,7 +323,9 @@ export class AeralythSession {
       }
       this.unlocked = true;
       this.fingerprint = material.identity.fingerprintSha256;
-      this.config.log(`Signed in as ${login.user.username}; vault unlocked.`);
+      this.config.log(
+        `Signed in as ${printable(login.user.username)}; vault unlocked.`,
+      );
     }
     this.connection = {
       client,
@@ -321,14 +341,17 @@ export class AeralythSession {
   openNode(
     connection: Connection,
     nodeId: string,
-    plan?: VaultDownloadPlan,
+    plan?: VaultMetadataPlan,
     signal?: AbortSignal,
+    /** Say "shared" only for an item known to belong to someone else. */
+    access: VaultAccess = "owned",
   ): Promise<VaultManifest> {
-    const key = plan ? `${nodeId}:${plan.recordHash}` : nodeId;
+    const key = `${access}:${plan ? `${nodeId}:${plan.recordHash}` : nodeId}`;
     const existing = this.nodeOpenFlights.get(key);
     if (existing) return existing;
     const operation = (async () => {
       const nodePlan = plan ?? (await getVaultDownloadPlan(nodeId, signal));
+      assertPlanAccess(nodePlan, access);
       let manifest: VaultManifest;
       try {
         manifest = (await connection.client.openPlan(nodePlan)).manifest;
@@ -342,9 +365,15 @@ export class AeralythSession {
         status: "ready",
         nodeId,
         recordHash: nodePlan.recordHash,
+        access: planAccess(nodePlan),
         manifest,
       });
-      this.rememberManifest(nodeId, nodePlan.recordHash, manifest);
+      this.rememberManifest(
+        nodeId,
+        nodePlan.recordHash,
+        planAccess(nodePlan),
+        manifest,
+      );
       return manifest;
     })();
     this.nodeOpenFlights.set(key, operation);
@@ -471,14 +500,17 @@ export class AeralythSession {
       throw new Error("The folder listing could not be continued.");
     }
     if (view === "files") this.rememberCursor(folderId, cursor, nextCursor);
+    const access = view === "shared" ? "shared" : "owned";
     const names = await this.decryptNames(
       connection,
       [
         ...page.entries.flatMap((entry) => {
-          const reference = entryReference(entry);
+          const reference = entryReference(entry, access);
           return reference ? [reference] : [];
         }),
-        ...(cursor === null ? breadcrumbReferences(page.breadcrumbs) : []),
+        ...(cursor === null
+          ? breadcrumbReferences(page.breadcrumbs, access)
+          : []),
       ],
       page.metadataPlans,
       signal,
@@ -490,12 +522,17 @@ export class AeralythSession {
       toVaultEntry(entry, names.get(entry.id), plans.get(entry.id)),
     );
     if (view === "files") this.rememberHints(folderId, entries);
+    for (const entry of entries) {
+      if (entry.owner) this.owners.set(entry.id, entry.owner);
+    }
     return {
       entries,
       path:
         withPlans && cursor === null
           ? `/${page.breadcrumbs
-              .map((crumb) => nameOf(crumb.id, crumb.name, names))
+              .map((crumb) =>
+                printableName(nameOf(crumb.id, crumb.name, names)),
+              )
               .join("/")}`
           : null,
       nextCursor,
@@ -532,9 +569,10 @@ export class AeralythSession {
   private rememberManifest(
     nodeId: string,
     recordHash: string,
+    access: VaultAccess,
     manifest: VaultManifest,
   ): void {
-    this.manifests.set(`${nodeId}:${recordHash}`, {
+    this.manifests.set(`${access}:${nodeId}:${recordHash}`, {
       manifest,
       generationId: toBase64Url(manifest.generationId),
     });
@@ -603,14 +641,102 @@ export class AeralythSession {
     signal?: AbortSignal,
   ): Promise<{ plan: VaultDownloadPlan; manifest: VaultManifest }> {
     const plan = await this.plan(connection, nodeId, signal);
-    const manifest = await this.openNode(connection, nodeId, plan, signal);
+    // An id can name a shared item. The plan says so, and the tools tell.
+    const manifest = await this.openNode(
+      connection,
+      nodeId,
+      plan,
+      signal,
+      planAccess(plan),
+    );
     return { plan, manifest };
+  }
+
+  /**
+   * Finds items by id among those in the trash, reading its listing no
+   * further than needed. Items inside a trashed folder are not listed there.
+   */
+  async findInTrash(
+    connection: Connection,
+    ids: string[],
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<Map<string, VaultEntry>> {
+    const wanted = new Set(ids);
+    const found = new Map<string, VaultEntry>();
+    let cursor: string | null = null;
+    while (wanted.size > 0) {
+      // Each cursor comes from the page before it.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const page: FolderPage = await this.requestPage(
+        connection,
+        null,
+        "trash",
+        cursor,
+        signal,
+      );
+      for (const entry of page.entries) {
+        if (wanted.delete(entry.id)) found.set(entry.id, entry);
+      }
+      cursor = page.nextCursor;
+      if (cursor === null) break;
+    }
+    return found;
+  }
+
+  /**
+   * The name of an item inside a trashed folder. Only metadata plans cover
+   * the trash; they come with the folders above the item, topmost first.
+   */
+  async nameInTrashedFolder(
+    connection: Connection,
+    nodeId: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const { plans } = await getVaultMetadataPlans(
+      connection.csrfToken,
+      [nodeId],
+      undefined,
+      signal,
+    );
+    for (const plan of plans) {
+      // Each folder's key opens the next one.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const { name } = await this.openNode(
+        connection,
+        plan.nodeId,
+        plan,
+        signal,
+      );
+      if (plan.nodeId === nodeId) return name;
+    }
+    throw new Error("The item could not be read.");
+  }
+
+  /** The username of whoever shared an item, from a listing where possible. */
+  async ownerOf(
+    connection: Connection,
+    nodeId: string,
+    share: { rootNodeId: string; senderId: string },
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const known = () =>
+      this.owners.get(nodeId) ?? this.owners.get(share.rootNodeId);
+    if (known() === undefined) {
+      await this.list(connection, {
+        folderId: null,
+        view: "shared",
+        signal,
+      }).catch(() => undefined);
+      signal?.throwIfAborted();
+    }
+    return known() ?? `the user with id ${share.senderId}`;
   }
 
   forgetMetadata(): void {
     this.resolver.clear();
     this.manifests.clear();
     this.hints.clear();
+    this.owners.clear();
     this.pageCursors.clear();
     this.contents.clear();
   }
@@ -624,7 +750,7 @@ export class AeralythSession {
     const names = new Map<string, VaultManifest | string>();
     const unknown = references.filter((reference) => {
       const known = this.manifests.get(
-        `${reference.nodeId}:${reference.recordHash}`,
+        `${reference.access}:${reference.nodeId}:${reference.recordHash}`,
       );
       if (known?.generationId !== reference.generationId) return true;
       names.set(reference.nodeId, known.manifest);
@@ -646,6 +772,7 @@ export class AeralythSession {
         this.rememberManifest(
           result.nodeId,
           result.recordHash,
+          result.access,
           result.manifest,
         );
         names.set(result.nodeId, result.manifest);
@@ -664,6 +791,7 @@ export function entryReference(
     | "vaultRecordVersion"
     | "vaultGenerationId"
   >,
+  access: VaultAccess,
 ): VaultMetadataReference | null {
   if (
     entry.vaultRecordHash === null ||
@@ -674,6 +802,7 @@ export function entryReference(
   }
   return {
     nodeId: entry.id,
+    access,
     parentId: entry.parentId,
     recordVersion: entry.vaultRecordVersion,
     recordHash: entry.vaultRecordHash,
@@ -683,6 +812,7 @@ export function entryReference(
 
 function breadcrumbReferences(
   breadcrumbs: FolderBreadcrumb[],
+  access: VaultAccess,
 ): VaultMetadataReference[] {
   return breadcrumbs.flatMap((crumb, index) =>
     crumb.vaultRecordHash !== null &&
@@ -691,6 +821,7 @@ function breadcrumbReferences(
       ? [
           {
             nodeId: crumb.id,
+            access,
             parentId: index > 0 ? breadcrumbs[index - 1].id : null,
             recordVersion: crumb.vaultRecordVersion,
             recordHash: crumb.vaultRecordHash,
@@ -836,8 +967,11 @@ function hintKey(parentId: string | null, name: string): string {
   return `${parentId ?? ""}/${name}`;
 }
 
+/** An error's message on one line, whatever the server or a name put in it. */
 export function messageOf(failure: unknown): string {
-  return failure instanceof Error && failure.message
-    ? failure.message
-    : String(failure);
+  return printableMessage(
+    failure instanceof Error && failure.message
+      ? failure.message
+      : String(failure),
+  );
 }

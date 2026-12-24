@@ -316,7 +316,22 @@ function trackAssetBytes(context) {
 async function signIn(page) {
   await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+}
+
+/**
+ * The fixture's password hash was written by SQL, as a seeded or bootstrap
+ * account's is. The form refuses it once and then offers to upgrade it.
+ */
+async function signInWithOlderAccount(page) {
+  await signIn(page);
+  await page
+    .getByRole("button", { name: "Sign in with an older account" })
+    .click();
+  await page
+    .getByRole("dialog", { name: "Sign in with an older account?" })
+    .getByRole("button", { name: "Send password and sign in" })
+    .click();
 }
 
 /** First sign-in creates the vault; then the fixture folder is uploaded. */
@@ -326,7 +341,7 @@ async function setUpVault() {
     const page = await context.newPage();
     currentPage = page;
     await page.goto("/login");
-    await signIn(page);
+    await signInWithOlderAccount(page);
     const dialog = page.getByRole("dialog", {
       name: "Store your recovery key",
     });

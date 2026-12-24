@@ -27,16 +27,21 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ONE_PASSWORD_AUTH_VERSION } from "@/features/auth/account-password";
 import {
   type AccountLoginResult,
-  enrollOnePassword,
   getAccountAuthInfo,
   INVALID_CREDENTIALS_MESSAGE,
-  loginAccount,
 } from "@/features/auth/auth-api";
+import { OlderAccountDialog } from "@/features/auth/older-account-dialog";
+import {
+  type SignedIn,
+  type SignInAttempt,
+  signIn,
+  signInWithOlderAccount,
+} from "@/features/auth/sign-in";
 import {
   arrivedWhole,
   SignInPreparation,
@@ -62,9 +67,6 @@ import { cn } from "@/lib/utils";
 const DASHBOARD_HOME = "/files";
 
 type PendingMigration = {
-  authVersion: number;
-  authSalt: string;
-  credential: string;
   login: AccountLoginResult;
   material: VaultUnlockMaterial;
   password: string;
@@ -96,6 +98,12 @@ export function OnePasswordLoginForm({
   const [error, setError] = useState<string | null>(
     initialInvalidCredentials ? INVALID_CREDENTIALS_MESSAGE : null,
   );
+  // The attempt the API just refused. Any such attempt, whatever the account,
+  // can be repeated the older way, but only once the visitor confirms it.
+  const [refusedAttempt, setRefusedAttempt] = useState<SignInAttempt | null>(
+    null,
+  );
+  const [confirmingOlderAccount, setConfirmingOlderAccount] = useState(false);
   const [pendingMigration, setPendingMigration] =
     useState<PendingMigration | null>(null);
   const [migrationMode, setMigrationMode] = useState<"password" | "recovery">(
@@ -116,11 +124,13 @@ export function OnePasswordLoginForm({
     return clientRef.current;
   }, []);
 
+  const deriveCredential = useCallback(
+    (username: string, password: string, salt: string) =>
+      getClient().deriveAuthCredential(username, password, salt),
+    [getClient],
+  );
   const [preparation] = useState(
-    () =>
-      new SignInPreparation(getAccountAuthInfo, (username, password, salt) =>
-        getClient().deriveAuthCredential(username, password, salt),
-      ),
+    () => new SignInPreparation(getAccountAuthInfo, deriveCredential),
   );
   const fieldsRef = useRef({
     username: initialUsername ?? "",
@@ -140,6 +150,8 @@ export function OnePasswordLoginForm({
 
   function fieldChanged(form: HTMLFormElement | null) {
     setError(null);
+    setRefusedAttempt(null);
+    setConfirmingOlderAccount(false);
     if (!form) return;
     const previous = fieldsRef.current;
     const current = readCredentials(form);
@@ -170,114 +182,98 @@ export function OnePasswordLoginForm({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const { username, password } = readCredentials(event.currentTarget);
-    const remember = new FormData(event.currentTarget).get("remember") !== null;
-    let discardDashboard: (() => void) | undefined;
+    const form = event.currentTarget;
+    const attempt: SignInAttempt = {
+      ...readCredentials(form),
+      remember: new FormData(form).get("remember") !== null,
+      next: nextPath,
+    };
+    await enter(attempt, () => signIn(attempt, preparation));
+  }
+
+  /** The visitor confirmed that this account is from before the change. */
+  async function continueWithOlderAccount() {
+    if (busy || !refusedAttempt) return;
+    // The upgrade changes what the dashboard says, so it gets a full load.
+    openInPlaceRef.current = false;
+    await enter(refusedAttempt, () =>
+      signInWithOlderAccount(refusedAttempt, deriveCredential),
+    );
+  }
+
+  async function enter(
+    attempt: SignInAttempt,
+    authenticate: () => Promise<SignedIn>,
+  ) {
     setBusy(true);
     setError(null);
-
+    setConfirmingOlderAccount(false);
     try {
-      const authInfo = await preparation.accountInfo(username);
-      const credential = await preparation.accountCredential(
-        username,
-        password,
-        authInfo.salt,
-      );
-      const client = getClient();
-      const login = await loginAccount({
-        username,
-        ...(authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION
-          ? { credential }
-          : { legacyPassword: password }),
-        remember,
-        ...(nextPath ? { next: nextPath } : {}),
-      });
-
-      if (login.user.e2eeMode === "off") {
-        await finishAccountMigration({
-          authVersion: authInfo.authVersion,
-          authSalt: authInfo.salt,
-          credential,
-          login,
-          password,
-        });
-        navigate(login.next);
-        return;
-      }
-
-      if (!login.user.vaultConfigured) {
-        const setup = await client.setup(password);
-        const created = await setupVault(
-          login.csrfToken,
-          setup.payload,
-          authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION
-            ? { currentCredential: credential }
-            : { legacyPassword: password },
-        );
-        await persistLoginVaultSession(client, login, created.vaultVersion);
-        await finishAccountMigration({
-          authVersion: authInfo.authVersion,
-          authSalt: authInfo.salt,
-          credential,
-          login,
-          password,
-        });
-        setPendingNavigation({
-          next: login.next,
-          recoveryCode: setup.recoveryCode,
-        });
-        return;
-      }
-
-      const material = login.unlockMaterial ?? (await getUnlockMaterial());
-      // The dashboard's page, scripts and worker load while Argon2id runs, and
-      // it then opens without a document load. An account that still has to be
-      // upgraded changes what the page says, so it gets a full load.
-      if (
-        openInPlaceRef.current &&
-        authInfo.authVersion === ONE_PASSWORD_AUTH_VERSION &&
-        login.next === DASHBOARD_HOME
-      ) {
-        openInPlaceRef.current = false;
-        discardDashboard = startVaultForDashboard(material);
-        router.prefetch(login.next, { kind: "full" });
-      }
-      try {
-        const unlocked = await client.unlock(password, material);
-        await persistLoginVaultSession(client, login, unlocked.vaultVersion);
-        await finishAccountMigration({
-          authVersion: authInfo.authVersion,
-          authSalt: authInfo.salt,
-          credential,
-          login,
-          password,
-        });
-        if (discardDashboard) router.replace(login.next);
-        else navigate(login.next);
-      } catch (failure) {
-        discardDashboard?.();
-        if (
-          failure instanceof VaultWorkerError &&
-          failure.code === "INVALID_PASSWORD"
-        ) {
-          setPendingMigration({
-            authVersion: authInfo.authVersion,
-            authSalt: authInfo.salt,
-            credential,
-            login,
-            material,
-            password,
-          });
-          setMigrationSecret("");
-          return;
-        }
-        throw failure;
-      }
+      const signedIn = await authenticate();
+      setRefusedAttempt(null);
+      await openAccount(attempt.password, signedIn);
     } catch (failure) {
       preparation.clear();
-      setError(failure instanceof Error ? failure.message : "Sign in failed.");
+      const message =
+        failure instanceof Error ? failure.message : "Sign in failed.";
+      setError(message);
+      setRefusedAttempt(
+        message === INVALID_CREDENTIALS_MESSAGE ? attempt : null,
+      );
     } finally {
       setBusy(false);
+    }
+  }
+
+  /** Unlocks or creates the vault of a signed-in account and moves on. */
+  async function openAccount(
+    password: string,
+    { login, credential }: SignedIn,
+  ) {
+    if (login.user.e2eeMode === "off") {
+      navigate(login.next);
+      return;
+    }
+
+    const client = getClient();
+    if (!login.user.vaultConfigured) {
+      const setup = await client.setup(password);
+      const created = await setupVault(login.csrfToken, setup.payload, {
+        currentCredential: credential,
+      });
+      await persistLoginVaultSession(client, login, created.vaultVersion);
+      setPendingNavigation({
+        next: login.next,
+        recoveryCode: setup.recoveryCode,
+      });
+      return;
+    }
+
+    const material = login.unlockMaterial ?? (await getUnlockMaterial());
+    let discardDashboard: (() => void) | undefined;
+    // The dashboard's page, scripts and worker load while Argon2id runs, and
+    // it then opens without a document load.
+    if (openInPlaceRef.current && login.next === DASHBOARD_HOME) {
+      openInPlaceRef.current = false;
+      discardDashboard = startVaultForDashboard(material);
+      router.prefetch(login.next, { kind: "full" });
+    }
+    try {
+      const unlocked = await client.unlock(password, material);
+      await persistLoginVaultSession(client, login, unlocked.vaultVersion);
+      if (discardDashboard) router.replace(login.next);
+      else navigate(login.next);
+    } catch (failure) {
+      discardDashboard?.();
+      if (
+        failure instanceof VaultWorkerError &&
+        failure.code === "INVALID_PASSWORD"
+      ) {
+        setPendingMigration({ login, material, password });
+        setMigrationSecret("");
+        return;
+      }
+      throw failure;
     }
   }
 
@@ -303,7 +299,6 @@ export function OnePasswordLoginForm({
           pendingMigration.login,
           rewrapped.vaultVersion,
         );
-        await finishAccountMigration(pendingMigration);
         navigate(pendingMigration.login.next);
       } else {
         const recovered = await client.recover(
@@ -320,7 +315,6 @@ export function OnePasswordLoginForm({
           pendingMigration.login,
           rewrapped.vaultVersion,
         );
-        await finishAccountMigration(pendingMigration);
         setPendingNavigation({
           next: pendingMigration.login.next,
           recoveryCode: recovered.recoveryCode,
@@ -336,19 +330,6 @@ export function OnePasswordLoginForm({
     } finally {
       setBusy(false);
     }
-  }
-
-  async function finishAccountMigration(
-    pending: Omit<PendingMigration, "material"> & {
-      material?: VaultUnlockMaterial;
-    },
-  ) {
-    if (pending.authVersion === ONE_PASSWORD_AUTH_VERSION) return;
-    await enrollOnePassword(pending.login.csrfToken, {
-      currentPassword: pending.password,
-      credential: pending.credential,
-      salt: pending.authSalt,
-    });
   }
 
   const signInError = pendingMigration ? null : error;
@@ -375,105 +356,131 @@ export function OnePasswordLoginForm({
           </span>
         </p>
       </div>
-      <form className="space-y-5 px-7 pb-9 sm:px-9" onSubmit={submit}>
-        <div className="space-y-2">
-          <Label htmlFor="username" className="text-foreground">
-            Username
-          </Label>
-          <div className="group/input relative overflow-hidden rounded-2xl">
-            <Mail
-              className="pointer-events-none absolute left-4 top-1/2 z-20 size-4 -translate-y-1/2 text-primary"
-              aria-hidden="true"
-            />
-            <Input
-              id="username"
-              name="username"
-              type="text"
-              autoComplete="username"
-              defaultValue={initialUsername}
-              aria-describedby={signInError ? "login-error" : undefined}
-              onChange={(event) => fieldChanged(event.currentTarget.form)}
-              onBlur={(event) =>
-                prepareSignIn(event.currentTarget.form, { credential: false })
-              }
-              placeholder="john.doe"
-              required
-              disabled={busy || backendUnavailable}
-              className="h-12 rounded-2xl border-white/[0.07] bg-background/70 pl-11 pr-4 text-base shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md focus-visible:border-white/[0.07] focus-visible:ring-0"
-            />
-            <InputShimmer />
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="password" className="text-foreground">
-            Password
-          </Label>
-          <div className="group/input relative overflow-hidden rounded-2xl">
-            <LockKeyhole
-              className="pointer-events-none absolute left-4 top-1/2 z-20 size-4 -translate-y-1/2 text-primary"
-              aria-hidden="true"
-            />
-            <Input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              aria-describedby={signInError ? "login-error" : undefined}
-              onChange={(event) => fieldChanged(event.currentTarget.form)}
-              placeholder="Enter your password..."
-              required
-              disabled={busy || backendUnavailable}
-              className="h-12 rounded-2xl border-white/[0.07] bg-background/70 pl-11 pr-4 text-base shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md focus-visible:border-white/[0.07] focus-visible:ring-0"
-            />
-            <InputShimmer />
-          </div>
-        </div>
-
-        <div className="login-remember-field group/field flex items-center gap-3">
-          <Checkbox
-            id="remember"
-            name="remember"
-            disabled={busy || backendUnavailable}
-            className="login-remember size-5 rounded-[5px] border-white/[0.07] bg-background/20 shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md"
-          />
-          <Label
-            htmlFor="remember"
-            className="text-sm font-normal text-muted-foreground"
-          >
-            Keep me signed in
-          </Label>
-        </div>
-
-        <Button
-          type="submit"
-          size="lg"
-          disabled={busy || backendUnavailable}
-          onPointerEnter={(event) =>
-            prepareSignIn(event.currentTarget.form, { credential: true })
-          }
-          onFocus={(event) =>
-            prepareSignIn(event.currentTarget.form, { credential: true })
-          }
-          className="login-submit h-12 w-full gap-2 rounded-2xl bg-zinc-100 text-base text-zinc-950 shadow-none hover:bg-zinc-200 focus-visible:border-transparent focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-offset-2 focus-visible:ring-offset-login-panel active:not-aria-[haspopup]:translate-y-0 active:bg-zinc-300"
+      <div className="relative">
+        <form
+          method="post"
+          className="space-y-5 px-7 pb-9 sm:px-9"
+          onSubmit={submit}
         >
-          <span className="login-submit-content" key={busy ? "busy" : "ready"}>
-            {busy ? (
-              <LoaderCircle
-                className="size-4 animate-spin"
+          <div className="space-y-2">
+            <Label htmlFor="username" className="text-foreground">
+              Username
+            </Label>
+            <div className="group/input relative overflow-hidden rounded-2xl">
+              <Mail
+                className="pointer-events-none absolute left-4 top-1/2 z-20 size-4 -translate-y-1/2 text-primary"
                 aria-hidden="true"
               />
-            ) : null}
-            {busy ? "Unlocking..." : "Sign in"}
-            {!busy ? (
-              <ArrowRight
-                className="login-submit-arrow size-4"
+              <Input
+                id="username"
+                name="username"
+                type="text"
+                autoComplete="username"
+                defaultValue={initialUsername}
+                aria-describedby={signInError ? "login-error" : undefined}
+                onChange={(event) => fieldChanged(event.currentTarget.form)}
+                onBlur={(event) =>
+                  prepareSignIn(event.currentTarget.form, { credential: false })
+                }
+                placeholder="john.doe"
+                required
+                disabled={busy || backendUnavailable}
+                className="h-12 rounded-2xl border-white/[0.07] bg-background/70 pl-11 pr-4 text-base shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md focus-visible:border-white/[0.07] focus-visible:ring-0"
+              />
+              <InputShimmer />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="password" className="text-foreground">
+              Password
+            </Label>
+            <div className="group/input relative overflow-hidden rounded-2xl">
+              <LockKeyhole
+                className="pointer-events-none absolute left-4 top-1/2 z-20 size-4 -translate-y-1/2 text-primary"
                 aria-hidden="true"
               />
-            ) : null}
-          </span>
-        </Button>
-      </form>
+              <Input
+                id="password"
+                name="password"
+                type="password"
+                autoComplete="current-password"
+                aria-describedby={signInError ? "login-error" : undefined}
+                onChange={(event) => fieldChanged(event.currentTarget.form)}
+                placeholder="Enter your password..."
+                required
+                disabled={busy || backendUnavailable}
+                className="h-12 rounded-2xl border-white/[0.07] bg-background/70 pl-11 pr-4 text-base shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md focus-visible:border-white/[0.07] focus-visible:ring-0"
+              />
+              <InputShimmer />
+            </div>
+          </div>
+
+          <div className="login-remember-field group/field flex items-center gap-3">
+            <Checkbox
+              id="remember"
+              name="remember"
+              disabled={busy || backendUnavailable}
+              className="login-remember size-5 rounded-[5px] border-white/[0.07] bg-background/20 shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md"
+            />
+            <Label
+              htmlFor="remember"
+              className="text-sm font-normal text-muted-foreground"
+            >
+              Keep me signed in
+            </Label>
+          </div>
+
+          <HydratedSubmitButton
+            size="lg"
+            disabled={busy || backendUnavailable}
+            onPointerEnter={(event) =>
+              prepareSignIn(event.currentTarget.form, { credential: true })
+            }
+            onFocus={(event) =>
+              prepareSignIn(event.currentTarget.form, { credential: true })
+            }
+            className="login-submit h-12 w-full gap-2 rounded-2xl bg-zinc-100 text-base text-zinc-950 shadow-none hover:bg-zinc-200 focus-visible:border-transparent focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-offset-2 focus-visible:ring-offset-login-panel active:not-aria-[haspopup]:translate-y-0 active:bg-zinc-300"
+          >
+            <span
+              className="login-submit-content"
+              key={busy ? "busy" : "ready"}
+            >
+              {busy ? (
+                <LoaderCircle
+                  className="size-4 animate-spin"
+                  aria-hidden="true"
+                />
+              ) : null}
+              {busy ? "Unlocking..." : "Sign in"}
+              {!busy ? (
+                <ArrowRight
+                  className="login-submit-arrow size-4"
+                  aria-hidden="true"
+                />
+              ) : null}
+            </span>
+          </HydratedSubmitButton>
+        </form>
+        {/* Sits in the space under the form, so the form stays where it is. */}
+        {refusedAttempt && !busy ? (
+          <Button
+            type="button"
+            variant="link"
+            className="absolute inset-x-0 bottom-0 mx-auto h-9 w-fit text-xs font-normal text-muted-foreground hover:text-foreground"
+            onClick={() => setConfirmingOlderAccount(true)}
+          >
+            Sign in with an older account
+          </Button>
+        ) : null}
+      </div>
+
+      <OlderAccountDialog
+        open={confirmingOlderAccount}
+        username={refusedAttempt?.username ?? ""}
+        onCancel={() => setConfirmingOlderAccount(false)}
+        onConfirm={() => void continueWithOlderAccount()}
+      />
 
       <Dialog open={pendingMigration !== null}>
         <DialogContent
@@ -481,7 +488,7 @@ export function OnePasswordLoginForm({
           onEscapeKeyDown={(event) => event.preventDefault()}
           onPointerDownOutside={(event) => event.preventDefault()}
         >
-          <form className="contents" onSubmit={migrateVault}>
+          <form method="post" className="contents" onSubmit={migrateVault}>
             <DialogHeader>
               <DialogTitle>Connect your encrypted vault</DialogTitle>
               <DialogDescription>
@@ -531,7 +538,7 @@ export function OnePasswordLoginForm({
               </Button>
             </div>
             <DialogFooter>
-              <Button type="submit" disabled={busy || !migrationSecret}>
+              <HydratedSubmitButton disabled={busy || !migrationSecret}>
                 {busy ? (
                   <LoaderCircle
                     className="size-4 animate-spin"
@@ -541,7 +548,7 @@ export function OnePasswordLoginForm({
                   <KeyRound className="size-4" aria-hidden="true" />
                 )}
                 {busy ? "Updating..." : "Update and continue"}
-              </Button>
+              </HydratedSubmitButton>
             </DialogFooter>
           </form>
         </DialogContent>

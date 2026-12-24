@@ -296,5 +296,9 @@ concurrent_replay database/init/045_vault_share_links.sql 045-vault-share-links 
 concurrent_replay database/init/046_vault_write_paths.sql 046-vault-write-paths 046
 concurrent_replay database/init/048_realtime_dispatch_plans.sql 048-realtime-dispatch-plans 048
 concurrent_replay database/init/049_retry_unfinished_uploads.sql 049-retry-unfinished-uploads 049
+concurrent_replay database/init/050_login_sources.sql 050-login-sources 050
+concurrent_replay database/init/051_share_key_binding.sql 051-share-key-binding 051
+concurrent_replay database/init/052_metadata_usage.sql 052-metadata-usage 052
+concurrent_replay database/init/053_finished_uploads.sql 053-finished-uploads 053
 "${checksum_command[@]}" -c "${result_dir}/chain-sources.sha256"
 printf 'PASS: full migration chain audit completed at %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

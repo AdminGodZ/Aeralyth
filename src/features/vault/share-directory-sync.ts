@@ -1,16 +1,27 @@
-import type { VaultActiveShareContext } from "@/features/vault/protocol";
+import {
+  assertPlanAccess,
+  type VaultActiveShareContext,
+  type VaultManifest,
+} from "@/features/vault/protocol";
+import { assertCurrentShareEpochs } from "@/features/vault/share-epoch-memory";
 import {
   getActiveShareContexts,
   getShareSyncJobs,
+  getUnboundShareKeys,
   getVaultDownloadPlan,
+  publishBoundShareKey,
   publishShareDirectory,
   type VaultShareSyncJob,
+  type VaultUnboundShareKey,
 } from "@/features/vault/vault-api";
 import {
   type VaultCryptoClient,
   VaultWorkerError,
 } from "@/features/vault/vault-client";
-import type { VaultShareDirectoryResult } from "@/features/vault/vault-messages";
+import type {
+  VaultShareDirectoryResult,
+  VaultShareOwnerKey,
+} from "@/features/vault/vault-messages";
 
 let syncQueue: Promise<void> = Promise.resolve();
 let nextBatchId = 1;
@@ -128,8 +139,11 @@ async function drainJobs(
   const attempted = new Set<string>();
   for (let page = 0; page < 32; page += 1) {
     assertSyncActive(generation, signal);
-    const { jobs } = await getShareSyncJobs(signal);
+    const { jobs, unboundShareKeys } = await getShareSyncJobs(signal);
     assertSyncActive(generation, signal);
+    if (page === 0 && unboundShareKeys) {
+      await bindShareKeys(client, csrfToken, generation, signal);
+    }
     const pending = jobs.filter((job) => !attempted.has(job.nodeId));
     if (pending.length === 0) return;
     let completed = 0;
@@ -161,47 +175,62 @@ async function syncJob(
     batchId && contextKey ? `${batchId}:${contextKey}` : undefined;
   try {
     assertSyncActive(generation, signal, batch);
-    const shareContexts = contextKey
-      ? await loadBatchShareContexts(batch, contextKey, job.nodeId, signal)
-      : await getActiveShareContexts(job.nodeId, signal);
-    assertSyncActive(generation, signal, batch);
-    if (shareContexts.length === 0) {
-      await publishShareDirectory(csrfToken, job, null, signal);
-      return;
-    }
-    if (workerCacheKey && batch) batch.workerCacheKeys.add(workerCacheKey);
-    let material: VaultShareDirectoryResult;
-    try {
-      material = await client.createShareDirectory({
-        ...job,
-        shareContexts,
-        shareContextCacheKey: workerCacheKey,
-      });
-    } catch (error) {
-      if (
-        !(error instanceof VaultWorkerError) ||
-        error.code !== "NODE_KEY_REQUIRED"
-      ) {
-        throw error;
+    const loadContexts = () =>
+      contextKey && batch
+        ? loadBatchShareContexts(batch, contextKey, job.nodeId, signal)
+        : getActiveShareContexts(job.nodeId, signal);
+    const unlockNode = (nodeId: string) =>
+      unlockNodeKey(client, nodeId, new Set(), generation, signal, batch);
+    let shareContexts = await loadContexts();
+    let material: VaultShareDirectoryResult | null = null;
+    let keysBound = false;
+    let pathRefreshed = false;
+    const opened = new Set<string>();
+    while (!material) {
+      assertSyncActive(generation, signal, batch);
+      if (shareContexts.length === 0) {
+        // Each retry follows from what the previous attempt was missing.
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        await publishShareDirectory(csrfToken, job, null, signal);
+        return;
       }
-      await unlockNodeKey(
-        client,
-        job.nodeId,
-        new Set(),
-        generation,
-        signal,
-        batch,
-      );
-      material = await client.createShareDirectory({
-        ...job,
-        shareContexts,
-        shareContextCacheKey: workerCacheKey,
-      });
+      assertCurrentShareEpochs(shareContexts);
+      if (workerCacheKey && batch) batch.workerCacheKeys.add(workerCacheKey);
+      try {
+        material = await client.createShareDirectory({
+          ...job,
+          shareContexts,
+          shareContextCacheKey: workerCacheKey,
+        });
+      } catch (error) {
+        assertSyncActive(generation, signal, batch);
+        const code = error instanceof VaultWorkerError ? error.code : undefined;
+        if (code === "SHARE_KEY_UNBOUND" && !keysBound) {
+          keysBound = true;
+          await bindShareKeys(client, csrfToken, generation, signal, batch);
+          if (contextKey) batch?.contextFlights.delete(contextKey);
+          shareContexts = await loadContexts();
+          continue;
+        }
+        if (code === "OUTSIDE_SHARE" && !pathRefreshed) {
+          // The item or a folder above it may have moved in another tab.
+          pathRefreshed = true;
+          await reopenPath(job.nodeId, unlockNode);
+          continue;
+        }
+        const missing =
+          code === "NODE_KEY_REQUIRED" || code === "PLACEMENT_REQUIRED"
+            ? requiredNodeId(error)
+            : null;
+        if (!missing || opened.has(missing)) throw error;
+        opened.add(missing);
+        await unlockNode(missing);
+      }
     }
     assertSyncActive(generation, signal, batch);
     await publishShareDirectory(csrfToken, job, material, signal);
   } catch (error) {
-    if (contextKey && workerCacheKey) {
+    if (batch && contextKey && workerCacheKey) {
       batch.contextFlights.delete(contextKey);
       batch.workerCacheKeys.delete(workerCacheKey);
       await client
@@ -230,6 +259,70 @@ function loadBatchShareContexts(
   return contexts;
 }
 
+/**
+ * Has the worker add the shared item's ID to owner keys made before they
+ * carried it. Each one is independent: a key whose evidence is missing stays
+ * as it is and is tried again after the next unlock.
+ */
+async function bindShareKeys(
+  client: VaultCryptoClient,
+  csrfToken: string,
+  generation: number,
+  signal: AbortSignal,
+  batch?: ShareSyncBatchState,
+): Promise<void> {
+  let after: string | null = null;
+  for (;;) {
+    // Each page starts after the last key of the page before it.
+    // react-doctor-disable-next-line react-doctor/async-await-in-loop
+    const page = await getUnboundShareKeys(after, signal);
+    for (const shareKey of page.shareKeys) {
+      assertSyncActive(generation, signal, batch);
+      after = shareKey.shareId;
+      try {
+        const ownerKey = await bindShareKey(client, shareKey, (nodeId) =>
+          unlockNodeKey(client, nodeId, new Set(), generation, signal, batch),
+        );
+        assertSyncActive(generation, signal, batch);
+        await publishBoundShareKey(csrfToken, shareKey, ownerKey, signal);
+      } catch {
+        assertSyncActive(generation, signal, batch);
+      }
+    }
+    if (!page.hasMore || page.shareKeys.length === 0) return;
+  }
+}
+
+async function bindShareKey(
+  client: VaultCryptoClient,
+  shareKey: VaultUnboundShareKey,
+  unlockNode: (nodeId: string) => Promise<VaultManifest>,
+): Promise<VaultShareOwnerKey> {
+  try {
+    return await client.bindShareKey(shareKey);
+  } catch (error) {
+    const parentId = requiredParentId(error);
+    if (!parentId) throw error;
+    await unlockNode(parentId);
+    return client.bindShareKey(shareKey);
+  }
+}
+
+/** Reads an item and the folders above it again, as their owner signed them. */
+async function reopenPath(
+  nodeId: string,
+  unlockNode: (nodeId: string) => Promise<VaultManifest>,
+): Promise<void> {
+  const seen = new Set<string>();
+  let current: string | null = nodeId;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    // Each folder is named by the record of the item inside it.
+    // react-doctor-disable-next-line react-doctor/async-await-in-loop
+    current = (await unlockNode(current)).parentId;
+  }
+}
+
 async function unlockNodeKey(
   client: VaultCryptoClient,
   nodeId: string,
@@ -237,7 +330,7 @@ async function unlockNodeKey(
   generation: number,
   signal: AbortSignal,
   batch?: ShareSyncBatchState,
-): Promise<void> {
+): Promise<VaultManifest> {
   assertSyncActive(generation, signal, batch);
   if (visiting.has(nodeId)) {
     throw new Error("The encrypted parent hierarchy contains a cycle.");
@@ -245,15 +338,18 @@ async function unlockNodeKey(
   visiting.add(nodeId);
   const plan = await getVaultDownloadPlan(nodeId, signal);
   assertSyncActive(generation, signal, batch);
+  assertPlanAccess(plan, "owned");
   try {
-    await client.openPlan(plan);
+    const { manifest } = await client.openPlan(plan);
     assertSyncActive(generation, signal, batch);
+    return manifest;
   } catch (error) {
     const parentId = requiredParentId(error);
     if (!parentId) throw error;
     await unlockNodeKey(client, parentId, visiting, generation, signal, batch);
-    await client.openPlan(plan);
+    const { manifest } = await client.openPlan(plan);
     assertSyncActive(generation, signal, batch);
+    return manifest;
   } finally {
     visiting.delete(nodeId);
   }
@@ -276,13 +372,15 @@ function vaultLockAbort(): Error {
 }
 
 function requiredParentId(error: unknown): string | null {
-  if (
-    !(error instanceof VaultWorkerError) ||
-    error.code !== "PARENT_KEY_REQUIRED"
-  ) {
-    return null;
-  }
-  const separator = error.message.lastIndexOf(":");
-  const parentId = separator >= 0 ? error.message.slice(separator + 1) : "";
-  return parentId || null;
+  return error instanceof VaultWorkerError &&
+    error.code === "PARENT_KEY_REQUIRED"
+    ? requiredNodeId(error)
+    : null;
+}
+
+/** The item a worker error names after its last colon. */
+function requiredNodeId(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : "";
+  const separator = message.lastIndexOf(":");
+  return (separator >= 0 && message.slice(separator + 1)) || null;
 }

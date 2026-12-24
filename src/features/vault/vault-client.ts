@@ -3,6 +3,7 @@ import type {
   VaultMetadataPlan,
   VaultMetadataReference,
   VaultPasswordRewrapPayload,
+  VaultShareRecipient,
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
 import { takeEarlyVaultWorker } from "@/features/vault/vault-early-start";
@@ -25,12 +26,14 @@ import type {
   VaultSetupResult,
   VaultShareDirectoryInput,
   VaultShareDirectoryResult,
+  VaultShareKeyBindingInput,
   VaultShareLinkMaterialInput,
   VaultShareLinkMaterialResult,
   VaultShareLinkRevealInput,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
+  VaultShareOwnerKey,
   VaultShareRotationInput,
   VaultUnlockResult,
   VaultWorkerProgress,
@@ -382,6 +385,14 @@ export class VaultCryptoClient {
     ).result;
   }
 
+  /** Tells the worker that a record from `moveNode` was not published. */
+  async forgetMove(nodeId: string, recordVersion: number): Promise<void> {
+    expectResult(
+      await this.send({ type: "forgetMove", nodeId, recordVersion }),
+      "forgetMove",
+    );
+  }
+
   async clearShareContextCache(cacheKey: string): Promise<void> {
     expectResult(
       await this.send({ type: "clearShareContextCache", cacheKey }),
@@ -486,6 +497,32 @@ export class VaultCryptoClient {
       await this.send({ type: "revealShareLinkKey", input }),
       "revealShareLinkKey",
     ).result.linkKey;
+  }
+
+  /** Rewrites an earlier owner key so that it names the shared item. */
+  async bindShareKey(
+    input: VaultShareKeyBindingInput,
+  ): Promise<VaultShareOwnerKey> {
+    return expectResult(
+      await this.send({ type: "bindShareKey", input }),
+      "bindShareKey",
+    ).result;
+  }
+
+  /** The fingerprint of the unlocked account's own encryption keys. */
+  async ownKeyFingerprint(): Promise<string> {
+    return expectResult(
+      await this.send({ type: "ownKeyFingerprint" }),
+      "ownKeyFingerprint",
+    ).fingerprint;
+  }
+
+  /** Signs someone's encryption keys after their fingerprint was compared. */
+  async acceptContact(contact: VaultShareRecipient): Promise<string> {
+    return expectResult(
+      await this.send({ type: "acceptContact", contact }),
+      "acceptContact",
+    ).signature;
   }
 
   /** Starts a viewer session that can open only this link's items. */
@@ -810,6 +847,16 @@ function isExpectedResult(
         result.linkKey instanceof Uint8Array &&
         result.linkKey.length === 32
       );
+    case "bindShareKey":
+      return (
+        isObject(result) &&
+        result.wrapperId instanceof Uint8Array &&
+        result.ciphertext instanceof Uint8Array
+      );
+    case "ownKeyFingerprint":
+      return typeof value.fingerprint === "string";
+    case "acceptContact":
+      return typeof value.signature === "string";
     case "createShareDirectory":
       return (
         isObject(result) &&

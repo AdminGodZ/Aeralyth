@@ -5,6 +5,7 @@
 //! only the token's SHA-256 and serves the same encrypted node records and
 //! share wrappers that recipients get. It never sees the key.
 use super::*;
+use crate::routes::auth::anonymous_client;
 use actix_web::http::header::CACHE_CONTROL;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -463,7 +464,6 @@ struct LinkChildrenResponse {
 
 struct LinkShareSnapshot {
     share_id: String,
-    owner_id: String,
     root_node_id: String,
     active_epoch: i64,
     access_scope: String,
@@ -582,12 +582,8 @@ pub async fn create_share_link(
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .start()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    // As in `create_share`, every statement sees what is there after the lock.
+    let transaction = client.transaction().await.map_err(share_write_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let root = query_opt_cached(
         &transaction,
@@ -595,7 +591,7 @@ pub async fn create_share_link(
         &[&body.root_node_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     if root.is_none() {
         return Ok(HttpResponse::NotFound().body("encrypted share root not found"));
     }
@@ -639,7 +635,7 @@ pub async fn create_share_link(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     insert_owner_epoch_key(&transaction, &body.share_id, 1, &owner_epoch_key).await?;
     insert_share_wrappers(
         &transaction,
@@ -647,10 +643,8 @@ pub async fn create_share_link(
         Some((&wrapper_commitment, "epoch")),
     )
     .await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    confirm_new_share_allowance(&transaction, state.config.metadata_quota_bytes, &user.id).await?;
+    transaction.commit().await.map_err(share_write_error)?;
     drop(client);
 
     Ok(no_store(HttpResponse::Created()).json(ShareLinkSummary {
@@ -801,8 +795,8 @@ pub async fn link_root(
     let Some(access_hash) = link_request_access(&request, &share_id) else {
         return Ok(link_not_found());
     };
-    let admission_key = crate::auth::sha256_hex(&share_id);
-    let _interactive_permit = state.acquire_interactive_operation(&admission_key).await?;
+    let client = anonymous_client(&request);
+    let _link_permit = state.acquire_link_operation(&client).await?;
     let no_node: Option<String> = None;
     let rows = load_link_rows(
         &state,
@@ -824,7 +818,7 @@ pub async fn link_root(
     if node.is_pending() {
         return Ok(link_pending());
     }
-    let body = run_metadata_decode(&state, &admission_key, move || {
+    let body = run_link_decode(&state, &client, move || {
         let expires_at = timestamps::optional_api(share.expires_at);
         let entry_type = node.entry_type.clone();
         let plan = link_plan(&share, node, None, None)
@@ -875,8 +869,8 @@ pub async fn link_children(
     }
     let cursor_id = cursor.map(|cursor| cursor.id);
     let limit = row_limit(LINK_CHILDREN_PAGE_SIZE)?;
-    let admission_key = crate::auth::sha256_hex(&share_id);
-    let _interactive_permit = state.acquire_interactive_operation(&admission_key).await?;
+    let client = anonymous_client(&request);
+    let _link_permit = state.acquire_link_operation(&client).await?;
     let rows = load_link_rows(
         &state,
         LINK_CHILDREN_QUERY,
@@ -906,7 +900,7 @@ pub async fn link_children(
         .filter_map(|row| link_node_from_row(row).transpose())
         .collect::<Result<Vec<_>>>()?;
     drop(rows);
-    let body = run_metadata_decode(&state, &admission_key, move || {
+    let body = run_link_decode(&state, &client, move || {
         let page = link_children_page(&share, &folder_id, nodes, page_rows)
             .map_err(portable_publication_error)?;
         encode_json_response(&page)
@@ -928,8 +922,8 @@ pub async fn link_download_plan(
     if validate_node_id(&node_id).is_err() {
         return Ok(link_item_not_found());
     }
-    let admission_key = crate::auth::sha256_hex(&share_id);
-    let _interactive_permit = state.acquire_interactive_operation(&admission_key).await?;
+    let client = anonymous_client(&request);
+    let _link_permit = state.acquire_link_operation(&client).await?;
     let requested_node = Some(node_id);
     let rows = load_link_rows(
         &state,
@@ -954,12 +948,12 @@ pub async fn link_download_plan(
     if node.is_pending() {
         return Ok(link_pending());
     }
-    let download_url = sign_download_urls(&state, &share.owner_id, vec![node.object_key.take()])
+    let download_url = sign_download_urls(&state, &client, vec![node.object_key.take()])
         .await?
         .pop()
         .unwrap_or(Ok(None))
         .map_err(error::ErrorBadGateway)?;
-    let body = run_metadata_decode(&state, &admission_key, move || {
+    let body = run_link_decode(&state, &client, move || {
         let plan = link_plan(&share, node, None, Some(download_url))
             .map_err(portable_publication_error)?
             .ok_or_else(|| {
@@ -994,6 +988,24 @@ async fn load_link_rows(
         .map_err(crate::db::http_error)?;
     state.db.release_request_connection().await;
     Ok(rows)
+}
+
+/// `run_metadata_decode` with the workers for visitors of share links.
+async fn run_link_decode<T, Operation>(
+    state: &AppState,
+    client: &str,
+    operation: Operation,
+) -> Result<T>
+where
+    T: Send + 'static,
+    Operation: FnOnce() -> std::result::Result<T, (u16, String)> + Send + 'static,
+{
+    state
+        .link_validation
+        .run(client, operation)
+        .await
+        .map_err(vault_validation_error)?
+        .map_err(publication_body_error)
 }
 
 /// The SHA-256 of the request's link access token, or `None` when the share
@@ -1042,7 +1054,6 @@ async fn deny_link_access(
 fn link_share_from_row(row: &tokio_postgres::Row) -> LinkShareSnapshot {
     LinkShareSnapshot {
         share_id: row.get("share_id"),
-        owner_id: row.get("owner_id"),
         root_node_id: row.get("root_node_id"),
         active_epoch: row.get("active_epoch"),
         access_scope: row.get("link_access_scope"),
@@ -1268,7 +1279,7 @@ fn share_link_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
     if failure.code() == Some(&SqlState::UNIQUE_VIOLATION) {
         error::ErrorConflict("share id already exists")
     } else {
-        error::ErrorInternalServerError(failure)
+        share_write_error(failure)
     }
 }
 
@@ -1454,7 +1465,6 @@ mod tests {
     fn children_pages_skip_pending_nodes_and_continue_after_them() {
         let share = LinkShareSnapshot {
             share_id: "shr_children".to_owned(),
-            owner_id: "usr_owner".to_owned(),
             root_node_id: "fil_root".to_owned(),
             active_epoch: 1,
             access_scope: "public".to_owned(),
@@ -1830,5 +1840,98 @@ mod tests {
             savepoint.rollback().await.unwrap();
         }
         transaction.rollback().await.unwrap();
+    }
+
+    /// Asks for a link that does not exist and returns the status.
+    async fn visit(state: &web::Data<AppState>, client: u8, link: usize, route: usize) -> u16 {
+        let request = actix_web::test::TestRequest::get()
+            .peer_addr(([203, 0, 113, client], 40_000).into())
+            .insert_header((LINK_ACCESS_HEADER, URL_SAFE_NO_PAD.encode([7_u8; 32])))
+            .to_http_request();
+        let share_id = format!("shr_unknown{link:08}");
+        let node_id = "fil_unknown".to_owned();
+        let state = state.clone();
+        let query = || web::Query(LinkChildrenQuery { cursor: None });
+        let (response, _) = crate::db::scope_request(async move {
+            match route % 3 {
+                0 => link_root(state, request, share_id.into()).await,
+                1 => link_children(state, request, (share_id, node_id).into(), query()).await,
+                _ => link_download_plan(state, request, (share_id, node_id).into()).await,
+            }
+        })
+        .await;
+        match response {
+            Ok(response) => response.status().as_u16(),
+            Err(error) => error.as_response_error().status_code().as_u16(),
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn link_visitors_and_signed_in_users_never_wait_for_each_other() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+
+        // Links are served while both queues for signed-in users are full.
+        let browsing = state.acquire_interactive_operation("user").await.unwrap();
+        let bulk = state.acquire_recursive_operation("user").await.unwrap();
+        assert!(
+            state
+                .interactive_operation_limiter
+                .try_acquire_now("other")
+                .is_none()
+        );
+        assert!(
+            state
+                .recursive_operation_limiter
+                .try_acquire_now("other")
+                .is_none()
+        );
+        for route in 0..3 {
+            assert_eq!(visit(&state, 1, route, route).await, 404);
+        }
+        drop((browsing, bulk));
+
+        // One visitor holds the only link worker, and another asks for a new
+        // link every time. The new ids do not get it any further places.
+        let held = state.acquire_link_operation("held").await.unwrap();
+        let flood =
+            futures_util::future::join_all((0..60).map(|link| visit(&state, 2, link, link)));
+        let checks = async {
+            for _ in 0..200 {
+                actix_web::rt::task::yield_now().await;
+            }
+            for user in ["one", "two", "three"] {
+                drop(
+                    state
+                        .interactive_operation_limiter
+                        .try_acquire_now(user)
+                        .unwrap(),
+                );
+                drop(
+                    state
+                        .recursive_operation_limiter
+                        .try_acquire_now(user)
+                        .unwrap(),
+                );
+            }
+            // The waiting requests hold no request connection either.
+            state.db.query_one("SELECT 1", &[]).await.unwrap();
+            // A third visitor still finds a place in the queue.
+            let other = actix_web::rt::spawn({
+                let state = state.clone();
+                async move { visit(&state, 3, 0, 0).await }
+            });
+            for _ in 0..200 {
+                actix_web::rt::task::yield_now().await;
+            }
+            drop(held);
+            assert_eq!(other.await.unwrap(), 404);
+        };
+        let (answers, ()) = futures_util::future::join(flood, checks).await;
+        assert_eq!(answers.iter().filter(|status| **status == 404).count(), 4);
+        assert_eq!(answers.iter().filter(|status| **status == 503).count(), 56);
     }
 }

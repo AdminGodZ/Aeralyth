@@ -46,13 +46,20 @@ pub async fn details(state: web::Data<AppState>, path: web::Path<String>) -> Res
         .query_opt(
             "
                 SELECT
-                  invited_username,
-                  role,
-                  expires_at
-                FROM invitations
-                WHERE token_hash = encode(digest($1::text, 'sha256'), 'hex')
-                  AND status = 'pending'
-                  AND expires_at > now()
+                  target.invited_username,
+                  target.role,
+                  target.expires_at
+                FROM invitations AS target
+                WHERE target.token_hash = encode(digest($1::text, 'sha256'), 'hex')
+                  AND target.status = 'pending'
+                  AND target.expires_at > now()
+                  AND EXISTS (
+                    SELECT 1
+                    FROM users AS creators
+                    WHERE creators.id = target.created_by
+                      AND creators.role = 'admin'
+                      AND creators.status = 'active'
+                  )
                 LIMIT 1
             ",
             &[&token],
@@ -98,6 +105,13 @@ pub async fn accept_one_password(
                 WHERE target.token_hash = encode(digest($1::text, 'sha256'), 'hex')
                   AND target.status = 'pending'
                   AND target.expires_at > now()
+                  AND EXISTS (
+                    SELECT 1
+                    FROM users AS creators
+                    WHERE creators.id = target.created_by
+                      AND creators.role = 'admin'
+                      AND creators.status = 'active'
+                  )
                   AND NOT EXISTS (
                     SELECT 1
                     FROM users
@@ -128,6 +142,13 @@ pub async fn accept_one_password(
                   WHERE target.token_hash = encode(digest($1::text, 'sha256'), 'hex')
                     AND target.status = 'pending'
                     AND target.expires_at > now()
+                    AND EXISTS (
+                      SELECT 1
+                      FROM users AS creators
+                      WHERE creators.id = target.created_by
+                        AND creators.role = 'admin'
+                        AND creators.status = 'active'
+                    )
                     AND NOT EXISTS (
                       SELECT 1
                       FROM users
@@ -167,4 +188,161 @@ fn is_valid_token(token: &str) -> bool {
         && token
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::{App, http::StatusCode, test};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn invitations_need_a_sender_who_is_still_an_active_admin() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(2).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure),
+        )
+        .await;
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sender = format!("usr_invite_sender_{suffix}");
+        let other_admin = format!("usr_invite_other_{suffix}");
+        let session_token = format!("invite-session-{suffix}");
+        let session_hash = crate::auth::hash_session_token(&session_token);
+        for admin in [&sender, &other_admin] {
+            state
+                .db
+                .execute(
+                    "INSERT INTO users (id, username, password_hash, role, status)
+                     VALUES ($1, $1, 'not-a-login-hash', 'admin', 'active')",
+                    &[admin],
+                )
+                .await
+                .unwrap();
+        }
+        state
+            .db
+            .execute(
+                "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                 VALUES ($1, $1, $2, 'csrf-invite', now() + interval '1 hour')",
+                &[&other_admin, &session_hash.as_slice()],
+            )
+            .await
+            .unwrap();
+
+        let accept = |token: &str| {
+            test::TestRequest::post()
+                .uri(&format!("/api/invitations/{token}/accept-one-password"))
+                .set_json(serde_json::json!({
+                    "credential": URL_SAFE_NO_PAD.encode([5_u8; 32]),
+                    "salt": URL_SAFE_NO_PAD.encode([6_u8; 16]),
+                }))
+                .to_request()
+        };
+        let look_up = |token: &str| {
+            test::TestRequest::get()
+                .uri(&format!("/api/invitations/{token}"))
+                .to_request()
+        };
+        for (index, (role, status, valid)) in [
+            ("admin", "active", true),
+            ("user", "active", false),
+            ("admin", "disabled", false),
+            ("admin", "deleting", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let guest = format!("guest{index}.{}", suffix % 1_000_000_000);
+            let token = format!("invite-token-{index}-{suffix:0>32}");
+            // Past the statements that revoke it, as one that was sent while
+            // the sender was being removed.
+            state
+                .db
+                .execute(
+                    "INSERT INTO invitations (
+                       id, invited_username, role, token_hash, created_by, expires_at
+                     ) VALUES (
+                       $1, $1, 'admin', encode(digest($2::text, 'sha256'), 'hex'), $3,
+                       now() + interval '1 day'
+                     )",
+                    &[&guest, &token, &sender],
+                )
+                .await
+                .unwrap();
+            state
+                .db
+                .execute(
+                    "UPDATE users SET role = $2, status = $3 WHERE id = $1",
+                    &[&sender, &role, &status],
+                )
+                .await
+                .unwrap();
+
+            let details = test::call_service(&app, look_up(&token)).await.status();
+            let accepted = test::call_service(&app, accept(&token)).await.status();
+            if valid {
+                assert_eq!((details, accepted), (StatusCode::OK, StatusCode::CREATED));
+            } else {
+                assert_eq!(
+                    (details, accepted),
+                    (StatusCode::GONE, StatusCode::CONFLICT),
+                    "{role} {status}"
+                );
+                // Renewed by an active admin, it is that admin's invitation.
+                let renewed = test::call_service(
+                    &app,
+                    test::TestRequest::post()
+                        .uri(&format!("/api/admin/invitations/{guest}/rotate"))
+                        .insert_header((
+                            "cookie",
+                            format!("{}={session_token}", crate::auth::SESSION_COOKIE),
+                        ))
+                        .set_form([("csrf_token", "csrf-invite")])
+                        .to_request(),
+                )
+                .await;
+                let location = renewed
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let (_, renewed_token) = location
+                    .split_once("#invitation=")
+                    .unwrap_or_else(|| panic!("no new link in {location:?}"));
+                let details = test::call_service(&app, look_up(renewed_token)).await;
+                assert_eq!(details.status(), StatusCode::OK);
+                let accepted = test::call_service(&app, accept(renewed_token)).await;
+                assert_eq!(accepted.status(), StatusCode::CREATED);
+            }
+            let accounts: i64 = state
+                .db
+                .query_one("SELECT count(*) FROM users WHERE username = $1", &[&guest])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(accounts, 1);
+            state
+                .db
+                .execute("DELETE FROM users WHERE username = $1", &[&guest])
+                .await
+                .unwrap();
+        }
+
+        for admin in [&sender, &other_admin] {
+            state
+                .db
+                .execute("DELETE FROM users WHERE id = $1", &[admin])
+                .await
+                .unwrap();
+        }
+    }
 }

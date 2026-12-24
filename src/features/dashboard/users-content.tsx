@@ -61,6 +61,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -557,7 +558,7 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
         </Button>
       </DialogTrigger>
       <DialogContent>
-        <form className="contents" onSubmit={submit}>
+        <form method="post" className="contents" onSubmit={submit}>
           <DialogHeader>
             <DialogTitle>Create account</DialogTitle>
             <DialogDescription>
@@ -630,10 +631,10 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
                 Cancel
               </Button>
             </DialogClose>
-            <Button type="submit" disabled={busy}>
+            <HydratedSubmitButton disabled={busy}>
               <UserPlus className="size-4" aria-hidden="true" />
               {busy ? "Creating..." : "Create account"}
-            </Button>
+            </HydratedSubmitButton>
           </DialogFooter>
         </form>
       </DialogContent>

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { decodeBootstrap, decodeWrapper } from "@/features/vault/cbor";
+import { decodeWrapper } from "@/features/vault/cbor";
 import {
   concatBytes,
   equalBytes,
@@ -12,171 +12,38 @@ import {
   VAULT_CRYPTO_CHUNK_BYTES,
   type VaultDownloadPlan,
   type VaultLinkShareMaterial,
-  type VaultNodeRecord,
-  type VaultSharePreparationPlan,
   wrapperSetRoot,
 } from "@/features/vault/protocol";
 import { shareLinkAccessHash } from "@/features/vault/share-link-key";
 import type {
   VaultDecryptedChunk,
   VaultDecryptionStart,
-  VaultEncryptedChunk,
   VaultEncryptionComplete,
-  VaultEncryptionStart,
   VaultOpenPlanResult,
-  VaultSetupResult,
   VaultShareLinkMaterialResult,
-  VaultWorkerResponse,
 } from "@/features/vault/vault-messages";
+import {
+  createVault,
+  encryptNode,
+  ownerPlan as ownerPlanOf,
+  send,
+  sendForWrappers,
+  sharePlan,
+  startVaultWorker,
+  type TestVault,
+} from "@/features/vault/worker-test-harness";
 
-// The real vault worker runs in this test's global scope: requests go in
-// through onmessage and answers come back through postMessage.
-type WorkerGlobal = typeof globalThis & {
-  onmessage: ((event: { data: unknown }) => void) | null;
-  postMessage: (message: VaultWorkerResponse) => void;
-};
-const workerScope = globalThis as WorkerGlobal;
-const waiting = new Map<number, (message: VaultWorkerResponse) => void>();
-let nextRequestId = 1;
-
-class WorkerFailure extends Error {
-  constructor(
-    message: string,
-    readonly code?: string,
-  ) {
-    super(message);
-  }
-}
-
-function send<Result>(request: Record<string, unknown>): Promise<Result> {
-  const id = nextRequestId;
-  nextRequestId += 1;
-  return new Promise((resolve, reject) => {
-    waiting.set(id, (message) => {
-      if (message.ok && "progress" in message) return;
-      waiting.delete(id);
-      if (!message.ok) {
-        reject(new WorkerFailure(message.error, message.code));
-        return;
-      }
-      resolve((message.result as { result?: Result }).result as Result);
-    });
-    workerScope.onmessage?.({ data: { ...request, id } });
-  });
-}
-
-/** Share wrappers arrive as progress chunks, as they do in the client. */
-async function createLinkMaterial(
-  input: Record<string, unknown>,
-): Promise<VaultShareLinkMaterialResult> {
-  const id = nextRequestId;
-  nextRequestId += 1;
-  const wrappers: Uint8Array[] = [];
-  return new Promise((resolve, reject) => {
-    waiting.set(id, (message) => {
-      if (message.ok && "progress" in message) {
-        if (message.progress.type === "shareMaterial") {
-          wrappers.push(...message.progress.wrappers);
-        }
-        return;
-      }
-      waiting.delete(id);
-      if (!message.ok) {
-        reject(new WorkerFailure(message.error, message.code));
-        return;
-      }
-      const result = (
-        message.result as { result: VaultShareLinkMaterialResult }
-      ).result;
-      resolve({ ...result, wrappers });
-    });
-    workerScope.onmessage?.({
-      data: { type: "createShareLinkMaterial", input, id },
-    });
-  });
-}
-
-let signer: { keyVersion: number; ed25519PublicKey: string };
+let vault: TestVault;
 
 beforeAll(async () => {
-  workerScope.postMessage = (message) => waiting.get(message.id)?.(message);
-  await import("@/features/vault/vault.worker");
-  const setup = await send<VaultSetupResult>({
-    type: "setup",
-    password: "correct horse battery staple",
-  });
-  signer = setup.payload.identity;
+  await startVaultWorker();
+  vault = await createVault();
 }, 60_000);
 
-async function encryptNode(input: {
-  parentId: string | null;
-  entryType: "file" | "folder";
-  name: string;
-  plaintext?: Uint8Array;
-}): Promise<{ complete: VaultEncryptionComplete; ciphertext: Uint8Array[] }> {
-  const plaintext = input.plaintext ?? new Uint8Array();
-  const started = await send<VaultEncryptionStart>({
-    type: "startEncryption",
-    input: {
-      parentId: input.parentId,
-      entryType: input.entryType,
-      name: input.name,
-      mimeType: input.entryType === "file" ? "text/plain" : null,
-      plaintextBytes: plaintext.length,
-      lastModified: 1_700_000_000_000,
-    },
-  });
-  const ciphertext: Uint8Array[] = [];
-  for (let index = 0; index < started.chunkCount; index += 1) {
-    const encrypted = await send<VaultEncryptedChunk>({
-      type: "encryptChunk",
-      sessionId: started.sessionId,
-      chunkIndex: index,
-      plaintext: plaintext.slice(
-        index * VAULT_CRYPTO_CHUNK_BYTES,
-        (index + 1) * VAULT_CRYPTO_CHUNK_BYTES,
-      ).buffer,
-    });
-    ciphertext.push(new Uint8Array(encrypted.ciphertext));
-  }
-  const complete = await send<VaultEncryptionComplete>({
-    type: "finalizeEncryption",
-    sessionId: started.sessionId,
-  });
-  return { complete, ciphertext };
-}
-
-async function ownerPlan(
+const ownerPlan = (
   node: VaultEncryptionComplete,
   entryType: "file" | "folder",
-  record: VaultNodeRecord,
-): Promise<VaultDownloadPlan> {
-  const bootstrap = decodeBootstrap(record.bootstrapCbor);
-  return {
-    nodeId: node.nodeId,
-    entryType,
-    generationNumber: node.generationNumber,
-    generationId: node.generationId,
-    ciphertextLength: node.ciphertextLength,
-    cryptoChunkBytes: VAULT_CRYPTO_CHUNK_BYTES,
-    chunkCount: node.chunkCount,
-    ciphertextMerkleRoot: toBase64Url(bootstrap.ciphertextMerkleRoot),
-    bootstrapCbor: toBase64Url(record.bootstrapCbor),
-    bootstrapSignature: toBase64Url(record.bootstrapSignature),
-    encryptedManifest: toBase64Url(record.encryptedManifest),
-    wrappers: record.wrappers.map((wrapper) => toBase64Url(wrapper)),
-    signerKeyVersion: signer.keyVersion,
-    signerEd25519PublicKey: signer.ed25519PublicKey,
-    recordVersion: bootstrap.recordVersion,
-    recordHash: toBase64Url(
-      await sha256(
-        concatBytes(record.bootstrapCbor, record.bootstrapSignature),
-      ),
-    ),
-    share: null,
-    downloadUrl: entryType === "file" ? "https://storage.invalid/object" : null,
-  };
-}
+) => ownerPlanOf(vault, node, entryType);
 
 /** The share-wrapper Merkle proofs the server stores with each wrapper. */
 async function wrapperProofs(
@@ -257,7 +124,7 @@ async function seekableFile() {
     name: "clip.mp4",
     plaintext,
   });
-  const plan = await ownerPlan(file.complete, "file", file.complete.record);
+  const plan = await ownerPlan(file.complete, "file");
   const chunk = (index: number) => file.ciphertext[index].slice();
   const start = (anyOrder: boolean) =>
     send<VaultDecryptionStart>({ type: "startDecryption", plan, anyOrder });
@@ -323,52 +190,23 @@ describe("share links", () => {
       name: "tickets.txt",
       plaintext: content,
     });
-    const folderPlan = await ownerPlan(
-      folder.complete,
-      "folder",
-      folder.complete.record,
-    );
-    const filePlan = await ownerPlan(
-      file.complete,
-      "file",
-      file.complete.record,
-    );
-    const plans: VaultSharePreparationPlan[] = [
-      {
-        snapshot: {
-          nodeId: folderPlan.nodeId,
-          parentId: null,
-          depth: 0,
-          entryType: "folder",
-          generationNumber: folderPlan.generationNumber,
-          generationId: folderPlan.generationId,
-          recordVersion: folderPlan.recordVersion,
-          recordHash: folderPlan.recordHash,
-        },
-        metadata: folderPlan,
-      },
-      {
-        snapshot: {
-          nodeId: filePlan.nodeId,
-          parentId: folderPlan.nodeId,
-          depth: 1,
-          entryType: "file",
-          generationNumber: filePlan.generationNumber,
-          generationId: filePlan.generationId,
-          recordVersion: filePlan.recordVersion,
-          recordHash: filePlan.recordHash,
-        },
-        metadata: filePlan,
-      },
+    const folderPlan = await ownerPlan(folder.complete, "folder");
+    const filePlan = await ownerPlan(file.complete, "file");
+    const plans = [
+      sharePlan(folderPlan, null, 0),
+      sharePlan(filePlan, folderPlan.nodeId, 1),
     ];
     const shareId = `shr_${toBase64Url(randomBytes(18))}`;
 
-    const material = await createLinkMaterial({
-      shareId,
-      rootNodeId: folderPlan.nodeId,
-      senderId: "usr_owner",
-      nodes: plans.map((plan) => plan.snapshot),
-      plans,
+    const material = await sendForWrappers<VaultShareLinkMaterialResult>({
+      type: "createShareLinkMaterial",
+      input: {
+        shareId,
+        rootNodeId: folderPlan.nodeId,
+        senderId: "usr_owner",
+        nodes: plans.map((plan) => plan.snapshot),
+        plans,
+      },
     });
     expect(material.envelopes).toEqual([]);
     expect(material.wrappers).toHaveLength(3);
@@ -383,6 +221,7 @@ describe("share links", () => {
       input: {
         shareId,
         epoch: 1,
+        rootNodeId: folderPlan.nodeId,
         wrapperId: toBase64Url(material.ownerEpochKey.wrapperId),
         ciphertext: toBase64Url(material.ownerEpochKey.ciphertext),
       },

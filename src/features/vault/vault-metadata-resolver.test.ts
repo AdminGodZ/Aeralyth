@@ -146,6 +146,7 @@ describe("VaultMetadataResolver", () => {
     const resolver = new VaultMetadataResolver();
     resolver.remember({
       status: "ready",
+      access: "owned",
       nodeId: cached.nodeId,
       recordHash: cached.recordHash,
       manifest,
@@ -278,6 +279,7 @@ describe("VaultMetadataResolver", () => {
     const resolver = new VaultMetadataResolver();
     resolver.remember({
       status: "ready",
+      access: "owned",
       nodeId: target.nodeId,
       recordHash: target.recordHash,
       manifest,
@@ -299,6 +301,75 @@ describe("VaultMetadataResolver", () => {
     expect(shown).toEqual([]);
     expect(getCachedMetadata).not.toHaveBeenCalled();
     expect(openMetadataPlans).not.toHaveBeenCalled();
+  });
+
+  it.each([404, 409])(
+    "names the rest of a listing when one batch is refused with %i",
+    async (status) => {
+      const references = Array.from({ length: 101 }, (_, index) =>
+        reference(`fil_shared_batch_${index}`),
+      );
+      const last = references[100];
+      const refusal = Object.assign(new Error("not available"), { status });
+      apiMocks.getVaultMetadataPlans.mockImplementation(
+        async (_csrf: string, nodeIds: string[]) => {
+          if (!nodeIds.includes(last.nodeId)) throw refusal;
+          return { plans: [planFor(last)] };
+        },
+      );
+      const { client } = fakeClient();
+      const results = await new VaultMetadataResolver().resolve(
+        references,
+        { csrfToken: "csrf", client, openNode: vi.fn(async () => undefined) },
+        { requireServerValidation: true },
+      );
+
+      expect(apiMocks.getVaultMetadataPlans).toHaveBeenCalledTimes(2);
+      expect(results.at(-1)?.status).toBe("ready");
+      expect(
+        results.slice(0, -1).every((result) => result.status === "unavailable"),
+      ).toBe(true);
+    },
+  );
+
+  it("keeps the nodes of a page that lacks one plan", async () => {
+    const broken = reference("fil_shared_broken");
+    const intact = reference("fil_shared_intact");
+    apiMocks.getVaultMetadataPlans.mockResolvedValue({
+      plans: [planFor(intact)],
+      unavailable: [{ nodeId: broken.nodeId, status: 409 }],
+    });
+    const { client } = fakeClient();
+    const results = await new VaultMetadataResolver().resolve(
+      [broken, intact],
+      { csrfToken: "csrf", client, openNode: vi.fn(async () => undefined) },
+      { requireServerValidation: true },
+    );
+    expect(results.map((result) => result.status)).toEqual([
+      "unavailable",
+      "ready",
+    ]);
+  });
+
+  it("still fails when a request is refused after its first page", async () => {
+    const target = reference("fil_paged");
+    apiMocks.getVaultMetadataPlans
+      .mockResolvedValueOnce({
+        plans: [planFor(target)],
+        continuation: 1,
+        snapshot: "first",
+      })
+      .mockRejectedValueOnce(
+        Object.assign(new Error("metadata changed"), { status: 409 }),
+      );
+    const { client } = fakeClient();
+    await expect(
+      new VaultMetadataResolver().resolve([target], {
+        csrfToken: "csrf",
+        client,
+        openNode: vi.fn(async () => undefined),
+      }),
+    ).rejects.toThrow("metadata changed");
   });
 
   it("prefetches a cold folder with one listing request that carries its plans", async () => {
@@ -327,6 +398,7 @@ describe("VaultMetadataResolver", () => {
     const cached = reference("fil_peek_cached");
     resolver.remember({
       status: "ready",
+      access: "owned",
       nodeId: cached.nodeId,
       recordHash: cached.recordHash,
       manifest,
@@ -335,6 +407,7 @@ describe("VaultMetadataResolver", () => {
     expect(resolver.peek([cached, reference("fil_peek_missing")])).toEqual([
       {
         status: "ready",
+        access: "owned",
         nodeId: cached.nodeId,
         recordHash: cached.recordHash,
         manifest,
@@ -348,6 +421,7 @@ describe("VaultMetadataResolver", () => {
     const cached = reference("fil_peek_stale");
     resolver.remember({
       status: "ready",
+      access: "owned",
       nodeId: cached.nodeId,
       recordHash: cached.recordHash,
       manifest,
@@ -652,6 +726,7 @@ function reference(nodeId: string): VaultMetadataReference {
     recordVersion: 1,
     recordHash,
     generationId,
+    access: "owned",
   };
 }
 
@@ -702,6 +777,7 @@ function fakeClient(
             }
           : {
               status: "ready",
+              access: "owned",
               nodeId: plan.nodeId,
               recordHash: plan.recordHash,
               manifest,

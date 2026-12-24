@@ -185,6 +185,9 @@ pub(super) struct Page {
     pub owned_rows: Vec<tokio_postgres::Row>,
     pub shared_rows: Vec<(String, tokio_postgres::Row)>,
     pub order: Vec<String>,
+    /// Requested nodes without a plan. The first page names all of them that
+    /// the user cannot see, each page the ones it had to leave out.
+    pub unavailable: Vec<UnavailableMetadataPlan>,
     pub continuation: Option<usize>,
     pub snapshot: String,
 }
@@ -335,6 +338,7 @@ fn complete_owned_page(
         owned_rows: rows,
         shared_rows: Vec::new(),
         order: ordered.into_iter().map(|node| node.id).collect(),
+        unavailable: Vec::new(),
         continuation: None,
         snapshot,
     })
@@ -491,14 +495,21 @@ pub(super) async fn load_transaction_page(
             );
         }
     }
-    if body.node_ids.iter().any(|id| !nodes.contains_key(id)) {
+    let (available, missing): (Vec<_>, Vec<_>) = body
+        .node_ids
+        .iter()
+        .cloned()
+        .partition(|id| nodes.contains_key(id));
+    if available.is_empty() {
         return Err(if body.snapshot.is_some() || offset > 0 {
             conflict()
         } else {
             error::ErrorNotFound("requested metadata is not available")
         });
     }
-    let ordered = order_identities(&body.node_ids, &nodes, !share_preparation)?;
+    // The snapshot covers the available nodes, so a node that comes or goes
+    // between two pages restarts the request like any other change.
+    let ordered = order_identities(&available, &nodes, !share_preparation)?;
     let snapshot = snapshot(&ordered, user_id, share_preparation);
     if (offset > 0 && body.snapshot.is_none())
         || body
@@ -549,13 +560,31 @@ pub(super) async fn load_transaction_page(
         .map(|row| (row.get::<_, String>("requested_node_id"), row))
         .collect::<Vec<_>>()
     };
-    if shared_rows.len() != selected_shared.len() || owned_rows.len() != selected_owned.len() {
+    if owned_rows.len() != selected_owned.len() {
         return Err(conflict());
     }
+    let mut unavailable = Vec::new();
+    if offset == 0 {
+        unavailable.extend(missing.into_iter().map(|node_id| UnavailableMetadataPlan {
+            node_id,
+            status: 404,
+        }));
+    }
+    let loaded: HashSet<&str> = shared_rows.iter().map(|(id, _)| id.as_str()).collect();
+    unavailable.extend(
+        selected_shared
+            .into_iter()
+            .filter(|id| !loaded.contains(id.as_str()))
+            .map(|node_id| UnavailableMetadataPlan {
+                node_id,
+                status: 409,
+            }),
+    );
     Ok(Page {
         owned_rows,
         shared_rows,
         order: selected.iter().map(|node| node.id.clone()).collect(),
+        unavailable,
         continuation: (end < ordered.len()).then_some(end),
         snapshot,
     })
@@ -638,22 +667,33 @@ impl Write for CappedWriter {
 }
 
 /// Restores the selected parent-first identity order and rejects a page whose
-/// payloads do not match its identities one to one.
+/// payloads do not match its identities one to one. The nodes reported as
+/// unavailable are the only ones that may lack a payload.
 pub(super) fn order_plans(
     mut plans: Vec<MetadataPlanResponse>,
     order: &[String],
+    unavailable: &[UnavailableMetadataPlan],
 ) -> std::result::Result<Vec<MetadataPlanResponse>, (u16, String)> {
+    let unavailable: HashSet<&str> = unavailable
+        .iter()
+        .map(|node| node.node_id.as_str())
+        .collect();
+    let order: Vec<&str> = order
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !unavailable.contains(id))
+        .collect();
     let positions: HashMap<_, _> = order
         .iter()
         .enumerate()
-        .map(|(index, id)| (id.as_str(), index))
+        .map(|(index, id)| (*id, index))
         .collect();
     plans.sort_by_key(|plan| positions.get(plan.node_id.as_str()).copied());
     if plans.len() != order.len()
         || plans
             .iter()
-            .zip(order)
-            .any(|(plan, id)| &plan.node_id != id)
+            .zip(&order)
+            .any(|(plan, id)| plan.node_id != *id)
     {
         return Err((
             409,
@@ -666,16 +706,18 @@ pub(super) fn order_plans(
 pub(super) fn encode_page(
     plans: Vec<MetadataPlanResponse>,
     order: Vec<String>,
+    unavailable: Vec<UnavailableMetadataPlan>,
     continuation: Option<usize>,
     snapshot: String,
 ) -> std::result::Result<Bytes, (u16, String)> {
-    let plans = order_plans(plans, &order)?;
+    let plans = order_plans(plans, &order, &unavailable)?;
     let mut writer = CappedWriter {
         bytes: Vec::new(),
         limit: MAX_METADATA_PLAN_RESPONSE_BYTES,
     };
     let response = MetadataPlansResponse {
         plans,
+        unavailable,
         continuation,
         snapshot,
     };
@@ -816,6 +858,7 @@ mod tests {
             encode_page(
                 Vec::new(),
                 vec!["missing".into()],
+                Vec::new(),
                 None,
                 "fingerprint".into()
             )
@@ -823,7 +866,32 @@ mod tests {
             .0,
             409
         );
-        let encoded = encode_page(Vec::new(), Vec::new(), None, "fingerprint".into()).unwrap();
+        let encoded = encode_page(
+            Vec::new(),
+            vec!["broken".into()],
+            vec![UnavailableMetadataPlan {
+                node_id: "broken".into(),
+                status: 409,
+            }],
+            Some(1),
+            "fingerprint".into(),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(value["plans"], serde_json::json!([]));
+        assert_eq!(
+            value["unavailable"],
+            serde_json::json!([{ "nodeId": "broken", "status": 409 }])
+        );
+        assert_eq!(value["continuation"], 1);
+        let encoded = encode_page(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            "fingerprint".into(),
+        )
+        .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(value["plans"], serde_json::json!([]));
         assert_eq!(value["snapshot"], "fingerprint");
@@ -862,7 +930,7 @@ mod tests {
         ) -> Bytes {
             let count = plans.len();
             if one_pass {
-                encode_page(plans, order, Some(count), "benchmark".into()).unwrap()
+                encode_page(plans, order, Vec::new(), Some(count), "benchmark".into()).unwrap()
             } else {
                 let sized_bytes: usize = plans
                     .iter()
@@ -872,6 +940,7 @@ mod tests {
                 Bytes::from(
                     serde_json::to_vec(&MetadataPlansResponse {
                         plans,
+                        unavailable: Vec::new(),
                         continuation: Some(count),
                         snapshot: "benchmark".into(),
                     })
@@ -1130,21 +1199,23 @@ mod tests {
         assert_eq!(embedded.owned_rows.len(), embedded.order.len());
         assert_eq!(embedded.continuation, Some(embedded.order.len()));
         assert!(embedded.order.len() < full.order.len());
-        // A node the route would refuse withholds the listing's plans.
+        // A node the route would refuse is named and leaves the rest alone.
         let foreign = listing_metadata_plan_request(vec!["child_1".into(), "foreign".into()]);
+        let partial = load_transaction_page(
+            &transaction,
+            "owner",
+            &foreign.unwrap(),
+            MAX_LISTING_METADATA_PLAN_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.order, ["root", "child_1"]);
         assert_eq!(
-            load_transaction_page(
-                &transaction,
-                "owner",
-                &foreign.unwrap(),
-                MAX_LISTING_METADATA_PLAN_BYTES,
-            )
-            .await
-            .err()
-            .unwrap()
-            .as_response_error()
-            .status_code(),
-            actix_web::http::StatusCode::NOT_FOUND
+            partial.unavailable,
+            [UnavailableMetadataPlan {
+                node_id: "foreign".into(),
+                status: 404,
+            }]
         );
         transaction.rollback().await.unwrap();
     }
@@ -1180,7 +1251,14 @@ mod tests {
                 owned_metadata_plan_from_row(row, wrappers)
             })
             .collect();
-        let bytes = encode_page(plans, page.order, page.continuation, page.snapshot).unwrap();
+        let bytes = encode_page(
+            plans,
+            page.order,
+            page.unavailable,
+            page.continuation,
+            page.snapshot,
+        )
+        .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 
@@ -1302,7 +1380,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL DATABASE_URL"]
-    async fn metadata_database_rejects_missing_requests_and_owned_ancestors() {
+    async fn metadata_database_leaves_out_missing_nodes_and_rejects_missing_ancestors() {
         let mut client = crate::db::test_client(&std::env::var("DATABASE_URL").unwrap()).await;
         let transaction = client.transaction().await.unwrap();
         fixture(&transaction).await;
@@ -1316,9 +1394,26 @@ mod tests {
             )
             .await
             .unwrap();
+        let body = request(vec!["root".into(), "missing".into()]);
+        let page = load_transaction_page(
+            &transaction,
+            "owner",
+            &body,
+            MAX_METADATA_PLAN_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.order, ["root"]);
+        assert_eq!(
+            page.unavailable,
+            [UnavailableMetadataPlan {
+                node_id: "missing".into(),
+                status: 404,
+            }]
+        );
         for ids in [
             vec!["missing".into()],
-            vec!["root".into(), "missing".into()],
+            vec!["missing".into(), "missing_too".into()],
         ] {
             let mut body = request(ids);
             assert_eq!(

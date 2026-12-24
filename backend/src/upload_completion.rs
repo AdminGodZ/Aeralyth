@@ -1191,7 +1191,7 @@ mod tests {
         assert!(vault_publish.contains("FROM vault_uploads"));
         assert!(vault_publish.contains("FOR UPDATE"));
         assert!(vault_publish.contains("Some(\"pending\" | \"completing\")"));
-        assert!(vault_publish.contains("if published != 1"));
+        assert!(vault_publish.contains("if written[published].affected != 1"));
 
         let transition = source_between(
             include_str!("upload_completion.rs"),

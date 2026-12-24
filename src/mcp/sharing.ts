@@ -1,4 +1,9 @@
-import { randomPrefixedId } from "@/features/vault/protocol";
+import { keptRecipients } from "@/features/vault/kept-recipients";
+import { normalizeKeyFingerprint } from "@/features/vault/key-fingerprint";
+import {
+  randomPrefixedId,
+  type VaultPublicIdentity,
+} from "@/features/vault/protocol";
 import { shareLinkUrl } from "@/features/vault/share-link-key";
 import {
   abortVaultEpochRotation,
@@ -20,7 +25,9 @@ import {
   type VaultOwnedShareLink,
   type VaultShareLinkScope,
 } from "@/features/vault/vault-api";
+import { VaultWorkerError } from "@/features/vault/vault-client";
 import type { ResolvedNode, Target, VaultOperations } from "@/mcp/operations";
+import { labelOf, printable } from "@/mcp/printable";
 import type { AeralythSession, Connection } from "@/mcp/session";
 
 export type ShareLinkView = {
@@ -40,6 +47,10 @@ export type ShareView = {
 };
 
 const MAX_SHARE_PAGES = 50;
+// The fingerprint itself is never part of a message. Repeating it back would
+// look like a confirmation without anyone having compared anything.
+const HOW_TO_CONFIRM =
+  "Ask them for their key fingerprint over a channel you trust, such as in person or on a call. They find it in their Aeralyth settings under Security, or with account_info.";
 
 /**
  * Sharing works like the browser's share dialog: keys are wrapped here, in
@@ -140,13 +151,14 @@ export class VaultSharing {
     const links: ShareLinkView[] = [];
     for (const link of owned) {
       // react-doctor-disable-next-line react-doctor/async-await-in-loop
-      links.push(await this.linkView(connection, link));
+      links.push(await this.linkView(connection, node.id, link));
     }
     return { node, links };
   }
 
   private async linkView(
     connection: Connection,
+    nodeId: string,
     link: VaultOwnedShareLink,
   ): Promise<ShareLinkView> {
     let url: string | null = null;
@@ -154,6 +166,7 @@ export class VaultSharing {
       const key = await connection.client.revealShareLinkKey({
         shareId: link.shareId,
         epoch: link.epoch,
+        rootNodeId: nodeId,
         wrapperId: link.ownerEpochKey.wrapperId,
         ciphertext: link.ownerEpochKey.ciphertext,
       });
@@ -236,7 +249,8 @@ export class VaultSharing {
 
   /**
    * Shares an item with another Aeralyth user. Their public key must be
-   * confirmed once by its fingerprint, as end-to-end encryption requires.
+   * confirmed once by its fingerprint, as end-to-end encryption requires. For
+   * someone who has access already, a fingerprint only confirms their key.
    */
   async shareWithUser(
     connection: Connection,
@@ -252,7 +266,12 @@ export class VaultSharing {
       signal?: AbortSignal;
       progress(done: number, total?: number): void;
     },
-  ): Promise<{ node: ResolvedNode; recipient: string; trusted: boolean }> {
+  ): Promise<{
+    node: ResolvedNode;
+    recipient: string;
+    trusted: boolean;
+    alreadyShared: boolean;
+  }> {
     const node = await this.ownedNode(connection, target, signal);
     const name = username.trim();
     if (name.toLowerCase() === connection.username.toLowerCase()) {
@@ -263,38 +282,33 @@ export class VaultSharing {
         `No Aeralyth user “${name}” with a vault was found (${error instanceof Error ? error.message : String(error)}).`,
       );
     });
-    const existing = await this.ownedShares(node.id, signal);
-    if (
-      existing.some((share) =>
-        share.recipients.some(
-          (recipient) => recipient.userId === identity.userId,
-        ),
-      )
-    ) {
+    if (identity.username.toLowerCase() !== name.toLowerCase()) {
       throw new Error(
-        `${node.path ?? node.name} is already shared with ${identity.username}.`,
+        `The server answered with someone other than “${printable(name)}”. Nothing was shared.`,
       );
     }
-    let trusted = false;
-    if (identity.trustStatus !== "accepted") {
-      const expected = normalizeFingerprint(identity.fingerprintSha256);
-      if (!fingerprint) {
-        throw new Error(
-          `${identity.username}'s encryption key is ${
-            identity.trustStatus === "changed"
-              ? "new since you last confirmed it"
-              : "not confirmed yet"
-          }. Its fingerprint is ${formatFingerprint(expected)}. Confirm it with ${identity.username} over a channel you trust (their own account_info shows it), then call again with fingerprint set to it.`,
-        );
-      }
-      if (normalizeFingerprint(fingerprint) !== expected) {
-        throw new Error(
-          `That fingerprint does not match ${identity.username}'s key (${formatFingerprint(expected)}). Do not share until this is cleared up.`,
-        );
-      }
-      await trustVaultIdentity(connection.csrfToken, identity, signal);
-      trusted = true;
+    const existing = await this.ownedShares(node.id, signal);
+    const alreadyShared = existing.some((share) =>
+      share.recipients.some(
+        (recipient) => recipient.userId === identity.userId,
+      ),
+    );
+    if (alreadyShared && !fingerprint) {
+      throw new Error(
+        `${labelOf(node)} is already shared with ${printable(identity.username)}.`,
+      );
     }
+    const recipient = fingerprint
+      ? await this.confirmKey(connection, identity, fingerprint, signal)
+      : identity;
+    const outcome = {
+      node,
+      recipient: identity.username,
+      trusted: recipient !== identity,
+      alreadyShared,
+    };
+    if (alreadyShared) return outcome;
+    if (!recipient.acceptanceSignature) throw unconfirmedKey(identity);
     const plan = await getVaultSharePlan(node.id, signal);
     const plans = await getVaultSharePreparationPlans(
       connection.csrfToken,
@@ -302,19 +316,23 @@ export class VaultSharing {
       signal,
     );
     const shareId = randomPrefixedId("shr_");
-    const material = await connection.client.createShareMaterial(
-      {
-        shareId,
-        rootNodeId: node.id,
-        senderId: connection.user.id,
-        recipient: identity,
-        nodes: plan.nodes,
-        plans,
-      },
-      {
-        onProgress: (next) => progress(next.completedNodes, next.totalNodes),
-      },
-    );
+    const material = await connection.client
+      .createShareMaterial(
+        {
+          shareId,
+          rootNodeId: node.id,
+          senderId: connection.user.id,
+          recipient,
+          nodes: plan.nodes,
+          plans,
+        },
+        {
+          onProgress: (next) => progress(next.completedNodes, next.totalNodes),
+        },
+      )
+      .catch((failure) => {
+        throw unconfirmedContact(failure) ? unconfirmedKey(identity) : failure;
+      });
     await createVaultShare(
       connection.csrfToken,
       {
@@ -326,7 +344,32 @@ export class VaultSharing {
       },
       signal,
     );
-    return { node, recipient: identity.username, trusted };
+    return outcome;
+  }
+
+  /** Confirms someone's key once the fingerprint they gave matches it. */
+  private async confirmKey(
+    connection: Connection,
+    identity: VaultPublicIdentity,
+    fingerprint: string,
+    signal: AbortSignal | undefined,
+  ): Promise<VaultPublicIdentity> {
+    if (
+      normalizeKeyFingerprint(fingerprint) !==
+      normalizeKeyFingerprint(identity.fingerprintSha256)
+    ) {
+      throw new Error(
+        `That fingerprint does not match ${printable(identity.username)}'s key. Check it with them again, and do not share until it matches.`,
+      );
+    }
+    const acceptanceSignature = await connection.client.acceptContact(identity);
+    await trustVaultIdentity(
+      connection.csrfToken,
+      identity,
+      acceptanceSignature,
+      signal,
+    );
+    return { ...identity, acceptanceSignature };
   }
 
   /**
@@ -358,9 +401,7 @@ export class VaultSharing {
       (candidate) => candidate.username.toLowerCase() === name,
     );
     if (!share || !recipient) {
-      throw new Error(
-        `${node.path ?? node.name} is not shared with ${username}.`,
-      );
+      throw new Error(`${labelOf(node)} is not shared with ${username}.`);
     }
     let plan: VaultEpochRotationPlan;
     if (share.pendingEpoch !== null) {
@@ -392,7 +433,7 @@ export class VaultSharing {
           epoch: plan.pendingEpoch,
           recordVersion: plan.recordVersion,
           previousRecordHash: plan.previousRecordHash,
-          recipients: plan.retainedRecipients,
+          recipients: keptRecipients(plan, share.recipients, recipient.userId),
           nodes: plan.nodes,
           plans,
         },
@@ -413,17 +454,34 @@ export class VaultSharing {
         share.shareId,
         plan.pendingEpoch,
       ).catch(() => undefined);
-      throw error;
+      const contact = unconfirmedContact(error);
+      if (!contact) throw error;
+      const name = printable(
+        share.recipients.find(({ userId }) => userId === contact)?.username ??
+          contact,
+      );
+      throw new Error(
+        `Nothing was changed. Removing ${printable(recipient.username)} gives everyone who keeps access a new key, and ${name}'s encryption key is not confirmed by this vault. ${HOW_TO_CONFIRM} Call share_with_user for this item with username ${name} and that fingerprint, then try again.`,
+      );
     }
     return { node, recipient: recipient.username };
   }
 }
 
-/** Fingerprints are base64url, so case matters; only spacing is ignored. */
-function normalizeFingerprint(value: string): string {
-  return value.replace(/\s+/gu, "");
+function unconfirmedKey(identity: VaultPublicIdentity): Error {
+  const reason =
+    identity.trustStatus === "changed"
+      ? "has changed since you last confirmed it"
+      : "is not confirmed by this vault yet";
+  return new Error(
+    `${printable(identity.username)}'s encryption key ${reason}. ${HOW_TO_CONFIRM} Then call again with fingerprint set to what they gave you.`,
+  );
 }
 
-function formatFingerprint(value: string): string {
-  return value.match(/.{1,4}/gu)?.join(" ") ?? value;
+/** The person a worker error says has no confirmed key, or null. */
+function unconfirmedContact(failure: unknown): string | null {
+  return failure instanceof VaultWorkerError &&
+    failure.code === "CONTACT_UNCONFIRMED"
+    ? failure.message.slice(failure.message.lastIndexOf(":") + 1)
+    : null;
 }

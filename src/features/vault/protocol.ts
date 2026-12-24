@@ -178,12 +178,40 @@ export type VaultMetadataPlan = {
   link?: VaultLinkShareMaterial | null;
 };
 
+/** Only the account's own items come without a share or a link. */
+export function planAccess(
+  plan: Pick<VaultMetadataPlan, "share" | "link">,
+): VaultAccess {
+  return plan.share || plan.link ? "shared" : "owned";
+}
+
+/**
+ * Refuses a share where the account's own item was asked for. The worker
+ * checks that an owned plan carries this vault's signature; this keeps the
+ * server from answering with somebody else's item instead.
+ */
+export function assertPlanAccess(
+  plan: Pick<VaultMetadataPlan, "share" | "link">,
+  access: VaultAccess,
+): void {
+  if (access === "owned" && planAccess(plan) !== "owned") {
+    throw new Error("This item was not signed by your vault.");
+  }
+}
+
 export type VaultDownloadPlan = VaultMetadataPlan & {
   downloadUrl: string | null;
 };
 
+/**
+ * How an item is meant to be reached: as the account's own, which only a
+ * record signed by the unlocked vault can satisfy, or through a share.
+ */
+export type VaultAccess = "owned" | "shared";
+
 export type VaultMetadataReference = {
   nodeId: string;
+  access: VaultAccess;
   parentId: string | null;
   recordVersion: number;
   recordHash: string;
@@ -252,8 +280,13 @@ export type VaultPublicIdentity = {
   x25519PublicKey: string;
   ed25519PublicKey: string;
   fingerprintSha256: string;
-  trustStatus: "unverified" | "accepted" | "changed";
+  trustStatus: "pending" | "accepted" | "changed";
+  /** The account's own signature over these keys, made when confirming them. */
+  acceptanceSignature: string | null;
 };
+
+/** Someone a share key is encrypted for, with proof the owner confirmed them. */
+export type VaultShareRecipient = Omit<VaultPublicIdentity, "trustStatus">;
 
 export type VaultShareNodeSnapshot = {
   nodeId: string;
@@ -274,6 +307,8 @@ export type VaultSharePreparationPlan = {
 export type VaultActiveShareContext = {
   shareId: string;
   epoch: number;
+  /** The item that was shared; the owner's key record has to name it too. */
+  rootNodeId: string;
   wrapperId: string;
   ciphertext: string;
 };
@@ -466,6 +501,26 @@ export function encodeVaultPasswordRewrapProof(
   } finally {
     wipe(...fields.slice(3));
   }
+}
+
+/**
+ * What an account signs when it confirms someone's encryption keys. Only the
+ * unlocked vault can make this, so a later answer from the server cannot pass
+ * off other keys as the confirmed ones, or one person's keys as another's.
+ */
+export function encodeContactAcceptance(contact: {
+  userId: string;
+  username: string;
+  keyVersion: number;
+  fingerprintSha256: string;
+}): Uint8Array {
+  return concatBytes(
+    utf8("aeralyth/contact-acceptance/v1"),
+    encodeLengthPrefixed(utf8(contact.userId)),
+    encodeLengthPrefixed(utf8(contact.username.toLowerCase())),
+    encodeUnsigned64(contact.keyVersion),
+    encodeLengthPrefixed(fromBase64Url(contact.fingerprintSha256)),
+  );
 }
 
 function encodeUnsigned64(value: number): Uint8Array {

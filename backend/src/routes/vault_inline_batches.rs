@@ -18,10 +18,11 @@ use deadpool_postgres::GenericClient;
 use super::super::upload_reservations::{PendingUsage, reservation_amount};
 use super::{
     DecodedNodeRecord, PublishResponse, SigningIdentity, VaultUpload, VaultUploadInitRequest,
-    confirm_signing_identities, decode_fixed, encode_bytes, publication_reads,
-    publish_record_in_transaction, requested_parent_id, share_topology_lock, signing_identities,
-    validate_ciphertext_shape, validate_head_cas, validate_node_id, validate_owner_wrappers,
-    validate_record_for_upload, vault_object_key,
+    confirm_metadata_allowance, confirm_signing_identities, decode_fixed, encode_bytes,
+    metadata_usage, publication_reads, publish_record_in_transaction, requested_parent_id,
+    share_topology_lock, signing_identities, superseded_record_prune, validate_ciphertext_shape,
+    validate_head_cas, validate_node_id, validate_owner_wrappers, validate_record_for_upload,
+    vault_object_key,
 };
 use crate::auth::{SessionPrincipal, SessionRecheck};
 use crate::collection_timestamps::ancestor_collection_set_touch;
@@ -427,6 +428,7 @@ pub(super) async fn publish_inline_batch(
             nodes,
             heads,
             shares,
+            metadata_usage(&user.id),
         ],
     )
     .await;
@@ -441,6 +443,7 @@ pub(super) async fn publish_inline_batch(
                 nodes,
                 heads,
                 shares,
+                usage,
             ],
         ) => {
             recheck.confirm(&session)?;
@@ -450,7 +453,8 @@ pub(super) async fn publish_inline_batch(
                 user,
                 publications,
                 &candidates,
-                [uploads, nodes, heads, shares],
+                [uploads, nodes, heads, shares, usage],
+                state.config.metadata_quota_bytes,
             )
             .await
             {
@@ -522,6 +526,7 @@ pub(super) async fn publish_inline_batch(
                 publication.decoded,
                 Some(publication.metadata),
                 reads,
+                state.config.metadata_quota_bytes,
             )
             .await
         }
@@ -688,7 +693,8 @@ async fn publish_batch(
     user: &SessionPrincipal,
     publications: &[InlinePublication<'_>],
     candidates: &[usize],
-    [upload_statuses, nodes, heads, share_states]: [Outcome; 4],
+    [upload_statuses, nodes, heads, share_states, usage]: [Outcome; 5],
+    metadata_quota_bytes: u64,
 ) -> Result<Vec<(usize, PublishResponse)>> {
     let upload_statuses = upload_statuses
         .rows
@@ -853,7 +859,7 @@ async fn publish_batch(
     }
 
     // The statements and their order are those of publish_record_in_transaction.
-    let mut writes = Vec::with_capacity(13);
+    let mut writes = Vec::with_capacity(15);
     if !inserted.ids.is_empty() {
         writes.push(
             statement(
@@ -1058,6 +1064,13 @@ async fn publish_batch(
         .bind(&records.record_hashes)
         .bind(&user.id),
     );
+    writes.extend(superseded_record_prune(
+        records
+            .node_ids
+            .iter()
+            .copied()
+            .zip(records.record_versions.iter().copied()),
+    ));
     writes.push(
         statement(
             "
@@ -1103,13 +1116,14 @@ async fn publish_batch(
         .bind(&published_upload_ids)
         .bind(&user.id),
     );
-    let published = pipeline_all(transaction, &writes)
+    writes.push(metadata_usage(&user.id));
+    let written = pipeline_all(transaction, &writes)
         .await
-        .map_err(error::ErrorInternalServerError)?[published]
-        .affected;
-    if published != published_upload_ids.len() as u64 {
+        .map_err(error::ErrorInternalServerError)?;
+    if written[published].affected != published_upload_ids.len() as u64 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }
+    confirm_metadata_allowance(metadata_quota_bytes, &usage, written.last())?;
     Ok(responses)
 }
 
@@ -1936,6 +1950,104 @@ mod database_tests {
             expired.as_response_error().status_code(),
             StatusCode::CONFLICT
         );
+    }
+
+    /// The storage quota does not see database rows, so publications have an
+    /// allowance of their own, on both publication paths.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn publications_stop_at_the_metadata_allowance() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "k").await;
+        let folder = owner.folder.clone();
+        let first = [item(
+            &owner,
+            record(&owner, "document", Some(&folder), 1, 1, None),
+            Some(&folder),
+        )];
+        let uploads = staged(stage(&state, &owner, &first).await);
+        publish_alone(&state, &owner, &uploads[0], &first[0])
+            .await
+            .unwrap();
+        let set_usage = async |bytes: i64| {
+            state
+                .db
+                .execute(
+                    "UPDATE user_storage_usage SET metadata_bytes = $2 WHERE owner_id = $1",
+                    &[&owner.user.id, &bytes],
+                )
+                .await
+                .unwrap();
+        };
+        let kept = async || -> (i64, i64) {
+            let row = state
+                .db
+                .query_one(
+                    "SELECT (SELECT count(*) FROM vault_node_records WHERE owner_id = $1),
+                            (SELECT metadata_bytes FROM user_storage_usage WHERE owner_id = $1)",
+                    &[&owner.user.id],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        let (_, document_bytes) = kept().await;
+        assert!(document_bytes > 1024);
+
+        let allowance = i64::try_from(state.config.metadata_quota_bytes).unwrap();
+        set_usage(allowance).await;
+        let window = ["leftfile", "rightfile"].map(|slot| {
+            item(
+                &owner,
+                record(&owner, slot, Some(&folder), 1, 1, None),
+                Some(&folder),
+            )
+        });
+        let uploads = staged(stage(&state, &owner, &window).await);
+        let refused = publish_alone(&state, &owner, &uploads[0], &window[0])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            refused.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for outcome in publish_together(&state, &owner, &uploads, &window)
+            .await
+            .unwrap()
+        {
+            assert_eq!(
+                outcome.err().unwrap().as_response_error().status_code(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+        assert_eq!(kept().await, (1, allowance));
+
+        // A change that adds nothing goes through: the earlier record goes.
+        let head = first[0].decoded.verified.record_hash;
+        let changed = [item(
+            &owner,
+            record(&owner, "document", Some(&folder), 2, 2, Some(head)),
+            Some(&folder),
+        )];
+        let uploads_of_change = staged(stage(&state, &owner, &changed).await);
+        publish_alone(&state, &owner, &uploads_of_change[0], &changed[0])
+            .await
+            .unwrap();
+        assert_eq!(kept().await, (1, allowance));
+
+        // The window fits exactly after enough was deleted.
+        set_usage(allowance - 2 * document_bytes).await;
+        for outcome in publish_together(&state, &owner, &uploads, &window)
+            .await
+            .unwrap()
+        {
+            outcome.unwrap();
+        }
+        assert_eq!(kept().await, (3, allowance));
     }
 
     #[actix_web::test]

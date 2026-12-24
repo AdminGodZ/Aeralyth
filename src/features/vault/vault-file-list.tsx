@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import dynamic from "next/dynamic";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { IntentLink, LinkPendingIndicator } from "@/components/intent-link";
 import { Button } from "@/components/ui/button";
@@ -60,15 +60,20 @@ import {
   canPreview,
   MAX_PREVIEW_LOOKAHEAD_BYTES,
   type PreviewKind,
+  type PreviewVault,
   prefetchPreview,
   previewKindOf,
   previewStreams,
   readPreview,
   warmPreview,
 } from "@/features/vault/file-preview";
-import { FilePreviewDialog } from "@/features/vault/file-preview-dialog";
+import {
+  FilePreviewDialog,
+  PreviewVaultContext,
+} from "@/features/vault/file-preview-dialog";
 import { MoveDialog } from "@/features/vault/move-dialog";
 import type {
+  VaultAccess,
   VaultDownloadPlan,
   VaultMetadataPlan,
   VaultMetadataReference,
@@ -232,6 +237,19 @@ function useVaultFileListController({
   initialDirection,
 }: VaultFileListProps) {
   const vault = useVault();
+  // Rows under "Shared with me" open through a share. Everywhere else a listed
+  // item has to be the account's own.
+  const access: VaultAccess = sectionKey === "shared" ? "shared" : "owned";
+  const openVaultNode = vault.openNode;
+  const openNode = useCallback(
+    (nodeId: string, plan?: VaultDownloadPlan, signal?: AbortSignal) =>
+      openVaultNode(nodeId, plan, signal, access),
+    [access, openVaultNode],
+  );
+  const previewVault = useMemo(
+    () => ({ client: vault.client, openNode }),
+    [openNode, vault.client],
+  );
   const beginRealtimeMutation = useRealtimeMutation();
   const watchFolder = useFolderWatch();
   const movePreparation = useMemo(
@@ -372,7 +390,7 @@ function useVaultFileListController({
       const next: Record<string, ResolvedMetadata> = {};
       const references = entries.flatMap((entry) => {
         if (entry.e2eeState !== "encrypted") return [];
-        const reference = entryMetadataReference(entry);
+        const reference = entryMetadataReference(entry, access);
         if (!reference) {
           next[entry.id] = {
             status: "unavailable",
@@ -447,6 +465,7 @@ function useVaultFileListController({
       controller.abort();
     };
   }, [
+    access,
     currentFolderId,
     entries,
     metadataPlans,
@@ -463,7 +482,7 @@ function useVaultFileListController({
     if (sectionKey === "shared") return {};
     const references = localEntries.flatMap((entry) => {
       if (entry.e2eeState !== "encrypted") return [];
-      const reference = entryMetadataReference(entry);
+      const reference = entryMetadataReference(entry, access);
       return reference ? [reference] : [];
     });
     return Object.fromEntries(
@@ -471,7 +490,7 @@ function useVaultFileListController({
         .peekMetadata(references)
         .map((result) => [result.nodeId, metadataFromResult(result)]),
     );
-  }, [localEntries, sectionKey, vault.peekMetadata]);
+  }, [access, localEntries, sectionKey, vault.peekMetadata]);
 
   const displayed = useMemo(() => {
     const values = localEntries.map((entry) => {
@@ -789,6 +808,7 @@ function useVaultFileListController({
             status: "ready",
             nodeId: entry.id,
             recordHash: published.recordHash,
+            access: "owned",
             manifest,
           }),
         }));
@@ -1010,7 +1030,7 @@ function useVaultFileListController({
       copyNoticeTimerRef.current = setTimeout(() => setCopyNotice(null), 4000);
     };
     showNotice({ tone: "status", text: `Copying “${entry.name}”…` });
-    const blob = readPreview(entry, vault).then((read) => read.blob);
+    const blob = readPreview(entry, previewVault).then((read) => read.blob);
     copyFileToClipboard(kind, blob).then(
       () =>
         showNotice({
@@ -1068,15 +1088,15 @@ function useVaultFileListController({
         entry.sizeBytes <= MAX_PREVIEW_LOOKAHEAD_BYTES &&
         !previewStreams(entry.previewKind, entry.sizeBytes)
       ) {
-        prefetchPreview(entry, vault);
+        prefetchPreview(entry, previewVault);
       } else {
-        warmPreview(entry, vault, entry.sizeBytes);
+        warmPreview(entry, previewVault, entry.sizeBytes);
       }
       return;
     }
     previewIntentTimerRef.current = setTimeout(() => {
       previewIntentTimerRef.current = null;
-      warmPreview(entry, vault, entry.sizeBytes);
+      warmPreview(entry, previewVault, entry.sizeBytes);
     }, PREVIEW_REST_MS);
   }
   useEffect(
@@ -1152,6 +1172,7 @@ function useVaultFileListController({
           },
           vault: {
             ...vault,
+            openNode,
             isUnlocked: () => vaultStateRef.current === "unlocked",
           },
           signal: controller.signal,
@@ -1203,7 +1224,7 @@ function useVaultFileListController({
     report({ label: "Preparing download…", percentage: null });
     try {
       const plan = await getVaultDownloadPlan(entry.id, controller.signal);
-      const manifest = await vault.openNode(entry.id, plan, controller.signal);
+      const manifest = await openNode(entry.id, plan, controller.signal);
       controller.signal.throwIfAborted();
       const preview = cachedPreviewForDownload(entry, plan);
       if (preview && preview.size === manifest.plaintextBytes) {
@@ -1323,6 +1344,7 @@ function useVaultFileListController({
       shareEntry,
       sort,
       vault,
+      previewVault,
     },
   };
 }
@@ -1338,6 +1360,7 @@ function VaultFileListView({
   onDeletePermanently,
   onClearSelection,
   vault,
+  previewVault,
   downloadError,
   favoriteError,
   mutationBusy,
@@ -1384,6 +1407,7 @@ function VaultFileListView({
   onDeletePermanently(entries: ResolvedEntry[]): Promise<void>;
   onClearSelection(): void;
   vault: ReturnType<typeof useVault>;
+  previewVault: PreviewVault;
   downloadError: string | null;
   favoriteError: string | null;
   mutationBusy: boolean;
@@ -1770,21 +1794,23 @@ function VaultFileListView({
         />
       ) : null}
       {previewId ? (
-        <FilePreviewDialog
-          entries={previewable.flatMap((entry) =>
-            entry.previewKind ? [{ ...entry, kind: entry.previewKind }] : [],
-          )}
-          activeId={previewId}
-          downloading={downloadId === previewId}
-          onActiveIdChange={onPreviewIdChange}
-          onClose={() => onPreviewIdChange(null)}
-          onDownload={(target) => {
-            const entry = previewable.find(
-              (candidate) => candidate.id === target.id,
-            );
-            if (entry) void onDownload(entry);
-          }}
-        />
+        <PreviewVaultContext.Provider value={previewVault}>
+          <FilePreviewDialog
+            entries={previewable.flatMap((entry) =>
+              entry.previewKind ? [{ ...entry, kind: entry.previewKind }] : [],
+            )}
+            activeId={previewId}
+            downloading={downloadId === previewId}
+            onActiveIdChange={onPreviewIdChange}
+            onClose={() => onPreviewIdChange(null)}
+            onDownload={(target) => {
+              const entry = previewable.find(
+                (candidate) => candidate.id === target.id,
+              );
+              if (entry) void onDownload(entry);
+            }}
+          />
+        </PreviewVaultContext.Provider>
       ) : null}
       {shareEntry?.e2eeState === "encrypted" ? (
         vault.state === "unlocked" ? (
@@ -2383,6 +2409,7 @@ async function requestFavorite(
 
 function entryMetadataReference(
   entry: FileEntry,
+  access: VaultAccess,
 ): VaultMetadataReference | null {
   if (
     entry.vaultRecordHash === null ||
@@ -2393,6 +2420,7 @@ function entryMetadataReference(
   }
   return {
     nodeId: entry.id,
+    access,
     parentId: entry.parentId,
     recordVersion: entry.vaultRecordVersion,
     recordHash: entry.vaultRecordHash,

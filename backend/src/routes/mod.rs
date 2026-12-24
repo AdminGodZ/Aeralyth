@@ -19,7 +19,7 @@ mod tree_walk;
 mod upload_reservations;
 mod vault;
 
-use actix_web::web;
+use actix_web::{guard, web};
 
 /// A dashboard snapshot route: its response carries the realtime cursor read
 /// before the snapshot, so the web server needn't wait for bootstrap first.
@@ -47,7 +47,12 @@ pub fn configure(config: &mut web::ServiceConfig) {
                     web::scope("/auth")
                         .route("/info", web::get().to(auth::info))
                         .route("/bootstrap", web::get().to(session_bootstrap::bootstrap))
-                        .route("/login", web::post().to(auth::login))
+                        .service(
+                            web::resource("/login")
+                                .guard(guard::Post())
+                                .app_data(auth::login_form_config())
+                                .route(web::post().to(auth::login)),
+                        )
                         .route("/login-json", web::post().to(auth::login_json))
                         .route(
                             "/enroll-one-password",
@@ -237,6 +242,14 @@ pub fn configure(config: &mut web::ServiceConfig) {
                         .route(
                             "/share-sync-jobs/{id}",
                             web::post().to(vault::publish_share_directory),
+                        )
+                        .route(
+                            "/share-keys/unbound",
+                            web::get().to(vault::unbound_share_keys),
+                        )
+                        .route(
+                            "/share-keys/{id}/bind",
+                            web::post().to(vault::bind_share_key),
                         )
                         .route("/share-links", web::get().to(vault::list_share_links))
                         .route("/share-links", web::post().to(vault::create_share_link))

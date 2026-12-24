@@ -21,7 +21,7 @@ import { createKeepAliveFetch } from "@/mcp/keep-alive";
 import { startNodeVaultWorker } from "@/mcp/node-worker-port";
 import { AeralythSession, messageOf } from "@/mcp/session";
 import { StdioMcpServer } from "@/mcp/stdio-server";
-import { createTools } from "@/mcp/tools";
+import { createTools, SERVER_INSTRUCTIONS } from "@/mcp/tools";
 
 const VERSION = "0.1.0";
 const PASSWORD_COMMAND_TIMEOUT_MS = 60_000;
@@ -133,8 +133,7 @@ async function main(): Promise<void> {
     name: "aeralyth",
     title: "Aeralyth",
     version: VERSION,
-    instructions:
-      "Aeralyth is the user's end-to-end encrypted cloud drive, and these tools can do everything their account can. Paths are absolute vault paths such as /Documents/report.pdf; / is the top level. List or search before acting on items you have not seen. Ids (fil_…) from listings identify items exactly when names repeat. move_to_trash is reversible with restore_from_trash; delete_permanently and empty_trash are not. Share links and shares with people reach outside the vault, so only create them when asked. admin_* tools need an admin account.",
+    instructions: SERVER_INSTRUCTIONS,
     tools: createTools(activeSession, { storePassword: passwordStore() }),
     write: (line) => process.stdout.write(line),
     log,

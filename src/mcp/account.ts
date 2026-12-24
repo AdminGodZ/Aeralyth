@@ -8,6 +8,7 @@ import { getUnlockMaterial } from "@/features/vault/vault-api";
 import type { CurrentUser } from "@/lib/api";
 import { postForm, postJson, postMultipart } from "@/mcp/api-calls";
 import { guessMimeType, resolveLocalPath } from "@/mcp/local-files";
+import { printable } from "@/mcp/printable";
 import {
   type AeralythSession,
   apiJson,
@@ -39,6 +40,7 @@ export type ProfileUpdate = {
   accentColor?: string;
   folderZipPromptEnabled?: boolean;
   vaultAutoLockMinutes?: number;
+  /** Shortening it deletes what has been in the trash for longer. */
   trashRetentionMinutes?: number;
   /** Local image to use as the profile picture; null removes it. */
   profileImagePath?: string | null;
@@ -265,7 +267,7 @@ export class VaultAccount {
 
   /**
    * What changed since a cursor from an earlier call. Without one, it only
-   * returns the current cursor. Folder ids become paths where readable.
+   * returns the current cursor. Folder ids become printed paths where readable.
    */
   async changes(
     cursor: string | undefined,
@@ -286,12 +288,12 @@ export class VaultAccount {
       const folders = await mapWithConcurrency(
         change.folderIds.slice(0, 50),
         FOLDER_LOOKUPS,
-        (id) => describeFolder(id).catch(() => id),
+        (id) => describeFolder(id).catch(() => printable(id)),
       );
       if (change.folderIds.length > 50) {
         folders.push(`… and ${change.folderIds.length - 50} more`);
       }
-      changes.push({ scope: change.scope, folders });
+      changes.push({ scope: printable(change.scope), folders });
     }
     return {
       cursor: sync.cursor,
@@ -495,6 +497,6 @@ function expectOutcome(location: URL | null, key: string, expected: string) {
   if (outcome === expected) return;
   throw new Error(
     ADMIN_MESSAGES[outcome ?? ""] ??
-      `Aeralyth answered “${outcome ?? "without a result"}”.`,
+      `Aeralyth answered “${printable(outcome ?? "without a result")}”.`,
   );
 }

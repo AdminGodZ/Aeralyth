@@ -21,6 +21,7 @@ import {
   uploadEncryptedSelections,
 } from "@/features/vault/encrypted-upload";
 import type {
+  VaultAccess,
   VaultDownloadPlan,
   VaultManifest,
 } from "@/features/vault/protocol";
@@ -50,6 +51,14 @@ import {
 } from "@/mcp/local-files";
 import { inBatches, inOrder } from "@/mcp/ordered";
 import {
+  isNamed,
+  labelOf,
+  mayBePrinted,
+  printable,
+  printableName,
+  printablePath,
+} from "@/mcp/printable";
+import {
   type AeralythSession,
   type Connection,
   type FolderListing,
@@ -65,13 +74,15 @@ export type ResolvedNode = {
   id: string | null;
   type: "file" | "folder";
   name: string;
-  /** Absolute vault path when known (always when resolved from a path). */
+  /** Absolute vault path as printed, when known (always from a path). */
   path: string | null;
   parentId: string | null;
   size: number | null;
   mimeType: string | null;
   /** The version of the content, when the lookup read it from a listing. */
   generationId?: string;
+  /** Set when the item belongs to someone else who shared it. */
+  share?: { rootNodeId: string; senderId: string };
 };
 
 /** What the caller will ask about the resolved item, to request it early. */
@@ -154,12 +165,13 @@ export function splitVaultPath(value: string): string[] {
   return segments;
 }
 
+/** Adds a name to a path. Paths hold names as printed, and are never edited. */
 export function joinVaultPath(
   parent: string | null,
   name: string,
 ): string | null {
   if (parent === null) return null;
-  return parent === "/" ? `/${name}` : `${parent}/${name}`;
+  return `${parent === "/" ? "" : parent}/${printableName(name)}`;
 }
 
 export class VaultOperations {
@@ -182,7 +194,7 @@ export class VaultOperations {
       if (ahead.listing) {
         this.session.prefetch(connection, target.id, signal, ahead.listing);
       }
-      const { manifest } = await this.session.describe(
+      const { plan, manifest } = await this.session.describe(
         connection,
         target.id,
         signal,
@@ -195,6 +207,14 @@ export class VaultOperations {
         parentId: manifest.parentId,
         size: manifest.entryType === "file" ? manifest.plaintextBytes : null,
         mimeType: manifest.mimeType,
+        ...(plan.share
+          ? {
+              share: {
+                rootNodeId: plan.share.rootNodeId,
+                senderId: plan.share.senderId,
+              },
+            }
+          : {}),
       };
     }
     const segments = splitVaultPath(target.path ?? "/");
@@ -208,7 +228,7 @@ export class VaultOperations {
       size: null,
       mimeType: null,
     };
-    for (const [index, segment] of segments.entries()) {
+    for (const segment of segments) {
       if (node.type !== "folder") {
         throw new VaultNotFoundError(`${node.path} is a file, not a folder.`);
       }
@@ -219,7 +239,7 @@ export class VaultOperations {
         id: entry.id,
         type: entry.type,
         name: entry.name,
-        path: `/${segments.slice(0, index + 1).join("/")}`,
+        path: joinVaultPath(node.path, entry.name),
         parentId: node.id,
         size: entry.size,
         mimeType: entry.mimeType,
@@ -293,7 +313,7 @@ export class VaultOperations {
             listing: view === "files" ? maxEntries : undefined,
           });
     if (folder && folder.type !== "folder") {
-      throw new Error(`${folder.path ?? folder.name} is a file, not a folder.`);
+      throw new Error(`${labelOf(folder)} is a file, not a folder.`);
     }
     const listing = await this.session.list(connection, {
       folderId: folder?.id ?? null,
@@ -332,7 +352,7 @@ export class VaultOperations {
       listing: MAX_FOLDER_ENTRIES,
     });
     if (start.type !== "folder")
-      throw new Error(`${start.path} is not a folder.`);
+      throw new Error(`${labelOf(start)} is not a folder.`);
     const needle = query.toLocaleLowerCase();
     const matches: Array<VaultEntry & { path: string | null }> = [];
     let foldersSearched = 0;
@@ -438,6 +458,7 @@ export class VaultOperations {
     nodeId: string,
     maxBytes: number,
     signal: AbortSignal | undefined,
+    access: VaultAccess,
     fetchedPlan?: VaultDownloadPlan,
   ): Promise<{
     plan: VaultDownloadPlan;
@@ -452,6 +473,7 @@ export class VaultOperations {
       nodeId,
       plan,
       signal,
+      access,
     );
     const size = manifest.plaintextBytes;
     if (size === 0) return { plan, manifest, bytes: new Uint8Array(), size };
@@ -485,28 +507,37 @@ export class VaultOperations {
       lossy?: boolean;
       base64?: string;
       truncated: boolean;
+      /** Whose file it is, when it is not this account's. */
+      owner: string | null;
     }
   > {
     const node = await this.resolve(connection, target, signal, {
       plan: "content",
     });
     if (node.type !== "file" || !node.id) {
-      throw new Error(
-        `${node.path ?? node.name} is a folder; use list_folder.`,
-      );
+      throw new Error(`${labelOf(node)} is a folder; use list_folder.`);
     }
+    const ownerLookup = this.ownerOf(connection, node, signal);
+    ownerLookup.catch(() => undefined);
     const mimeType = node.mimeType || guessMimeType(node.name) || null;
     const image = mimeType !== null && IMAGE_TYPES.has(mimeType);
     if (image && (node.size ?? 0) > maxBytes) {
-      return { ...node, mimeType, kind: "image", truncated: true };
+      const owner = await ownerLookup;
+      return { ...node, mimeType, kind: "image", truncated: true, owner };
     }
     // The lookup read the file's current version from a fresh listing, so
     // content held for that version needs no further request.
     const held = this.session.contents.get(node.id, node.generationId);
     const { bytes, size } = held
       ? { bytes: held.subarray(0, maxBytes), size: held.byteLength }
-      : await this.readContent(connection, node.id, maxBytes, signal);
-    const described = { ...node, mimeType, size };
+      : await this.readContent(
+          connection,
+          node.id,
+          maxBytes,
+          signal,
+          accessOf(node),
+        );
+    const described = { ...node, mimeType, size, owner: await ownerLookup };
     if (size === 0) {
       return { ...described, kind: "text", text: "", truncated: false };
     }
@@ -528,6 +559,16 @@ export class VaultOperations {
       lossy: !isUtf8(bytes),
       truncated,
     };
+  }
+
+  /** Whose item this is, or null when it is this account's own. */
+  async ownerOf(
+    connection: Connection,
+    node: ResolvedNode,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (!node.share || !node.id) return null;
+    return this.session.ownerOf(connection, node.id, node.share, signal);
   }
 
   /** Downloads a file, or a folder with everything in it, to this machine. */
@@ -561,6 +602,7 @@ export class VaultOperations {
     const totals = { files: 0, bytes: 0 };
     if (node.type === "file") {
       await this.downloadFile(connection, node.id as string, localPath, {
+        access: accessOf(node),
         overwrite,
         signal,
         onBytes: (bytes) => progress(bytes, node.size ?? undefined),
@@ -569,7 +611,7 @@ export class VaultOperations {
     }
     if (!overwrite && (await pathKind(localPath)) !== null) {
       throw new Error(
-        `${localPath} already exists. Pass overwrite to merge into it.`,
+        `${printablePath(localPath, path.sep)} already exists. Pass overwrite to merge into it.`,
       );
     }
     await this.downloadFolder(connection, node, localPath, {
@@ -626,6 +668,7 @@ export class VaultOperations {
         const download = (writing.get(key) ?? Promise.resolve())
           .then(() =>
             this.downloadFile(connection, file.id, file.localPath, {
+              access: "owned",
               overwrite,
               signal,
               // Behind large files a plan's storage address can run out.
@@ -677,7 +720,7 @@ export class VaultOperations {
         }
         if (entry.unreadable) {
           throw new Error(
-            `An item in ${directory} could not be decrypted: ${entry.unreadable}`,
+            `An item in ${printablePath(directory, path.sep)} could not be decrypted: ${entry.unreadable}`,
           );
         }
         if (count >= MAX_DOWNLOAD_FILES) {
@@ -696,11 +739,13 @@ export class VaultOperations {
     nodeId: string,
     localPath: string,
     {
+      access,
       overwrite,
       signal,
       plan: fetchedPlan,
       onBytes,
     }: {
+      access: VaultAccess;
       overwrite: boolean;
       signal?: AbortSignal;
       plan?: VaultDownloadPlan;
@@ -714,6 +759,7 @@ export class VaultOperations {
       nodeId,
       plan,
       signal,
+      access,
     );
     if (manifest.entryType !== "file")
       throw new Error("That item is a folder.");
@@ -834,7 +880,8 @@ export class VaultOperations {
     const fileName = segments.pop();
     if (!fileName)
       throw new Error("Give the file's full path, like /Notes/today.md.");
-    const name = checkedName(fileName);
+    // A name as it was printed is settled below, where its folder is known.
+    if (!mayBePrinted(fileName)) checkedName(fileName);
     const bytes =
       encoding === "base64"
         ? Buffer.from(content, "base64")
@@ -845,6 +892,14 @@ export class VaultOperations {
       signal,
       { listing: MAX_FOLDER_ENTRIES },
     );
+    const existing = await this.findChild(
+      connection,
+      folder,
+      normalizeItemName(fileName),
+      signal,
+      true,
+    );
+    const name = existing?.name ?? checkedName(fileName);
     const file = new File([bytes], name, {
       type: mimeType ?? guessMimeType(name),
       lastModified: Date.now(),
@@ -860,7 +915,7 @@ export class VaultOperations {
       },
     );
     return {
-      path: joinVaultPath(folder.path, name) ?? name,
+      path: joinVaultPath(folder.path, name) ?? printableName(name),
       bytes: bytes.length,
     };
   }
@@ -875,7 +930,7 @@ export class VaultOperations {
     if (target.id !== undefined) {
       const node = await this.resolve(connection, target, signal, ahead);
       if (node.type !== "folder")
-        throw new Error(`${node.name} is not a folder.`);
+        throw new Error(`${labelOf(node)} is not a folder.`);
       return { ...node, created: 0 };
     }
     const segments = splitVaultPath(target.path ?? "/");
@@ -891,16 +946,16 @@ export class VaultOperations {
     };
     let created = 0;
     for (const segment of segments) {
-      const name = checkedName(segment);
       // Each level depends on its parent's id.
       // react-doctor-disable-next-line react-doctor/async-await-in-loop
       const existing = await this.findChild(
         connection,
         node,
-        name,
+        normalizeItemName(segment),
         signal,
         true,
       );
+      const name = existing?.name ?? checkedName(segment);
       let id: string;
       if (existing) {
         if (existing.type !== "folder") {
@@ -957,7 +1012,7 @@ export class VaultOperations {
       )
     ) {
       throw new Error(
-        `Something named “${name}” already exists in that folder.`,
+        `Something named “${printableName(name)}” already exists in that folder.`,
       );
     }
     await renameVaultNode(
@@ -1036,16 +1091,20 @@ export class VaultOperations {
           if (!node.id) throw new Error("The root folder cannot be moved.");
           const folder = await folderLookup;
           if (folder.type !== "folder") {
-            throw new Error(`${folder.path ?? folder.name} is not a folder.`);
+            throw new Error(`${labelOf(folder)} is not a folder.`);
           }
           if (folder.id === node.parentId) {
-            throw new Error(`${node.name} is already in that folder.`);
+            throw new Error(
+              `${printableName(node.name)} is already in that folder.`,
+            );
           }
           if (folder.id === node.id) {
             throw new Error("A folder cannot be moved into itself.");
           }
           if (seen.has(node.id)) {
-            throw new Error(`${node.name} was named more than once.`);
+            throw new Error(
+              `${printableName(node.name)} was named more than once.`,
+            );
           }
           if (!names) {
             // Read again for every batch, after the moves of the last one.
@@ -1060,7 +1119,7 @@ export class VaultOperations {
           }
           if (names.has(node.name)) {
             throw new Error(
-              `Something named “${node.name}” already exists in that folder.`,
+              `Something named “${printableName(node.name)}” already exists in that folder.`,
             );
           }
           names.add(node.name);
@@ -1101,7 +1160,7 @@ export class VaultOperations {
               },
             );
             results.set(index, {
-              from: node.path ?? node.name,
+              from: labelOf(node),
               to: joinVaultPath(folder.path ?? listedPath, node.name),
             });
           } catch (cause) {
@@ -1236,15 +1295,117 @@ export class VaultOperations {
     return { done, failed };
   }
 
-  /** Deletes items for good, moving any that are not yet trashed first. */
+  /**
+   * Deletes items for good. A path names an item in the vault, which goes to
+   * the trash first; an id only counts for an item that is in the trash
+   * already. Everything is looked up before anything is deleted, so the result
+   * can say what the deleted items were called.
+   */
   async deleteForever(
     connection: Connection,
-    ids: string[],
+    targets: Target[],
     signal?: AbortSignal,
-  ): Promise<{ done: string[]; failed: ItemFailure[] }> {
-    // Items already in the trash report as missing here, which is fine.
-    await this.mutateMany(connection, ids, "trash", signal);
-    return this.mutateMany(connection, ids, "delete", signal);
+  ): Promise<{ deleted: string[]; failed: ItemFailure[] }> {
+    const [placed, trashed] = await Promise.all([
+      this.resolveMany(
+        connection,
+        targets.filter((target) => target.path !== undefined),
+        signal,
+      ),
+      this.lookUpTrash(
+        connection,
+        targets.flatMap((target) =>
+          target.path === undefined && target.id !== undefined
+            ? [target.id]
+            : [],
+        ),
+        signal,
+      ),
+    ]);
+    const placedIds = placed.nodes.map((node) => node.id as string);
+    const labels = new Map([
+      ...placed.nodes.map(
+        (node) => [node.id as string, labelOf(node)] as const,
+      ),
+      ...trashed.labels,
+    ]);
+    // Only what a path named may leave the vault here. The server deletes
+    // nothing that is not in the trash.
+    await this.mutateMany(connection, placedIds, "trash", signal);
+    const result = await this.mutateMany(
+      connection,
+      [...labels.keys()],
+      "delete",
+      signal,
+    );
+    return {
+      deleted: result.done.map((id) => labels.get(id) ?? printable(id)),
+      failed: [
+        ...placed.failed,
+        ...trashed.failed,
+        ...result.failed.map(({ item, error }) => ({
+          item: labels.get(item) ?? item,
+          error,
+        })),
+      ],
+    };
+  }
+
+  /** The names of items in the trash, and why other ids are not among them. */
+  private async lookUpTrash(
+    connection: Connection,
+    ids: string[],
+    signal: AbortSignal | undefined,
+  ): Promise<{ labels: Map<string, string>; failed: ItemFailure[] }> {
+    const unique = [...new Set(ids)];
+    const listed = await this.session.findInTrash(connection, unique, signal);
+    const labels = new Map(
+      [...listed].map(([id, entry]) => [
+        id,
+        `${printableName(entry.name)} (id ${printable(id)})`,
+      ]),
+    );
+    const others = unique.filter((id) => !listed.has(id));
+    const failed: ItemFailure[] = [];
+    const found = await this.lookUp(
+      connection,
+      others.map((id) => ({ id })),
+      signal,
+    );
+    await mapWithConcurrency(
+      others.map((id, index) => ({ id, lookup: found[index] })),
+      LOOKUP_CONCURRENCY,
+      async ({ id, lookup }) => {
+        if ("node" in lookup) {
+          failed.push({
+            item: id,
+            error: `“${printableName(lookup.node.name)}” is not in the trash, so it was not deleted. If it is the item you mean, move it there with move_to_trash first.`,
+          });
+          return;
+        }
+        if (!isMissing(lookup.cause)) {
+          failed.push({ item: id, error: messageOf(lookup.cause) });
+          return;
+        }
+        try {
+          const name = await this.session.nameInTrashedFolder(
+            connection,
+            id,
+            signal,
+          );
+          labels.set(id, `${printableName(name)} (id ${printable(id)})`);
+        } catch (cause) {
+          if (signal?.aborted) throw cause;
+          failed.push({
+            item: id,
+            error: isMissing(cause)
+              ? "nothing with this id is in the trash"
+              : messageOf(cause),
+          });
+        }
+      },
+    );
+    return { labels, failed };
   }
 
   /** Permanently deletes everything in the trash. */
@@ -1384,7 +1545,7 @@ export class VaultOperations {
     );
     if (existing && !overwrite) {
       throw new Error(
-        `${joinVaultPath(folder.path, copyName) ?? copyName} already exists. Pass overwrite to ${
+        `${joinVaultPath(folder.path, copyName) ?? printableName(copyName)} already exists. Pass overwrite to ${
           existing.type === "folder" ? "merge into it" : "replace it"
         }, or give the copy another name.`,
       );
@@ -1409,7 +1570,7 @@ export class VaultOperations {
             signal,
           });
         }
-        return { from: node.path ?? node.name, to, files: 0, bytes: 0 };
+        return { from: labelOf(node), to, files: 0, bytes: 0 };
       }
       // The download took a while, so the destination is read afresh.
       const upload = { ...connection, scope: new CallScope(false) };
@@ -1423,7 +1584,7 @@ export class VaultOperations {
         progress,
       });
       return {
-        from: node.path ?? node.name,
+        from: labelOf(node),
         to,
         files: downloaded.files,
         bytes: downloaded.bytes,
@@ -1435,7 +1596,7 @@ export class VaultOperations {
 
   /**
    * Edits a text file in place: exact replacements, then text added at the
-   * start or end. The result is saved as a new version of the same file.
+   * start or end. The result replaces the file's content for good.
    */
   async editFile(
     connection: Connection,
@@ -1456,9 +1617,9 @@ export class VaultOperations {
       plan: "file",
     });
     if (node.type !== "file" || !node.id) {
-      throw new Error(`${node.path ?? node.name} is a folder, not a file.`);
+      throw new Error(`${labelOf(node)} is a folder, not a file.`);
     }
-    const tooLarge = `${node.name} is larger than ${MAX_EDIT_BYTES / 1024 / 1024} MB; download, edit and upload it instead.`;
+    const tooLarge = `${printableName(node.name)} is larger than ${MAX_EDIT_BYTES / 1024 / 1024} MB; download, edit and upload it instead.`;
     if ((node.size ?? 0) > MAX_EDIT_BYTES) throw new Error(tooLarge);
     this.session.prefetch(connection, node.parentId, signal);
     const { plan, manifest, bytes, size } = await this.readContent(
@@ -1466,12 +1627,13 @@ export class VaultOperations {
       node.id,
       MAX_EDIT_BYTES,
       signal,
+      accessOf(node),
     );
     // It may have grown since the listing; never write back a cut-off text.
     if (bytes.length < size) throw new Error(tooLarge);
     const { byteOrderMark, text: original } = decodeEditableText(
       bytes,
-      manifest.name,
+      printableName(manifest.name),
     );
     const { text: edited, replacements } = applyTextEdits(original, edits);
     const updated = `${prepend ?? ""}${edited}${append ?? ""}`;
@@ -1481,7 +1643,9 @@ export class VaultOperations {
       maxEntries: MAX_FOLDER_ENTRIES,
     });
     const filePath =
-      node.path ?? joinVaultPath(parent.path, manifest.name) ?? manifest.name;
+      node.path ??
+      joinVaultPath(parent.path, manifest.name) ??
+      printableName(manifest.name);
     if (updated === original) {
       return { path: filePath, bytes: size, replacements };
     }
@@ -1563,6 +1727,8 @@ export class VaultOperations {
     filesSearched: number;
     skipped: number;
     complete: boolean;
+    /** Whose file was searched, when it is not this account's. */
+    owner: string | null;
   }> {
     const start = await this.resolve(connection, target, signal, {
       listing: MAX_FOLDER_ENTRIES,
@@ -1580,6 +1746,9 @@ export class VaultOperations {
             entry.id,
             maxFileBytes,
             signal,
+            // Only a file named by its id can be someone else's; what is
+            // found in folders is this account's own.
+            accessOf(start),
             plan,
           )
         ).bytes;
@@ -1589,7 +1758,7 @@ export class VaultOperations {
       for (const [index, line] of text.split(/\r?\n/).entries()) {
         if (!matcher(line)) continue;
         found.push({
-          path: entry.path ?? entry.name,
+          path: labelOf(entry),
           id: entry.id,
           line: index + 1,
           text: line.length > 400 ? `${line.slice(0, 400)}…` : line,
@@ -1618,6 +1787,7 @@ export class VaultOperations {
         filesSearched: wanted ? 1 : 0,
         skipped: left,
         complete: true,
+        owner: await this.ownerOf(connection, start, signal),
       };
     }
     const walk = this.walk(connection, start, signal);
@@ -1656,6 +1826,7 @@ export class VaultOperations {
           filesSearched,
           skipped: file.skippedBefore,
           complete: false,
+          owner: null,
         };
       }
       filesSearched += 1;
@@ -1667,6 +1838,7 @@ export class VaultOperations {
       filesSearched,
       skipped: left,
       complete: matches.length < maxMatches,
+      owner: null,
     };
   }
 
@@ -1696,12 +1868,14 @@ export class VaultOperations {
       signal,
       maxEntries: MAX_FOLDER_ENTRIES,
     });
-    const matches = listing.entries.filter((entry) => entry.name === name);
+    const matches = listing.entries.filter((entry) =>
+      isNamed(entry.name, name),
+    );
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
       throw new Error(
         `${folder.path} holds ${matches.length} items named “${name}” (ids ${matches
-          .map((entry) => entry.id)
+          .map((entry) => printable(entry.id))
           .join(", ")}). Pass the id instead of the path.`,
       );
     }
@@ -1711,7 +1885,7 @@ export class VaultOperations {
     const similar = listing.entries
       .filter((entry) => entry.name.toLocaleLowerCase().includes(lower))
       .slice(0, 5)
-      .map((entry) => `“${entry.name}”`);
+      .map((entry) => `“${printableName(entry.name)}”`);
     throw new VaultNotFoundError(
       `Nothing named “${name}” in ${folder.path ?? "that folder"}.${
         similar.length > 0 ? ` Similar: ${similar.join(", ")}.` : ""
@@ -1753,11 +1927,13 @@ export class VaultOperations {
     }
     if (resolution.replacementFiles.size > 0) {
       if (!overwrite) {
-        const conflicts = [...resolution.replacementFiles.keys()].slice(0, 10);
+        const conflicts = [...resolution.replacementFiles.keys()]
+          .slice(0, 10)
+          .map((relativePath) => printablePath(relativePath));
         throw new Error(
           `${resolution.replacementFiles.size} file(s) already exist (${conflicts.join(", ")}${
             resolution.replacementFiles.size > conflicts.length ? ", …" : ""
-          }). Pass overwrite to replace them with new versions.`,
+          }). Pass overwrite to replace them; what they hold now is then deleted for good.`,
         );
       }
       await this.loadReplacementGenerations(connection, resolution, signal);
@@ -1793,8 +1969,12 @@ export class VaultOperations {
    * keeps folder keys, so a known folder may have to be opened again.
    */
   private nodeOpener(connection: Connection) {
-    return (nodeId: string, plan?: VaultDownloadPlan, signal?: AbortSignal) =>
-      this.session.openNode(connection, nodeId, plan, signal);
+    return (
+      nodeId: string,
+      plan?: VaultDownloadPlan,
+      signal?: AbortSignal,
+      access?: VaultAccess,
+    ) => this.session.openNode(connection, nodeId, plan, signal, access);
   }
 
   private async uploadTreeChildren(
@@ -1865,7 +2045,7 @@ export class VaultOperations {
             plan.recordVersion !== file.recordVersion
           ) {
             throw new Error(
-              `“${file.name}” changed while the upload was being prepared. Try again.`,
+              `“${printableName(file.name)}” changed while the upload was being prepared. Try again.`,
             );
           }
           file.generationNumber = plan.generationNumber;
@@ -1974,6 +2154,14 @@ export function globMatcher(glob: string): (name: string) => boolean {
   return (name) => expression.test(name);
 }
 
+function accessOf(node: Pick<ResolvedNode, "share">): VaultAccess {
+  return node.share ? "shared" : "owned";
+}
+
+function isMissing(failure: unknown): boolean {
+  return failure instanceof VaultApiError && failure.status === 404;
+}
+
 async function toggleFavorite(
   id: string,
   csrfToken: string,
@@ -2005,7 +2193,7 @@ async function toggleFavorite(
 
 function checkedName(name: string): string {
   const problem = getItemNameError(name);
-  if (problem) throw new Error(`“${name}”: ${problem}`);
+  if (problem) throw new Error(`“${printableName(name)}”: ${problem}`);
   return normalizeItemName(name);
 }
 

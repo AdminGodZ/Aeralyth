@@ -105,12 +105,10 @@ describe("Railway production deployment", () => {
   });
 
   it("takes the visitor from CF-Connecting-IP only for requests Cloudflare relayed", () => {
-    const api = read("deployment/Caddyfile")
-      .split("handle @api {")[1]
-      ?.split("\n\thandle {")[0];
-    const cloudflare = api
-      ?.split("@throughCloudflare {")[1]
-      ?.split("\n\t\t}")[0];
+    const caddyfile = read("deployment/Caddyfile");
+    const cloudflare = caddyfile
+      .split("@throughCloudflare {")[1]
+      ?.split("\n\t}")[0];
     // Without the address check, anyone reaching the origin could choose the
     // address their login attempts are counted against.
     expect(cloudflare).toContain("client_ip {$AERALYTH_CLOUDFLARE_RANGES:");
@@ -118,15 +116,26 @@ describe("Railway production deployment", () => {
     expect(cloudflare).toContain("2606:4700::/32");
     expect(cloudflare).toContain("header CF-Connecting-IP *");
 
-    // The fallback must be assigned first; `route` keeps this literal order.
-    const route = api?.split("route {")[1] ?? "";
-    const fallback = route.indexOf("vars client_address {client_ip}");
-    const visitor = route.indexOf(
-      "vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}",
-    );
-    expect(fallback).toBeGreaterThanOrEqual(0);
-    expect(visitor).toBeGreaterThan(fallback);
-    expect(route.indexOf("reverse_proxy")).toBeGreaterThan(visitor);
+    // The API counts requests by this address, also those that Next sends while
+    // it renders a page. The fallback must be assigned first; `route` keeps
+    // this literal order.
+    const routes = caddyfile.split("\t\troute {").slice(1);
+    expect(routes).toHaveLength(2);
+    expect(routes[0]).toContain("{$AERALYTH_API_PORT:8081}");
+    expect(routes[1]).toContain("{$AERALYTH_FRONTEND_PORT:3000}");
+    for (const route of routes) {
+      const fallback = route.indexOf("vars client_address {client_ip}");
+      const visitor = route.indexOf(
+        "vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}",
+      );
+      const proxy = route.indexOf("reverse_proxy");
+      expect(fallback).toBeGreaterThanOrEqual(0);
+      expect(visitor).toBeGreaterThan(fallback);
+      expect(proxy).toBeGreaterThan(visitor);
+      expect(
+        route.indexOf("header_up X-Forwarded-For {vars.client_address}"),
+      ).toBeGreaterThan(proxy);
+    }
   });
 
   it("bounds public HTTP lifetimes without imposing a short large-body deadline", () => {
@@ -331,6 +340,8 @@ describe("Railway production deployment", () => {
       "/app/database/production/preflight.sql",
     );
     expect(migrations).toContain("client_min_messages=warning");
+    // The release that still serves may hold the locks a migration needs.
+    expect(migrations).toContain('grep -q "deadlock detected"');
     expect(preflight).toContain(
       "production requires a restored active administrator account",
     );

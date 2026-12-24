@@ -34,6 +34,7 @@ import {
   chunkNonce,
   concatBytes,
   encodeChunkAad,
+  encodeContactAcceptance,
   encodeRecordAad,
   encodeVaultPasswordRewrapProof,
   encodeVaultRewrapProof,
@@ -43,6 +44,7 @@ import {
   fromBase64Url,
   merkleRootFromLeaves,
   padmeLength,
+  planAccess,
   randomBytes,
   randomPrefixedId,
   sha256,
@@ -57,6 +59,7 @@ import {
   VAULT_SHARE_DIRECTORY_VERSION,
   VAULT_SHARE_ENVELOPE_VERSION,
   VAULT_SUITE_ID,
+  type VaultAccess,
   type VaultActiveShareContext,
   type VaultBootstrapRecord,
   type VaultDownloadPlan,
@@ -65,13 +68,13 @@ import {
   type VaultMetadataPlan,
   type VaultMetadataReference,
   type VaultPasswordRewrapPayload,
-  type VaultPublicIdentity,
   type VaultRewrapPayload,
   type VaultSetupPayload,
   type VaultShareDirectoryRecord,
   type VaultShareEnvelopeRecord,
   type VaultShareNodeSnapshot,
   type VaultSharePreparationPlan,
+  type VaultShareRecipient,
   type VaultUnlockMaterial,
   type VaultWrapperRecord,
   verifyWrapperSetProof,
@@ -105,12 +108,14 @@ import type {
   VaultSetupResult,
   VaultShareDirectoryInput,
   VaultShareDirectoryResult,
+  VaultShareKeyBindingInput,
   VaultShareLinkMaterialInput,
   VaultShareLinkMaterialResult,
   VaultShareLinkRevealInput,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
+  VaultShareOwnerKey,
   VaultShareRotationInput,
   VaultUnlockResult,
   VaultWorkerRequest,
@@ -118,6 +123,12 @@ import type {
   VaultWorkerResult,
 } from "@/features/vault/vault-messages";
 import { validVaultResumeExpiration } from "@/features/vault/vault-preferences";
+import {
+  METADATA_CACHE_DATABASE,
+  METADATA_CACHE_DATABASE_VERSION,
+  METADATA_CACHE_STORE,
+  VAULT_RESUME_SESSION_STORE,
+} from "@/features/vault/vault-resume-store";
 
 type WorkerScope = {
   onmessage: ((event: MessageEvent<VaultWorkerRequest>) => void) | null;
@@ -179,6 +190,8 @@ type OpenedPlan = {
   manifest: VaultManifest;
   nodeKey: CachedNodeKey | null;
   contentKey: CryptoKey | null;
+  /** The parent folder in the owner's signed record; null at the top level. */
+  parentId: string | null;
 };
 
 type VerifiedPlanMaterial = {
@@ -197,14 +210,24 @@ type StoredMetadataRecord = {
   ciphertext: ArrayBuffer;
 };
 
+/**
+ * The root key as kept in the browser to survive a reload. It is encrypted
+ * with the sign-in session's own secret, which the page receives from the
+ * server and never stores, so the record is useless once that session ended.
+ */
 type StoredVaultResumeSession = {
   sessionId: string;
-  sessionBindingHash: string;
   identityFingerprint: string;
   vaultVersion: number;
   expiresAt: number;
-  rootKey: CryptoKey;
+  salt: ArrayBuffer;
+  sealedRoot: ArrayBuffer;
 };
+
+/** Where an owned item sits, as stated by the record its owner signed. */
+type OwnedPlacement = { recordVersion: number; parentId: string | null };
+
+type ShareContext = { epoch: number; rootNodeId: string; key: CryptoKey };
 
 type MetadataOperation = {
   cancelled: boolean;
@@ -212,10 +235,13 @@ type MetadataOperation = {
 
 type SerializedManifest = Omit<VaultManifest, "generationId"> & {
   generationId: string;
+  access: VaultAccess;
 };
 
 const scope = globalThis as unknown as WorkerScope;
 let rootKey: CryptoKey | null = null;
+/** The root key's bytes for a resume record, sealed under a worker-only key. */
+let heldRoot: { key: CryptoKey; ciphertext: Uint8Array } | null = null;
 let identity: IdentitySecrets | null = null;
 /** An anonymous share-link viewer's only key: the link's share-epoch key. */
 let linkSession: {
@@ -227,6 +253,10 @@ let vaultSessionGeneration = 0;
 const MAX_NODE_KEY_ENTRIES = 8_192;
 const nodeKeys = new BoundedLruCache<string, CachedNodeKey>(
   MAX_NODE_KEY_ENTRIES,
+);
+const MAX_OWNED_PLACEMENTS = 16_384;
+const ownedPlacements = new BoundedLruCache<string, OwnedPlacement>(
+  MAX_OWNED_PLACEMENTS,
 );
 const nodeOpenFlights = new Map<string, Promise<OpenedPlan>>();
 const metadataMemoryCache = new Map<string, VaultCachedMetadataResult>();
@@ -245,7 +275,7 @@ const decryptionSessions = new Map<string, DecryptionSession>();
 const sessionOperations = new SessionOperationQueue();
 const metadataOperations = new Map<number, MetadataOperation>();
 const shareContextCache = new BatchScopedValueCache<
-  Array<[string, { epoch: number; key: CryptoKey }]>
+  Array<[string, ShareContext]>
 >();
 const SHARE_WRAPPER_CRYPTO_CONCURRENCY = detectedCryptoConcurrency(16);
 const SHARE_HASH_CRYPTO_CONCURRENCY = detectedCryptoConcurrency(16);
@@ -256,10 +286,11 @@ const MAX_SHARE_PREPARATION_CONCURRENCY = 4;
 const MAX_METADATA_MEMORY_ENTRIES = 1_024;
 const MAX_METADATA_MEMORY_BYTES = 16 * 1024 * 1024;
 const NODE_KEY_ACCOUNTED_BYTES = 32 + 22 * 2; // Key and base64url generation ID.
-const METADATA_CACHE_DATABASE = "aeralyth-vault-metadata-v1";
-const METADATA_CACHE_DATABASE_VERSION = 3;
-const METADATA_CACHE_STORE = "metadata";
-const VAULT_RESUME_SESSION_STORE = "resume-sessions";
+/** An owner key record whose encryption also covers the shared item's ID. */
+const BOUND_OWNER_KEY_FORMAT = 2;
+const UNBOUND_OWNER_KEY_BYTES = 48;
+const RESUME_SALT_BYTES = 16;
+const RESUME_SEALED_ROOT_BYTES = 48;
 const VAULT_RESUME_SESSION_ID_PATTERN = /^vrs_[A-Za-z0-9_-]{24}$/u;
 let metadataDatabasePromise: Promise<IDBDatabase> | null = null;
 const hpkeSuite = new CipherSuite({
@@ -267,6 +298,8 @@ const hpkeSuite = new CipherSuite({
   kdf: new HkdfSha256(),
   aead: new Aes256Gcm(),
 });
+
+void removeStaleResumeSessions().catch(() => undefined);
 
 scope.onmessage = (event) => {
   const request = event.data;
@@ -517,6 +550,9 @@ async function dispatch(
           result: await moveNode(request.input),
         },
       };
+    case "forgetMove":
+      forgetMove(request.nodeId, request.recordVersion);
+      return { result: { type: "forgetMove" } };
     case "clearShareContextCache":
       shareContextCache.delete(request.cacheKey);
       return { result: { type: "clearShareContextCache" } };
@@ -600,6 +636,30 @@ async function dispatch(
         transfer: transferableBuffers([linkKey]),
       };
     }
+    case "bindShareKey": {
+      const ownerKey = await bindShareKey(request.input);
+      return {
+        result: { type: "bindShareKey", result: ownerKey },
+        transfer: transferableBuffers([
+          ownerKey.wrapperId,
+          ownerKey.ciphertext,
+        ]),
+      };
+    }
+    case "ownKeyFingerprint":
+      return {
+        result: {
+          type: "ownKeyFingerprint",
+          fingerprint: toBase64Url(requireIdentity().fingerprint),
+        },
+      };
+    case "acceptContact":
+      return {
+        result: {
+          type: "acceptContact",
+          signature: await acceptContact(request.contact),
+        },
+      };
     case "openLinkSession":
       await openLinkSession(request.input);
       return { result: { type: "openLinkSession" } };
@@ -765,6 +825,7 @@ async function setupVault(password: string): Promise<VaultSetupResult> {
       ed25519PrivateKey: ed25519.privateKey,
       fingerprint,
     };
+    await holdRootMaterial(rootMaterial);
     rootKey = importedRoot;
 
     const kdf: VaultKdf = {
@@ -965,12 +1026,10 @@ async function resumeVaultSession(
   assertVaultResumeSessionId(sessionId);
   const now = Date.now();
   const stored = await readVaultResumeSession(sessionId);
-  const sessionBindingHash = await hashVaultSessionBinding(sessionBinding);
   if (
     !stored ||
     !isStoredVaultResumeSession(stored) ||
     !validVaultResumeExpiration(stored.expiresAt, now) ||
-    stored.sessionBindingHash !== sessionBindingHash ||
     stored.identityFingerprint !== material.identity.fingerprintSha256 ||
     stored.vaultVersion !== material.vaultVersion
   ) {
@@ -979,14 +1038,25 @@ async function resumeVaultSession(
   }
 
   lockVault();
+  let rootMaterial: Uint8Array | null = null;
   try {
-    await installUnlockedRoot(stored.rootKey, material);
+    // A record written during another sign-in session does not open here.
+    rootMaterial = new Uint8Array(
+      await crypto.subtle.decrypt(
+        resumeSealAlgorithm(stored),
+        await resumeSealKey(sessionBinding, new Uint8Array(stored.salt)),
+        stored.sealedRoot,
+      ),
+    );
+    await installUnlockedMaterial(rootMaterial, material);
     activeResumeSessionId = sessionId;
     return { resumed: true, expiresAt: stored.expiresAt };
   } catch {
     lockVault();
     await deleteVaultResumeSession(sessionId).catch(() => undefined);
     return { resumed: false };
+  } finally {
+    wipe(rootMaterial);
   }
 }
 
@@ -1001,18 +1071,102 @@ async function persistVaultResumeSession(
   if (!Number.isSafeInteger(vaultVersion) || vaultVersion < 1) {
     throw new Error("The vault resume version is invalid.");
   }
-  const activeRoot = requireRootKey();
-  const activeIdentity = requireIdentity();
-  const stored: StoredVaultResumeSession = {
+  requireRootKey();
+  const sessionGeneration = vaultSessionGeneration;
+  const head = {
     sessionId,
-    sessionBindingHash: await hashVaultSessionBinding(sessionBinding),
-    identityFingerprint: toBase64Url(activeIdentity.fingerprint),
+    identityFingerprint: toBase64Url(requireIdentity().fingerprint),
     vaultVersion,
-    expiresAt,
-    rootKey: activeRoot,
   };
+  const salt = randomBytes(RESUME_SALT_BYTES);
+  const rootMaterial = await openHeldRootMaterial();
+  let stored: StoredVaultResumeSession;
+  try {
+    stored = {
+      ...head,
+      expiresAt,
+      salt: toArrayBuffer(salt),
+      sealedRoot: await crypto.subtle.encrypt(
+        resumeSealAlgorithm(head),
+        await resumeSealKey(sessionBinding, salt),
+        asBufferSource(rootMaterial),
+      ),
+    };
+  } finally {
+    wipe(rootMaterial);
+  }
+  assertVaultSession(sessionGeneration);
   await writeVaultResumeSession(stored);
   activeResumeSessionId = sessionId;
+}
+
+/** The key for a resume record: only this sign-in session can derive it. */
+async function resumeSealKey(
+  sessionBinding: string,
+  salt: Uint8Array,
+): Promise<CryptoKey> {
+  if (sessionBinding.length < 16 || sessionBinding.length > 1_024) {
+    throw new Error("The vault session binding is invalid.");
+  }
+  const binding = utf8(sessionBinding);
+  try {
+    return await deriveAesKey(
+      await importHkdf(binding),
+      salt,
+      "aeralyth/vault-resume/key/v2",
+    );
+  } finally {
+    wipe(binding);
+  }
+}
+
+function resumeSealAlgorithm(
+  record: Pick<
+    StoredVaultResumeSession,
+    "sessionId" | "identityFingerprint" | "vaultVersion"
+  >,
+): AesGcmParams {
+  // Every record derives its own key from a fresh salt, so the nonce is fixed.
+  return {
+    name: "AES-GCM",
+    iv: asBufferSource(zeroNonce()),
+    additionalData: asBufferSource(
+      utf8(
+        `aeralyth/vault-resume/v2/${record.sessionId}/${record.identityFingerprint}/${record.vaultVersion}`,
+      ),
+    ),
+    tagLength: 128,
+  };
+}
+
+/**
+ * Keeps the root key's bytes for a resume record without leaving them readable
+ * in memory: they are encrypted under a key that cannot leave this worker.
+ */
+async function holdRootMaterial(rootMaterial: Uint8Array): Promise<void> {
+  const key = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: asBufferSource(zeroNonce()), tagLength: 128 },
+    key,
+    asBufferSource(rootMaterial),
+  );
+  heldRoot = { key, ciphertext: new Uint8Array(ciphertext) };
+}
+
+async function openHeldRootMaterial(): Promise<Uint8Array> {
+  const held = heldRoot;
+  if (!held) throw vaultError("VAULT_LOCKED", "Unlock the vault first.");
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: asBufferSource(zeroNonce()), tagLength: 128 },
+      held.key,
+      asBufferSource(held.ciphertext),
+    ),
+  );
 }
 
 async function extendVaultResumeSession(
@@ -1043,7 +1197,7 @@ async function extendVaultResumeSession(
       stored.identityFingerprint !== toBase64Url(activeIdentity.fingerprint)
     )
       return;
-    store.put({ ...stored, expiresAt, rootKey: activeRoot });
+    store.put({ ...stored, expiresAt });
     updated = true;
   };
   await transactionComplete(transaction);
@@ -1199,6 +1353,7 @@ async function installUnlockedMaterial(
   material: VaultUnlockMaterial,
 ): Promise<void> {
   const importedRoot = await importHkdf(rootMaterial);
+  await holdRootMaterial(rootMaterial);
   await installUnlockedRoot(importedRoot, material);
 }
 
@@ -1288,10 +1443,12 @@ function lockVault(): void {
   }
   identity = null;
   rootKey = null;
+  heldRoot = null;
   metadataCacheKey = null;
   metadataCacheNamespace = null;
   activeResumeSessionId = null;
   nodeKeys.clear();
+  ownedPlacements.clear();
   nodeOpenFlights.clear();
   verifiedDownloads.clear();
   shareEpochKeys.clear();
@@ -1315,12 +1472,13 @@ function lockVault(): void {
 async function decryptShareContexts(
   contexts: VaultActiveShareContext[],
   cacheKey?: string,
-): Promise<Array<[string, { epoch: number; key: CryptoKey }]>> {
+): Promise<Array<[string, ShareContext]>> {
   if (cacheKey) {
     const fingerprint = JSON.stringify(
-      contexts.map(({ shareId, epoch, wrapperId, ciphertext }) => [
+      contexts.map(({ shareId, epoch, rootNodeId, wrapperId, ciphertext }) => [
         shareId,
         epoch,
+        rootNodeId,
         wrapperId,
         ciphertext,
       ]),
@@ -1334,31 +1492,29 @@ async function decryptShareContexts(
     contexts,
     SHARE_SIDECAR_CRYPTO_CONCURRENCY,
     async (context) => {
-      if (context.epoch < 1 || !/^shr_[A-Za-z0-9_-]+$/u.test(context.shareId)) {
+      const { shareId, epoch, rootNodeId } = context;
+      if (
+        epoch < 1 ||
+        !/^shr_[A-Za-z0-9_-]+$/u.test(shareId) ||
+        !isVaultNodeId(rootNodeId)
+      ) {
         throw new Error("The server returned an invalid active share context.");
       }
-      const wrapperId = fromBase64Url(context.wrapperId);
-      if (wrapperId.length !== 16) {
-        throw new Error("The owner share wrapper is invalid.");
+      const ownerKey = decodeShareOwnerKey(context);
+      if (!isBoundOwnerKey(ownerKey)) {
+        throw vaultError(
+          "SHARE_KEY_UNBOUND",
+          "The share key does not name the shared item yet.",
+        );
       }
-      const raw = await decryptDerivedRecord(
-        root,
-        wrapperId,
-        shareOwnerPurpose(context.shareId, context.epoch),
-        toBase64Url(wrapperId),
-        context.epoch,
-        fromBase64Url(context.ciphertext),
-      );
+      const raw = await openShareOwnerKey(root, context, ownerKey);
       try {
-        if (raw.length !== 32) {
-          throw new Error("The share epoch key is invalid.");
-        }
         return [
-          context.shareId,
-          { epoch: context.epoch, key: await importHkdf(raw) },
+          shareId,
+          { epoch, rootNodeId, key: await importHkdf(raw) },
         ] as const;
       } finally {
-        wipe(wrapperId, raw);
+        wipe(raw);
       }
     },
   );
@@ -1700,6 +1856,7 @@ async function finalizeEncryption(
       generationId: complete.generationId,
       key: session.nodeKey,
     });
+    rememberPlacement(session.nodeId, session.recordVersion, session.parentId);
     encryptionSessions.delete(sessionId);
     completed = true;
     return complete;
@@ -1769,6 +1926,11 @@ async function createShareDirectory(
     input.shareContextCacheKey,
   );
   assertVaultSession(sessionGeneration);
+  // The server says which shares cover this item. Its keys are only wrapped
+  // for a share whose own folder really contains it.
+  for (const [, { rootNodeId }] of contexts) {
+    assertInsideShare(input.nodeId, rootNodeId);
+  }
   const wrappersByShare = await mapWithConcurrency(
     contexts,
     SHARE_SIDECAR_CRYPTO_CONCURRENCY,
@@ -1841,6 +2003,7 @@ async function openPlan(plan: VaultMetadataPlan): Promise<VaultOpenPlanResult> {
     status: "ready",
     nodeId: plan.nodeId,
     recordHash: plan.recordHash,
+    access: planAccess(plan),
     manifest,
   };
   rememberMetadata(cached);
@@ -1868,6 +2031,7 @@ async function getCachedMetadata(
     const cached = metadataMemoryCache.get(key);
     if (
       cached &&
+      cached.access === reference.access &&
       toBase64Url(cached.manifest.generationId) === reference.generationId
     ) {
       metadataMemoryCache.delete(key);
@@ -2043,6 +2207,7 @@ async function openMetadataPlanSet(
               status: "ready",
               nodeId: plan.nodeId,
               recordHash: plan.recordHash,
+              access: planAccess(plan),
               manifest,
             } satisfies VaultMetadataOpenResult,
           };
@@ -2237,8 +2402,11 @@ async function readPersistentMetadata(
           ),
         );
         try {
-          const manifest = deserializeCachedManifest(plaintext);
-          if (toBase64Url(manifest.generationId) !== reference.generationId) {
+          const { access, manifest } = deserializeCachedManifest(plaintext);
+          if (
+            access !== reference.access ||
+            toBase64Url(manifest.generationId) !== reference.generationId
+          ) {
             wipe(manifest.generationId);
             return null;
           }
@@ -2246,6 +2414,7 @@ async function readPersistentMetadata(
             status: "ready",
             nodeId: reference.nodeId,
             recordHash: reference.recordHash,
+            access,
             manifest,
           } satisfies VaultCachedMetadataResult;
         } finally {
@@ -2276,7 +2445,7 @@ async function writePersistentMetadata(
       const iv = randomBytes(12);
       const aad = metadataCacheAad(namespace, result.nodeId, result.recordHash);
       const plaintext = utf8(
-        JSON.stringify(serializeCachedManifest(result.manifest)),
+        JSON.stringify(serializeCachedManifest(result.manifest, result.access)),
       );
       try {
         const ciphertext = await crypto.subtle.encrypt(
@@ -2335,18 +2504,25 @@ function metadataCacheAad(
   recordHash: string,
 ): Uint8Array {
   return utf8(
-    `aeralyth/metadata-cache/record/v1/${namespace}/${nodeId}/${recordHash}`,
+    `aeralyth/metadata-cache/record/v2/${namespace}/${nodeId}/${recordHash}`,
   );
 }
 
-function serializeCachedManifest(manifest: VaultManifest): SerializedManifest {
+function serializeCachedManifest(
+  manifest: VaultManifest,
+  access: VaultAccess,
+): SerializedManifest {
   return {
     ...manifest,
     generationId: toBase64Url(manifest.generationId),
+    access,
   };
 }
 
-function deserializeCachedManifest(plaintext: Uint8Array): VaultManifest {
+function deserializeCachedManifest(plaintext: Uint8Array): {
+  access: VaultAccess;
+  manifest: VaultManifest;
+} {
   const value = JSON.parse(new TextDecoder().decode(plaintext)) as Partial<
     Record<keyof SerializedManifest, unknown>
   >;
@@ -2355,6 +2531,7 @@ function deserializeCachedManifest(plaintext: Uint8Array): VaultManifest {
       ? fromBase64Url(value.generationId)
       : new Uint8Array();
   if (
+    (value.access !== "owned" && value.access !== "shared") ||
     typeof value.name !== "string" ||
     !(typeof value.mimeType === "string" || value.mimeType === null) ||
     (value.entryType !== "file" && value.entryType !== "folder") ||
@@ -2370,16 +2547,19 @@ function deserializeCachedManifest(plaintext: Uint8Array): VaultManifest {
     throw new Error("The encrypted metadata cache record is invalid.");
   }
   return {
-    name: value.name,
-    mimeType: value.mimeType,
-    entryType: value.entryType,
-    plaintextBytes: value.plaintextBytes,
-    paddedBytes: value.paddedBytes,
-    lastModified: value.lastModified,
-    parentId: value.parentId,
-    chunkCount: value.chunkCount,
-    generationId,
-    createdAt: value.createdAt,
+    access: value.access,
+    manifest: {
+      name: value.name,
+      mimeType: value.mimeType,
+      entryType: value.entryType,
+      plaintextBytes: value.plaintextBytes,
+      paddedBytes: value.paddedBytes,
+      lastModified: value.lastModified,
+      parentId: value.parentId,
+      chunkCount: value.chunkCount,
+      generationId,
+      createdAt: value.createdAt,
+    },
   };
 }
 
@@ -2481,6 +2661,19 @@ async function deleteVaultResumeSession(sessionId: string): Promise<void> {
   await transactionComplete(transaction);
 }
 
+/**
+ * Clears what an earlier page left behind. A browser that was closed, or a tab
+ * that crashed, had no chance to remove its record when the vault locked.
+ */
+async function removeStaleResumeSessions(): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  // Visitors who never unlocked a vault here have no records, and a database
+  // should not be created for them.
+  const databases = await indexedDB.databases?.();
+  if (databases?.every(({ name }) => name !== METADATA_CACHE_DATABASE)) return;
+  await pruneExpiredVaultResumeSessions(Date.now());
+}
+
 async function pruneExpiredVaultResumeSessions(now: number): Promise<void> {
   const database = await openMetadataDatabase();
   const transaction = database.transaction(
@@ -2510,25 +2703,21 @@ function isStoredVaultResumeSession(
 ): value is StoredVaultResumeSession {
   if (!value || typeof value !== "object") return false;
   const stored = value as Partial<StoredVaultResumeSession>;
-  const rootKey = stored.rootKey as Partial<CryptoKey> | undefined;
+  // Records from before the root key was encrypted hold it as `rootKey`. They
+  // are not used any more, and are removed wherever they are found.
   return (
+    !("rootKey" in value) &&
     typeof stored.sessionId === "string" &&
     VAULT_RESUME_SESSION_ID_PATTERN.test(stored.sessionId) &&
-    typeof stored.sessionBindingHash === "string" &&
     typeof stored.identityFingerprint === "string" &&
     typeof stored.vaultVersion === "number" &&
     Number.isSafeInteger(stored.vaultVersion) &&
     typeof stored.expiresAt === "number" &&
     Number.isSafeInteger(stored.expiresAt) &&
-    !!rootKey &&
-    rootKey.type === "secret" &&
-    rootKey.extractable === false &&
-    rootKey.algorithm?.name === "HKDF" &&
-    Array.isArray(rootKey.usages) &&
-    rootKey.usages.includes("deriveBits") &&
-    rootKey.usages.every(
-      (usage) => usage === "deriveBits" || usage === "deriveKey",
-    )
+    stored.salt instanceof ArrayBuffer &&
+    stored.salt.byteLength === RESUME_SALT_BYTES &&
+    stored.sealedRoot instanceof ArrayBuffer &&
+    stored.sealedRoot.byteLength === RESUME_SEALED_ROOT_BYTES
   );
 }
 
@@ -2542,19 +2731,6 @@ function assertVaultResumeExpiration(expiresAt: number): void {
   const now = Date.now();
   if (!validVaultResumeExpiration(expiresAt, now)) {
     throw new Error("The vault resume expiration is invalid.");
-  }
-}
-
-async function hashVaultSessionBinding(binding: string): Promise<string> {
-  if (binding.length < 16 || binding.length > 1_024) {
-    throw new Error("The vault session binding is invalid.");
-  }
-  const bindingBytes = utf8(binding);
-  const digest = await sha256(bindingBytes);
-  try {
-    return toBase64Url(digest);
-  } finally {
-    wipe(bindingBytes, digest);
   }
 }
 
@@ -2801,7 +2977,7 @@ async function openAndVerifyPlan(
   requirePlanSession(plan);
   assertActive();
   const sessionGeneration = vaultSessionGeneration;
-  const ownerPlan = !plan.share && !plan.link;
+  const ownerPlan = planAccess(plan) === "owned";
   const downloadPlan = isDownloadPlan(plan) ? plan : null;
   const bootstrapBytes = fromBase64Url(plan.bootstrapCbor);
   const signature = fromBase64Url(plan.bootstrapSignature);
@@ -2811,6 +2987,20 @@ async function openAndVerifyPlan(
     plan.ciphertextLength === 0
       ? 0
       : Math.ceil(plan.ciphertextLength / (VAULT_CRYPTO_CHUNK_BYTES + 16));
+  // The server names the signer. For the account's own items that has to be
+  // this vault, or anyone's record would pass as the owner's.
+  if (ownerPlan) {
+    const activeIdentity = requireIdentity();
+    if (
+      plan.signerKeyVersion !== activeIdentity.keyVersion ||
+      !equalBytes(publicKey, activeIdentity.ed25519PublicKey)
+    ) {
+      throw vaultError(
+        "AUTHENTICATION_FAILED",
+        "This item was not signed by your vault.",
+      );
+    }
+  }
   if (
     !sodium.crypto_sign_verify_detached(signature, bootstrapBytes, publicKey)
   ) {
@@ -2878,6 +3068,7 @@ async function openAndVerifyPlan(
   let nodeKey: CachedNodeKey | null = null;
   let manifestKey: CryptoKey | null = null;
   let contentKey: CryptoKey | null = null;
+  let parentId: string | null = null;
   if (plan.link) {
     const linked = await openLinkKeys(plan, verifiedMaterial);
     manifestKey = linked.manifestKey;
@@ -2912,20 +3103,18 @@ async function openAndVerifyPlan(
     }
     nodeKey = getCachedNodeKey(plan);
   }
-  if (ownerPlan && !nodeKey) {
-    const ownerWrapper = wrappers.find(
-      (wrapper) => wrapper.kind === 1 || wrapper.kind === 2,
+  const ownerWrapper = ownerPlan
+    ? wrappers.find((wrapper) => wrapper.kind === 1 || wrapper.kind === 2)
+    : undefined;
+  if (ownerPlan && !ownerWrapper) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "No owner node-key wrapper is available.",
     );
-    if (!ownerWrapper) {
-      throw vaultError(
-        "AUTHENTICATION_FAILED",
-        "No owner node-key wrapper is available.",
-      );
-    }
-    const parentLease =
-      ownerWrapper.kind === 2 && ownerWrapper.parentNodeId
-        ? pinNodeKey(ownerWrapper.parentNodeId)
-        : null;
+  }
+  if (ownerWrapper?.kind === 2) parentId = ownerWrapper.parentNodeId;
+  if (ownerWrapper && !nodeKey) {
+    const parentLease = parentId ? pinNodeKey(parentId) : null;
     const wrappingKey =
       ownerWrapper.kind === 1 ? requireRootKey() : (parentLease?.value ?? null);
     if (!wrappingKey) {
@@ -3028,18 +3217,63 @@ async function openAndVerifyPlan(
   );
   assertActive();
   assertVaultSession(sessionGeneration);
-  if (nodeKey && !getCachedNodeKey(plan)) {
-    nodeKeys.set(plan.nodeId, nodeKey);
-    trimCombinedMetadataCaches();
+  if (nodeKey) {
+    rememberPlacement(plan.nodeId, plan.recordVersion, parentId);
+    if (!getCachedNodeKey(plan)) {
+      nodeKeys.set(plan.nodeId, nodeKey);
+      trimCombinedMetadataCaches();
+    }
   }
-  return { manifest, nodeKey, contentKey };
+  return { manifest, nodeKey, contentKey, parentId };
+}
+
+function rememberPlacement(
+  nodeId: string,
+  recordVersion: number,
+  parentId: string | null,
+): void {
+  const known = ownedPlacements.get(nodeId);
+  // An older record does not undo a move this session has already seen.
+  if (known && known.recordVersion > recordVersion) return;
+  ownedPlacements.set(nodeId, { recordVersion, parentId });
+}
+
+/** Drops the location a move would have led to, once it has failed. */
+function forgetMove(nodeId: string, recordVersion: number): void {
+  if (ownedPlacements.get(nodeId)?.recordVersion === recordVersion) {
+    ownedPlacements.delete(nodeId);
+  }
+}
+
+/**
+ * Walks from an item up to the shared folder along the parents its owner
+ * signed. An unknown step asks the caller to open that item first.
+ */
+function assertInsideShare(nodeId: string, rootNodeId: string): void {
+  const visited = new Set<string>();
+  let current: string | null = nodeId;
+  while (current !== null && !visited.has(current)) {
+    if (current === rootNodeId) return;
+    visited.add(current);
+    const placement = ownedPlacements.get(current);
+    if (!placement) {
+      throw vaultError(
+        "PLACEMENT_REQUIRED",
+        `Open this item to find its folder first:${current}`,
+      );
+    }
+    current = placement.parentId;
+  }
+  throw vaultError(
+    "OUTSIDE_SHARE",
+    "This item is not in the folder that was shared.",
+  );
 }
 
 async function createShareMaterial(
   input: VaultShareMaterialInput,
   onWrapperChunk: ShareWrapperChunkHandler,
 ): Promise<VaultShareMaterialResult> {
-  await validateShareIdentity(input.recipient);
   return buildShareMaterial(
     {
       shareId: input.shareId,
@@ -3048,13 +3282,7 @@ async function createShareMaterial(
       epoch: 1,
       recordVersion: 1,
       previousRecordHash: null,
-      recipients: [
-        {
-          userId: input.recipient.userId,
-          keyVersion: input.recipient.keyVersion,
-          x25519PublicKey: input.recipient.x25519PublicKey,
-        },
-      ],
+      recipients: [input.recipient],
       nodes: input.nodes,
       plans: input.plans,
     },
@@ -3109,35 +3337,142 @@ async function revealShareLinkKey(
   ) {
     throw new Error("The share link is invalid.");
   }
-  const wrapperId = fromBase64Url(input.wrapperId);
-  const ciphertext = fromBase64Url(input.ciphertext);
-  if (wrapperId.length !== 16) {
-    throw new Error("The share link key record is invalid.");
-  }
-  let material: Uint8Array;
   try {
-    material = await decryptDerivedRecord(
-      root,
-      wrapperId,
-      shareOwnerPurpose(input.shareId, input.epoch),
-      toBase64Url(wrapperId),
-      input.epoch,
-      ciphertext,
-    );
+    return await openShareOwnerKey(root, input, decodeShareOwnerKey(input));
   } catch (error) {
     throw vaultError(
       "AUTHENTICATION_FAILED",
       "The share link key could not be opened.",
       error,
     );
-  } finally {
-    wipe(wrapperId, ciphertext);
   }
+}
+
+type ShareKeyScope = { shareId: string; epoch: number; rootNodeId: string };
+
+function decodeShareOwnerKey(record: {
+  wrapperId: string;
+  ciphertext: string;
+}): VaultShareOwnerKey {
+  const wrapperId = fromBase64Url(record.wrapperId);
+  const ciphertext = fromBase64Url(record.ciphertext);
+  if (wrapperId.length !== 16) {
+    throw new Error("The owner share wrapper is invalid.");
+  }
+  return { wrapperId, ciphertext };
+}
+
+/** Earlier records hold the bare ciphertext and say nothing about the item. */
+function isBoundOwnerKey({ ciphertext }: VaultShareOwnerKey): boolean {
+  if (ciphertext.length === UNBOUND_OWNER_KEY_BYTES) return false;
+  if (
+    ciphertext.length !== UNBOUND_OWNER_KEY_BYTES + 1 ||
+    ciphertext[0] !== BOUND_OWNER_KEY_FORMAT
+  ) {
+    throw new Error("The owner share key format is not supported.");
+  }
+  return true;
+}
+
+/**
+ * Encrypts a share key for its owner. The shared item's ID is part of the
+ * encryption, so the record opens for that item only: no one can point the
+ * share at another folder without the owner's root key.
+ */
+async function sealShareOwnerKey(
+  root: CryptoKey,
+  share: ShareKeyScope,
+  epochMaterial: Uint8Array,
+): Promise<VaultShareOwnerKey> {
+  const wrapperId = randomBytes(16);
+  const sealed = await encryptDerivedRecord(
+    root,
+    wrapperId,
+    boundShareOwnerPurpose(share),
+    toBase64Url(wrapperId),
+    share.epoch,
+    epochMaterial,
+  );
+  return {
+    wrapperId,
+    ciphertext: concatBytes(Uint8Array.of(BOUND_OWNER_KEY_FORMAT), sealed),
+  };
+}
+
+async function openShareOwnerKey(
+  root: CryptoKey,
+  share: ShareKeyScope,
+  ownerKey: VaultShareOwnerKey,
+): Promise<Uint8Array> {
+  const bound = isBoundOwnerKey(ownerKey);
+  const material = await decryptDerivedRecord(
+    root,
+    ownerKey.wrapperId,
+    bound
+      ? boundShareOwnerPurpose(share)
+      : shareOwnerPurpose(share.shareId, share.epoch),
+    toBase64Url(ownerKey.wrapperId),
+    share.epoch,
+    bound ? ownerKey.ciphertext.subarray(1) : ownerKey.ciphertext,
+  );
   if (material.length !== SHARE_LINK_KEY_BYTES) {
     wipe(material);
-    throw new Error("The share link key is invalid.");
+    throw new Error("The share epoch key is invalid.");
   }
   return material;
+}
+
+/**
+ * Rewrites an owner key from before these records named the shared item. The
+ * item the server names is accepted only on evidence: the share key has to
+ * hold that item's own metadata key, which this owner once wrapped for it.
+ */
+async function bindShareKey(
+  input: VaultShareKeyBindingInput,
+): Promise<VaultShareOwnerKey> {
+  const root = requireRootKey();
+  const sessionGeneration = vaultSessionGeneration;
+  const ownerKey = decodeShareOwnerKey(input);
+  const wrapper = decodeWrapper(fromBase64Url(input.rootWrapper));
+  if (
+    isBoundOwnerKey(ownerKey) ||
+    input.rootPlan.nodeId !== input.rootNodeId ||
+    wrapper.kind !== 4 ||
+    wrapper.nodeId !== input.rootNodeId ||
+    wrapper.shareId !== input.shareId ||
+    wrapper.epoch !== input.epoch ||
+    // An item that has left the folder has a later record without a wrapper.
+    wrapper.recordVersion !== input.rootPlan.recordVersion
+  ) {
+    throw new Error("The share key evidence does not belong to this share.");
+  }
+  const { manifest, nodeKey } = await openAndVerifyPlan(input.rootPlan);
+  if (!nodeKey) {
+    throw vaultError("NOT_OWNER", "Only the owner can update a share key.");
+  }
+  const epochMaterial = await openShareOwnerKey(root, input, ownerKey);
+  let wrapped: Uint8Array | null = null;
+  let expected: Uint8Array | null = null;
+  try {
+    [wrapped, expected] = await Promise.all([
+      decryptShareWrapper(await importHkdf(epochMaterial), wrapper),
+      deriveKeyMaterial(
+        nodeKey.key,
+        manifest.generationId,
+        `aeralyth/manifest/v1/${input.rootNodeId}/${wrapper.recordVersion}`,
+      ),
+    ]);
+    if (!equalBytes(wrapped, expected)) {
+      throw vaultError(
+        "AUTHENTICATION_FAILED",
+        "The share key does not belong to this item.",
+      );
+    }
+    assertVaultSession(sessionGeneration);
+    return await sealShareOwnerKey(root, input, epochMaterial);
+  } finally {
+    wipe(epochMaterial, wrapped, expected);
+  }
 }
 
 /** Starts an anonymous viewer session holding only a link's key. */
@@ -3343,11 +3678,7 @@ async function buildShareMaterial(
     epoch: number;
     recordVersion: number;
     previousRecordHash: Uint8Array | null;
-    recipients: Array<{
-      userId: string;
-      keyVersion: number;
-      x25519PublicKey: string;
-    }>;
+    recipients: VaultShareRecipient[];
     nodes: VaultShareNodeSnapshot[];
     plans: VaultSharePreparationPlan[];
   },
@@ -3358,10 +3689,13 @@ async function buildShareMaterial(
   if (!/^shr_[A-Za-z0-9_-]{4,92}$/u.test(input.shareId) || input.epoch < 1) {
     throw new Error("The share ID or epoch is invalid.");
   }
+  for (const recipient of input.recipients) {
+    // react-doctor-disable-next-line react-doctor/async-await-in-loop
+    await assertAcceptedContact(recipient);
+  }
   const epochMaterial = randomBytes(32);
   const epochKey = await importHkdf(epochMaterial);
   onEpochMaterial?.(epochMaterial.slice());
-  const wrapperId = randomBytes(16);
   try {
     const wrapperHashes = await createSubtreeShareWrappers(
       input.nodes,
@@ -3391,27 +3725,16 @@ async function buildShareMaterial(
             epochMaterial,
           }),
       );
-      const ownerCiphertext = await encryptDerivedRecord(
-        root,
-        wrapperId,
-        shareOwnerPurpose(input.shareId, input.epoch),
-        toBase64Url(wrapperId),
-        input.epoch,
-        epochMaterial,
-      );
       return {
         wrappers: [],
         envelopes,
-        ownerEpochKey: {
-          wrapperId: wrapperId.slice(),
-          ciphertext: ownerCiphertext,
-        },
+        ownerEpochKey: await sealShareOwnerKey(root, input, epochMaterial),
       };
     } finally {
       wipe(...wrapperHashes);
     }
   } finally {
-    wipe(epochMaterial, wrapperId);
+    wipe(epochMaterial);
   }
 }
 
@@ -3477,6 +3800,16 @@ async function createSubtreeShareWrappers(
       throw vaultError(
         "NODE_KEY_REQUIRED",
         `The share-preparation node key is unavailable:${node.nodeId}`,
+      );
+    }
+    // The list of items comes from the server. Each has to sit where its own
+    // latest signed record puts it, so nothing outside the chosen item is
+    // added.
+    const { parentId } = ownedPlacements.get(node.nodeId) ?? opened;
+    if (node.nodeId !== rootNodeId && parentId !== node.parentId) {
+      throw vaultError(
+        "OUTSIDE_SHARE",
+        "The server listed an item that is not in the shared folder.",
       );
     }
     const generationId = node.generationId
@@ -4055,8 +4388,7 @@ async function reviseOwnerRecord(
   }
 
   const recordVersion = plan.recordVersion + 1;
-  const currentParentId =
-    ownerWrapper.kind === 2 ? ownerWrapper.parentNodeId : null;
+  const currentParentId = opened.parentId;
   const nextParentId =
     changes.parentId === undefined ? currentParentId : changes.parentId;
   const nextKind: 1 | 2 = nextParentId ? 2 : 1;
@@ -4176,8 +4508,14 @@ async function reviseOwnerRecord(
       status: "ready",
       nodeId: plan.nodeId,
       recordHash,
+      access: "owned",
       manifest,
     });
+    // From here on the record before the move no longer says where the item
+    // is. `forgetMove` takes this back when the move does not go through.
+    if (nextParentId !== currentParentId) {
+      rememberPlacement(plan.nodeId, recordVersion, nextParentId);
+    }
     completed = true;
     return {
       record: {
@@ -4248,8 +4586,51 @@ async function decryptShareWrapper(
   );
 }
 
+/**
+ * Confirms someone's encryption keys: the caller has compared the fingerprint
+ * with them. The signature is what later shares are checked against.
+ */
+async function acceptContact(contact: VaultShareRecipient): Promise<string> {
+  const activeIdentity = requireIdentity();
+  await validateShareIdentity(contact);
+  const statement = encodeContactAcceptance(contact);
+  try {
+    return toBase64Url(
+      sodium.crypto_sign_detached(statement, activeIdentity.ed25519PrivateKey),
+    );
+  } finally {
+    wipe(statement);
+  }
+}
+
+/** Refuses keys that this vault did not confirm itself. */
+async function assertAcceptedContact(
+  contact: VaultShareRecipient,
+): Promise<void> {
+  const activeIdentity = requireIdentity();
+  await validateShareIdentity(contact);
+  const statement = encodeContactAcceptance(contact);
+  const signature = contact.acceptanceSignature
+    ? fromBase64Url(contact.acceptanceSignature)
+    : null;
+  const accepted =
+    signature?.length === sodium.crypto_sign_BYTES &&
+    sodium.crypto_sign_verify_detached(
+      signature,
+      statement,
+      activeIdentity.ed25519PublicKey,
+    );
+  wipe(statement, signature);
+  if (!accepted) {
+    throw vaultError(
+      "CONTACT_UNCONFIRMED",
+      `Confirm this person's encryption key first:${contact.userId}`,
+    );
+  }
+}
+
 async function validateShareIdentity(
-  recipient: VaultPublicIdentity,
+  recipient: VaultShareRecipient,
 ): Promise<void> {
   const x25519 = fromBase64Url(recipient.x25519PublicKey);
   const ed25519 = fromBase64Url(recipient.ed25519PublicKey);
@@ -4276,6 +4657,10 @@ function hpkeInfo(
 
 function shareOwnerPurpose(shareId: string, epoch: number): string {
   return `share-epoch-owner-${shareId}-${epoch}`;
+}
+
+function boundShareOwnerPurpose(share: ShareKeyScope): string {
+  return `share-epoch-owner/v2/${share.shareId}/${share.epoch}/${share.rootNodeId}`;
 }
 
 function shareWrapperPurpose(

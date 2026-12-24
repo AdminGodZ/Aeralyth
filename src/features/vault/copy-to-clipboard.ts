@@ -1,4 +1,7 @@
-import type { PreviewKind } from "@/features/vault/file-preview";
+import {
+  displayPreview,
+  type PreviewKind,
+} from "@/features/vault/file-preview";
 
 /**
  * Browsers can only hand images and text to other apps through the
@@ -55,7 +58,7 @@ export async function copyFileToClipboard(
 async function toPng(blob: Blob): Promise<Blob> {
   if (blob.type === "image/png") return blob;
   // An <img> decodes every format the browser shows, SVG included.
-  const url = URL.createObjectURL(blob);
+  const { url, release } = await displayPreview("image", blob, blob.type);
   try {
     const image = new Image();
     image.decoding = "async";
@@ -81,6 +84,6 @@ async function toPng(blob: Blob): Promise<Blob> {
       throw failure;
     throw new Error("This browser cannot copy this image format.");
   } finally {
-    URL.revokeObjectURL(url);
+    release();
   }
 }

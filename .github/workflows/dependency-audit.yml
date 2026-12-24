@@ -1,0 +1,49 @@
+name: Dependency audit
+
+# Checks the locked dependencies against the published advisories every week,
+# and whenever a change touches a lock file.
+on:
+  schedule:
+    - cron: "41 4 * * 2"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - package-lock.json
+      - backend/Cargo.lock
+      - .github/workflows/dependency-audit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm:
+    name: npm advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Packages the production image ships
+        run: npm audit --omit=dev
+      # Build tools never serve a request, so only what makes them dangerous
+      # to run at all, such as a hijacked release, fails here.
+      - name: All packages, build tools included
+        run: npm audit --audit-level=critical
+
+  cargo:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: cargo install cargo-audit --locked
+      # RUSTSEC-2026-0594 is about encrypted cookies. Actix Web 4 still asks
+      # for the affected version, but builds it without that feature.
+      - run: cargo audit --file backend/Cargo.lock --ignore RUSTSEC-2026-0594

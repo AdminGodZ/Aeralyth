@@ -72,6 +72,9 @@ const CREATE_ONE_PASSWORD_USER_QUERY: &str = r#"
     SELECT EXISTS (SELECT 1 FROM inserted) AS inserted,
            (SELECT count(*) FROM accepted_invitations) AS accepted_invitations
 "#;
+// An invitation is only as good as the admin who sent it. The statements that
+// take the admin role or the account away therefore also revoke what that admin
+// has pending, and accepting an invitation checks its sender again.
 const UPDATE_USER_ROLE_QUERY: &str = "
     WITH mutation_lock AS MATERIALIZED (
       SELECT pg_advisory_xact_lock($1)
@@ -111,6 +114,13 @@ const UPDATE_USER_ROLE_QUERY: &str = "
       WHERE users.id = decision.id
         AND NOT decision.last_admin_blocked
       RETURNING users.id
+    ), revoked_invitations AS (
+      UPDATE invitations
+      SET status = 'revoked'
+      WHERE created_by IN (SELECT id FROM updated)
+        AND status = 'pending'
+        AND $6::text <> 'admin'
+      RETURNING id
     )
     SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
            EXISTS (SELECT 1 FROM target) AS target_exists,
@@ -164,6 +174,13 @@ const UPDATE_USER_STATUS_QUERY: &str = "
       WHERE user_id IN (SELECT id FROM updated)
         AND $6::text = 'disabled'
       RETURNING user_id
+    ), revoked_invitations AS (
+      UPDATE invitations
+      SET status = 'revoked'
+      WHERE created_by IN (SELECT id FROM updated)
+        AND status = 'pending'
+        AND $6::text = 'disabled'
+      RETURNING id
     )
     SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
            EXISTS (SELECT 1 FROM target) AS target_exists,
@@ -225,6 +242,13 @@ const UPDATE_USER_QUERY: &str = "
       WHERE user_id IN (SELECT id FROM updated)
         AND $9::text = 'disabled'
       RETURNING user_id
+    ), revoked_invitations AS (
+      UPDATE invitations
+      SET status = 'revoked'
+      WHERE created_by IN (SELECT id FROM updated)
+        AND status = 'pending'
+        AND ($8::text <> 'admin' OR $9::text <> 'active')
+      RETURNING id
     )
     SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
            EXISTS (SELECT 1 FROM target) AS target_exists,
@@ -276,6 +300,12 @@ const DELETE_USER_QUERY: &str = "
       DELETE FROM sessions
       WHERE user_id IN (SELECT id FROM updated)
       RETURNING user_id
+    ), revoked_invitations AS (
+      UPDATE invitations
+      SET status = 'revoked'
+      WHERE created_by IN (SELECT id FROM updated)
+        AND status = 'pending'
+      RETURNING id
     ), queued AS (
       INSERT INTO user_deletion_jobs (
         user_id, phase, available_at, locked_until, last_error, updated_at
@@ -763,12 +793,14 @@ pub async fn rotate_invitation(
     path: web::Path<String>,
     form: web::Form<CsrfForm>,
 ) -> Result<HttpResponse> {
-    require_admin(&state, &request).await?;
+    let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
     let invitation_id = path.into_inner();
     expire_invitations_for_id(&state, &invitation_id).await?;
     let token = create_token()?;
     let expires_after_days = INVITATION_LIFETIME_DAYS;
+    // The new link comes from the admin who asked for it, and stays valid as long
+    // as that one is an admin.
     let updated = state
         .db
         .execute(
@@ -776,6 +808,7 @@ pub async fn rotate_invitation(
                 UPDATE invitations AS target
                 SET token_hash = encode(digest($1::text, 'sha256'), 'hex'),
                     status = 'pending',
+                    created_by = $4,
                     expires_at = now() + ($2::bigint * interval '1 day'),
                     accepted_at = NULL
                 WHERE target.id = $3
@@ -789,7 +822,12 @@ pub async fn rotate_invitation(
                       AND existing.expires_at > now()
                   )
             ",
-            &[&token, &expires_after_days, &invitation_id],
+            &[
+                &token,
+                &expires_after_days,
+                &invitation_id,
+                &current_user.id,
+            ],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -1326,6 +1364,25 @@ mod tests {
             assert_eq!(query.matches("UPDATE users").count(), 1);
             assert!(query.contains("RETURNING users.id"));
         }
+        for (query, condition) in [
+            (UPDATE_USER_ROLE_QUERY, "AND $6::text <> 'admin'"),
+            (UPDATE_USER_STATUS_QUERY, "AND $6::text = 'disabled'"),
+            (
+                UPDATE_USER_QUERY,
+                "AND ($8::text <> 'admin' OR $9::text <> 'active')",
+            ),
+            (DELETE_USER_QUERY, ""),
+        ] {
+            let revocation = query
+                .split_once("revoked_invitations AS (")
+                .and_then(|(_, tail)| tail.split_once("RETURNING id"))
+                .expect("removing an admin must revoke their invitations")
+                .0;
+            assert!(revocation.contains("SET status = 'revoked'"));
+            assert!(revocation.contains("created_by IN (SELECT id FROM updated)"));
+            assert!(revocation.contains("status = 'pending'"));
+            assert!(revocation.contains(condition));
+        }
 
         assert!(UPDATE_USER_QUERY.contains("username_in_use"));
         assert!(DELETE_USER_QUERY.contains("DELETE FROM sessions"));
@@ -1767,5 +1824,127 @@ mod tests {
             .rollback()
             .await
             .expect("admin mutation fixtures should roll back");
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn removing_an_admin_revokes_exactly_their_pending_invitations() {
+        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is required");
+        let (mut client, connection) =
+            tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
+                .await
+                .expect("connect to PostgreSQL");
+        actix_web::rt::spawn(async move {
+            connection
+                .await
+                .expect("PostgreSQL connection stays healthy");
+        });
+
+        const ACTOR: &str = "usr_removal_actor";
+        const TARGET: &str = "usr_removal_target";
+        async fn pending(transaction: &tokio_postgres::Transaction<'_>) -> (i64, i64, i64) {
+            let row = transaction
+                .query_one(
+                    "SELECT
+                       (SELECT count(*) FROM invitations
+                        WHERE created_by = $1 AND status = 'pending') AS actor,
+                       (SELECT count(*) FROM invitations
+                        WHERE created_by = $2 AND status = 'pending') AS target,
+                       (SELECT pending_invitations FROM admin_directory_counters) AS counter",
+                    &[&ACTOR, &TARGET],
+                )
+                .await
+                .expect("pending invitations should count");
+            (row.get("actor"), row.get("target"), row.get("counter"))
+        }
+
+        let username = "removal_target";
+        let no_display_name: Option<&str> = None;
+        let lock = ADMIN_USER_MUTATION_LOCK_ID;
+        let session = "ses_removal_actor";
+        let csrf = "csrf-removal-actor";
+        let role = |role: &'static str| (UPDATE_USER_ROLE_QUERY, vec![role]);
+        let status = |status: &'static str| (UPDATE_USER_STATUS_QUERY, vec![status]);
+        let edit =
+            |role: &'static str, status: &'static str| (UPDATE_USER_QUERY, vec![role, status]);
+        for ((query, values), keeps_invitations) in [
+            (role("admin"), true),
+            (role("user"), false),
+            (status("active"), true),
+            (status("disabled"), false),
+            (edit("admin", "active"), true),
+            (edit("user", "active"), false),
+            (edit("admin", "disabled"), false),
+            ((DELETE_USER_QUERY, vec![]), false),
+        ] {
+            let transaction = client
+                .transaction()
+                .await
+                .expect("test transaction should start");
+            transaction
+                .batch_execute(
+                    "INSERT INTO users (id, username, password_hash, role, status) VALUES
+                       ('usr_removal_actor', 'removal_actor', 'not-a-login-hash', 'admin', 'active'),
+                       ('usr_removal_target', 'removal_target', 'not-a-login-hash', 'admin', 'active');
+                     INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                     VALUES (
+                       'ses_removal_actor', 'usr_removal_actor',
+                       decode(repeat('d4', 32), 'hex'), 'csrf-removal-actor',
+                       now() + interval '1 hour'
+                     );
+                     INSERT INTO invitations (
+                       id, invited_username, role, token_hash, created_by, expires_at, status
+                     )
+                     SELECT 'inv_removal_' || creator || number, 'removal_guest_' || creator || number,
+                            'admin', md5(creator || number), 'usr_removal_' || creator,
+                            now() + interval '1 day',
+                            CASE number WHEN 3 THEN 'accepted' ELSE 'pending' END
+                     FROM unnest(ARRAY['actor', 'target']) AS creator,
+                          generate_series(1, 3) AS number;",
+                )
+                .await
+                .expect("invitation fixtures should insert");
+            let before = pending(&transaction).await;
+            assert_eq!((before.0, before.1), (2, 2));
+
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                vec![&lock, &session, &csrf, &ACTOR, &TARGET];
+            if query == UPDATE_USER_QUERY {
+                params.push(&username);
+                params.push(&no_display_name);
+            }
+            params.extend(
+                values
+                    .iter()
+                    .map(|value| value as &(dyn tokio_postgres::types::ToSql + Sync)),
+            );
+            let outcome = transaction
+                .query_one(query, &params)
+                .await
+                .map(admin_mutation_outcome)
+                .expect("admin mutation should execute");
+            assert!(outcome.authorized && outcome.updated);
+
+            let revoked = if keeps_invitations { 0 } else { 2 };
+            assert_eq!(
+                pending(&transaction).await,
+                (2, 2 - revoked, before.2 - revoked),
+                "{values:?}"
+            );
+            let accepted: i64 = transaction
+                .query_one(
+                    "SELECT count(*) FROM invitations
+                     WHERE created_by = $1 AND status = 'accepted'",
+                    &[&TARGET],
+                )
+                .await
+                .expect("accepted invitations should count")
+                .get(0);
+            assert_eq!(accepted, 1, "accepted invitations are history");
+            transaction
+                .rollback()
+                .await
+                .expect("invitation fixtures should roll back");
+        }
     }
 }

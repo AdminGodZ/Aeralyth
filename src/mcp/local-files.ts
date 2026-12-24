@@ -4,6 +4,8 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
+import { printablePath } from "@/mcp/printable";
+
 const MIME_TYPES: Record<string, string> = {
   avif: "image/avif",
   bmp: "image/bmp",
@@ -172,7 +174,7 @@ export async function writeStreamAtomically(
   await mkdir(path.dirname(destination), { recursive: true });
   if (!overwrite && (await pathKind(destination)) !== null) {
     throw new Error(
-      `${destination} already exists. Pass overwrite to replace it.`,
+      `${printablePath(destination, path.sep)} already exists. Pass overwrite to replace it.`,
     );
   }
   const temporary = path.join(
@@ -186,7 +188,7 @@ export async function writeStreamAtomically(
     );
     if (!overwrite && (await pathKind(destination)) !== null) {
       throw new Error(
-        `${destination} appeared while downloading. Pass overwrite to replace it.`,
+        `${printablePath(destination, path.sep)} appeared while downloading. Pass overwrite to replace it.`,
       );
     }
     await rename(temporary, destination);

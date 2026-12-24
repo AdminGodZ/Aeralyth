@@ -64,6 +64,9 @@ pub struct Config {
     pub storage_path: String,
     pub storage_backend: String,
     pub storage_quota_bytes: u64,
+    /// What one account's folders, record versions and shares may take in the
+    /// database, where the storage quota does not count.
+    pub metadata_quota_bytes: u64,
     pub storage_presign_seconds: u64,
     pub storage_multipart_threshold_bytes: u64,
     pub storage_multipart_part_bytes: u64,
@@ -354,6 +357,12 @@ impl Config {
                 "AERALYTH_STORAGE_QUOTA_BYTES",
                 10 * 1024 * 1024 * 1024,
                 1024 * 1024,
+                u64::MAX,
+            ),
+            metadata_quota_bytes: env_u64(
+                "AERALYTH_METADATA_QUOTA_BYTES",
+                2 * 1024 * 1024 * 1024,
+                16 * 1024 * 1024,
                 u64::MAX,
             ),
             storage_presign_seconds,

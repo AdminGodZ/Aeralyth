@@ -28,7 +28,6 @@ import { pathToFileURL } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { ONE_PASSWORD_AUTH_VERSION } from "@/features/auth/account-password";
 import { getAccountAuthInfo, loginAccount } from "@/features/auth/auth-api";
 import { toBase64Url } from "@/features/vault/protocol";
 import {
@@ -136,10 +135,15 @@ class McpClient {
   }
 }
 
+/**
+ * Signs in with the derived credential. The account the API seeds still has
+ * the older sign-in, which the API does not say, so that one names it here.
+ */
 async function signIn(
   client: VaultCryptoClient,
   username: string,
   password: string,
+  olderSignIn = false,
 ) {
   const info = await getAccountAuthInfo(username);
   const credential = await client.deriveAuthCredential(
@@ -149,9 +153,7 @@ async function signIn(
   );
   const login = await loginAccount({
     username,
-    ...(info.authVersion === ONE_PASSWORD_AUTH_VERSION
-      ? { credential }
-      : { legacyPassword: password }),
+    ...(olderSignIn ? { legacyPassword: password } : { credential }),
     remember: false,
   });
   return { login, credential };
@@ -174,7 +176,9 @@ async function createAccount(
   account: { username: string; password: string; role: "admin" | "user" },
 ) {
   api.clearCookies();
-  const admin = await signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD);
+  const admin = await signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD).catch(() =>
+    signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD, true),
+  );
   const salt = toBase64Url(new Uint8Array(randomBytes(16)));
   const created = await fetch("/api/admin/users/one-password", {
     method: "POST",
@@ -324,6 +328,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       "revoke_share_link",
       "search",
       "set_favorite",
+      "set_trash_retention",
       "share_with_user",
       "storage_usage",
       "unshare",
@@ -363,7 +368,9 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       const notes = await mcp.text("read_file", {
         path: "/Projects/Alpha/notes.md",
       });
-      expect(notes).toContain("# Grüße\nSecond version\n");
+      expect(notes).toMatch(
+        /\n--- begin file content (\w{12}) ---\n# Grüße\nSecond version\n\n--- end file content \1 ---$/u,
+      );
       expect(notes).toContain("text/markdown");
 
       await mcp.text("write_file", {
@@ -558,7 +565,9 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       await mcp.text("delete_permanently", { path: "/Legacy" });
 
       const grep = await mcp.text("grep", { pattern: "shipped" });
-      expect(grep).toContain("/Docs/plan.md:2: DONE: shipped");
+      expect(grep).toMatch(
+        /\n--- begin matching lines (\w{12}) ---\n\/Docs\/plan\.md:2: DONE: shipped\n--- end matching lines \1 ---\n/u,
+      );
       expect(
         await mcp.text("grep", {
           pattern: "^todo",
@@ -624,47 +633,67 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         "has no share links",
       );
 
-      const unconfirmed = await mcp.failure("share_with_user", {
-        path: "/Docs",
-        username: peerUsername,
-      });
-      const fingerprint = unconfirmed.match(/fingerprint is ([^.]+)\./)?.[1];
-      expect(fingerprint, unconfirmed).toBeTruthy();
-      expect(
-        await mcp.failure("share_with_user", {
-          path: "/Docs",
-          username: peerUsername,
-          fingerprint: "AAAA",
-        }),
-      ).toMatch(/does not match/);
-      expect(
-        await mcp.text("share_with_user", {
-          path: "/Docs",
-          username: peerUsername,
-          fingerprint,
-        }),
-      ).toMatch(new RegExp(`^Shared /Docs with ${peerUsername}`));
-      expect(await mcp.text("list_shares", { path: "/Docs" })).toContain(
-        `- ${peerUsername}`,
-      );
-
       const peer = await startServer(peerUsername, peerPassword);
       peerChild = peer.child;
       try {
+        const fingerprint = (await peer.mcp.text("account_info")).match(
+          /^Key fingerprint: ([A-Za-z0-9_-]{43})$/mu,
+        )?.[1];
+        expect(fingerprint).toBeTruthy();
+        const unconfirmed = await mcp.failure("share_with_user", {
+          path: "/Docs",
+          username: peerUsername,
+        });
+        expect(unconfirmed).toContain("is not confirmed by this vault yet");
+        const mismatch = await mcp.failure("share_with_user", {
+          path: "/Docs",
+          username: peerUsername,
+          fingerprint: "AAAA",
+        });
+        expect(mismatch).toMatch(/does not match/);
+        for (const message of [unconfirmed, mismatch]) {
+          expect(message.replace(/\s/g, "")).not.toContain(fingerprint);
+        }
+        expect(
+          await mcp.text("share_with_user", {
+            path: "/Docs",
+            username: peerUsername,
+            fingerprint: fingerprint?.match(/.{1,4}/g)?.join(" "),
+          }),
+        ).toMatch(new RegExp(`^Shared /Docs with ${peerUsername}`));
+        expect(await mcp.text("list_shares", { path: "/Docs" })).toContain(
+          `- ${peerUsername}`,
+        );
+        expect(
+          await mcp.text("share_with_user", {
+            path: "/Docs",
+            username: peerUsername,
+            fingerprint,
+          }),
+        ).toContain("already shared");
+
         const shared = await peer.mcp.text("list_folder", { view: "shared" });
-        expect(shared).toContain("Docs/");
-        const peerFingerprint = await peer.mcp.text("account_info");
-        expect(peerFingerprint.replace(/\s/g, "")).toContain(
-          (fingerprint as string).replace(/\s/g, ""),
+        expect(shared).toMatch(
+          new RegExp(`^Docs/ .*, owner ${username}\\)$`, "mu"),
         );
         const docsId = idIn(shared, "Docs/");
         const inside = await peer.mcp.text("list_folder", {
           id: docsId,
           view: "shared",
         });
+        const planId = idIn(inside, "plan.md");
+        const read = await peer.mcp.text("read_file", { id: planId });
+        expect(read).toContain("DONE: shipped");
+        expect(read.split("\n")[0]).toContain(`, owner ${username})`);
         expect(
-          await peer.mcp.text("read_file", { id: idIn(inside, "plan.md") }),
-        ).toContain("DONE: shipped");
+          await peer.mcp.text("grep", { id: planId, pattern: "shipped" }),
+        ).toContain(`The file belongs to ${username}.`);
+        expect(await peer.mcp.text("file_info", { id: docsId })).toContain(
+          `Owner: ${username}`,
+        );
+        expect(
+          await peer.mcp.failure("delete_permanently", { id: docsId }),
+        ).toContain("“Docs” is not in the trash");
       } finally {
         peer.child.stdin?.end();
         peer.child.kill();
@@ -684,9 +713,34 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         }),
       ).toMatch(/^Moved 2 of 2 item\(s\) to the trash/);
       const trash = await mcp.text("list_folder", { view: "trash" });
+      const docsId = idIn(await mcp.text("list_folder"), "Docs/");
+      expect(await mcp.failure("delete_permanently", { id: docsId })).toContain(
+        "“Docs” is not in the trash, so it was not deleted.",
+      );
+      expect(await mcp.text("list_folder", { path: "/Docs" })).toContain(
+        "plan.md",
+      );
+      const backupId = idIn(trash, "Backup/");
       expect(
-        await mcp.text("delete_permanently", { ids: [idIn(trash, "Backup/")] }),
-      ).toMatch(/^Permanently deleted 1 of 1/);
+        await mcp.text("delete_permanently", { ids: [backupId, "fil_none"] }),
+      ).toMatch(
+        new RegExp(
+          `^Permanently deleted 1 of 2 item\\(s\\)\\.\n- Backup \\(id ${backupId}\\)\n1 could not be handled:\n- fil_none: `,
+          "u",
+        ),
+      );
+
+      // An item inside a trashed folder is not listed, but still has a name.
+      await mcp.text("write_file", {
+        path: "/Box/Inner/deep.txt",
+        content: "deep",
+      });
+      const inner = await mcp.text("list_folder", { path: "/Box/Inner" });
+      const deepId = idIn(inner, "deep.txt");
+      await mcp.text("move_to_trash", { path: "/Box" });
+      expect(await mcp.text("delete_permanently", { id: deepId })).toBe(
+        `Permanently deleted 1 of 1 item(s).\n- deep.txt (id ${deepId})`,
+      );
       expect(await mcp.text("empty_trash")).toMatch(
         /^Permanently deleted [1-9][0-9]* item\(s\)/,
       );
@@ -700,10 +754,13 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       expect(changes).not.toBe(`Nothing changed.\nCursor: ${cursor}`);
 
       expect(await mcp.text("storage_usage")).toMatch(/^Used .* free\./);
-      await mcp.text("update_profile", {
-        display_name: "Agent Smith",
-        trash_retention_minutes: 60,
-      });
+      await mcp.text("update_profile", { display_name: "Agent Smith" });
+      expect(
+        await mcp.failure("update_profile", { trash_retention_minutes: 60 }),
+      ).toContain("set_trash_retention");
+      expect(await mcp.text("set_trash_retention", { minutes: 60 })).toMatch(
+        /^The trash now keeps items for 1 hour\(s\)\./,
+      );
       const account = await mcp.text("account_info");
       expect(account).toContain(`as ${username} (Agent Smith), admin, active.`);
       expect(account).toContain("Trash keeps items for 1 hour(s).");
@@ -916,6 +973,15 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       expect(await mcp.text("list_folder", { path: "/Docs" })).toContain(
         "plan.md",
       );
+      const refused = await startServer(peerUsername, `${peerPassword}x`);
+      try {
+        expect(await refused.mcp.failure("list_folder")).toMatch(
+          /The username or password was not accepted\..*older sign-in/u,
+        );
+      } finally {
+        refused.child.stdin?.end();
+        refused.child.kill();
+      }
       const restarted = await startServer(username, newPassword);
       try {
         expect(

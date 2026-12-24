@@ -82,8 +82,8 @@ export async function moveVaultNode(
         await openNode(parentId, undefined, signal);
       }
     }
-    signal?.throwIfAborted();
     try {
+      signal?.throwIfAborted();
       const published = await publishVaultMove(
         csrfToken,
         nodeId,
@@ -100,6 +100,9 @@ export async function moveVaultNode(
       }
       return { published, manifest: moved.manifest };
     } catch (failure) {
+      await client
+        .forgetMove(nodeId, moved.recordVersion)
+        .catch(() => undefined);
       if (attempt === 0 && isStaleHead(failure)) continue;
       throw moveFailure(failure);
     }

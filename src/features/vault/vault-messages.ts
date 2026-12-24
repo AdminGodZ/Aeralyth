@@ -1,4 +1,5 @@
 import type {
+  VaultAccess,
   VaultActiveShareContext,
   VaultDownloadPlan,
   VaultEntryType,
@@ -7,11 +8,11 @@ import type {
   VaultMetadataReference,
   VaultNodeRecord,
   VaultPasswordRewrapPayload,
-  VaultPublicIdentity,
   VaultRewrapPayload,
   VaultSetupPayload,
   VaultShareNodeSnapshot,
   VaultSharePreparationPlan,
+  VaultShareRecipient,
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
 
@@ -135,6 +136,12 @@ export type VaultWorkerRequest =
     }
   | {
       id: number;
+      type: "forgetMove";
+      nodeId: string;
+      recordVersion: number;
+    }
+  | {
+      id: number;
       type: "clearShareContextCache";
       cacheKey: string;
     }
@@ -181,6 +188,20 @@ export type VaultWorkerRequest =
       id: number;
       type: "revealShareLinkKey";
       input: VaultShareLinkRevealInput;
+    }
+  | {
+      id: number;
+      type: "bindShareKey";
+      input: VaultShareKeyBindingInput;
+    }
+  | {
+      id: number;
+      type: "ownKeyFingerprint";
+    }
+  | {
+      id: number;
+      type: "acceptContact";
+      contact: VaultShareRecipient;
     }
   | {
       id: number;
@@ -276,6 +297,7 @@ export type VaultMetadataOpenResult =
       status: "ready";
       nodeId: string;
       recordHash: string;
+      access: VaultAccess;
       manifest: VaultManifest;
     }
   | {
@@ -343,7 +365,7 @@ export type VaultShareMaterialInput = {
   shareId: string;
   rootNodeId: string;
   senderId: string;
-  recipient: VaultPublicIdentity;
+  recipient: VaultShareRecipient;
   nodes: VaultShareNodeSnapshot[];
   plans: VaultSharePreparationPlan[];
 };
@@ -355,11 +377,7 @@ export type VaultShareRotationInput = {
   epoch: number;
   recordVersion: number;
   previousRecordHash: string;
-  recipients: Array<{
-    userId: string;
-    keyVersion: number;
-    x25519PublicKey: string;
-  }>;
+  recipients: VaultShareRecipient[];
   nodes: VaultShareNodeSnapshot[];
   plans: VaultSharePreparationPlan[];
 };
@@ -367,7 +385,7 @@ export type VaultShareRotationInput = {
 export type VaultShareMaterialResult = {
   wrappers: Uint8Array[];
   envelopes: Array<{ canonicalCbor: Uint8Array; signature: Uint8Array }>;
-  ownerEpochKey: { wrapperId: Uint8Array; ciphertext: Uint8Array };
+  ownerEpochKey: VaultShareOwnerKey;
 };
 
 export type VaultShareLinkMaterialInput = {
@@ -384,10 +402,27 @@ export type VaultShareLinkMaterialResult = VaultShareMaterialResult & {
   accessHash: Uint8Array;
 };
 
+/** The owner's copy of a share key as stored, encrypted under the root key. */
+export type VaultShareOwnerKey = {
+  wrapperId: Uint8Array;
+  ciphertext: Uint8Array;
+};
+
+/**
+ * An owner key made before these records named the shared item, together with
+ * the evidence that the key already opens that item: a wrapper made for the
+ * item under the share key, and the item's own record of the same version.
+ */
+export type VaultShareKeyBindingInput = VaultActiveShareContext & {
+  rootPlan: VaultMetadataPlan;
+  rootWrapper: string;
+};
+
 /** The owner's root-key copy of a link's share-epoch key. */
 export type VaultShareLinkRevealInput = {
   shareId: string;
   epoch: number;
+  rootNodeId: string;
   wrapperId: string;
   ciphertext: string;
 };
@@ -428,6 +463,7 @@ export type VaultWorkerResult =
   | { type: "createShareDirectory"; result: VaultShareDirectoryResult }
   | { type: "renameNode"; result: VaultRenameResult }
   | { type: "moveNode"; result: VaultRenameResult }
+  | { type: "forgetMove" }
   | { type: "clearShareContextCache" }
   | { type: "startDecryption"; result: VaultDecryptionStart }
   | { type: "decryptChunk"; result: VaultDecryptedChunk }
@@ -437,6 +473,9 @@ export type VaultWorkerResult =
   | { type: "rotateShareMaterial"; result: VaultShareMaterialResult }
   | { type: "createShareLinkMaterial"; result: VaultShareLinkMaterialResult }
   | { type: "revealShareLinkKey"; result: { linkKey: Uint8Array } }
+  | { type: "bindShareKey"; result: VaultShareOwnerKey }
+  | { type: "ownKeyFingerprint"; fingerprint: string }
+  | { type: "acceptContact"; signature: string }
   | { type: "openLinkSession" };
 
 export type VaultWorkerResponse =

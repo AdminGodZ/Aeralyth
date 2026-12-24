@@ -200,6 +200,7 @@ function resolverWithCachedFolder(name: string): VaultMetadataResolver {
   const resolver = new VaultMetadataResolver();
   resolver.remember({
     status: "ready",
+    access: "owned",
     nodeId: encryptedFolder.id,
     recordHash: encryptedFolder.vaultRecordHash ?? "",
     manifest,

@@ -12,6 +12,7 @@ use crate::auth::{
     parse_json_body, require_header_csrf, require_principal, session_principal, sha256_hex,
 };
 use crate::db::query_opt_cached;
+use crate::routes::auth::anonymous_client;
 use crate::routes::local_file_stream::local_file_stream;
 use crate::routes::pagination::{decode_cursor, encode_cursor, row_limit};
 use crate::routes::tree_jobs::{self, Action, MutationResult};
@@ -718,8 +719,8 @@ pub async fn access(
 ) -> Result<HttpResponse> {
     let token = path.into_inner();
     validate_token(&token)?;
-    let admission_key = sha256_hex(&token);
-    let _recursive_permit = state.acquire_interactive_operation(&admission_key).await?;
+    let client = anonymous_client(&request);
+    let _link_permit = state.acquire_link_operation(&client).await?;
     let requested_folder_id = query
         .folder
         .as_deref()
@@ -775,20 +776,19 @@ pub async fn download(
 ) -> Result<HttpResponse> {
     let (token, file_id) = path.into_inner();
     validate_token(&token)?;
-    let admission_key = sha256_hex(&token);
-    let _recursive_permit = state.acquire_interactive_operation(&admission_key).await?;
+    let client = anonymous_client(&request);
+    let link_permit = state.acquire_link_operation(&client).await?;
     let context = get_share_download_context(&state, &token, &file_id).await?;
     authorize_share_recipient(&state, &request, &context.grant).await?;
     let Some(file) = context.file.filter(|_| context.node_authorized) else {
         return Ok(HttpResponse::NotFound().finish());
     };
-    drop(_recursive_permit);
     state.db.release_request_connection().await;
 
     if let Some(download_url) = state
         .url_signing
         .run(
-            &file.owner_id,
+            &client,
             state
                 .storage
                 .download_url(&file.storage_name, &file.original_name),
@@ -800,6 +800,7 @@ pub async fn download(
             .insert_header((LOCATION, download_url))
             .finish());
     }
+    drop(link_permit);
 
     let file_path = state
         .storage
@@ -839,6 +840,9 @@ pub async fn remove_entry(
 ) -> Result<HttpResponse> {
     let (token, file_id) = path.into_inner();
     require_matching_mutation_header(&request, &token)?;
+    let _link_permit = state
+        .acquire_link_operation(&anonymous_client(&request))
+        .await?;
     let grant = resolve_grant(&state, &request, &token).await?;
     if grant.permission != "editor" {
         return Err(error::ErrorForbidden("editor permission required"));
@@ -848,7 +852,6 @@ pub async fn remove_entry(
             "the share root cannot be removed through its link",
         ));
     }
-    let _recursive_permit = state.acquire_recursive_operation(&grant.owner_id).await?;
     require_shared_node(&state, &grant, &file_id, None).await?;
     match tree_jobs::mutate(
         &state.db,
@@ -888,6 +891,9 @@ pub(crate) async fn editor_grant_from_header(
     else {
         return Ok(None);
     };
+    let _link_permit = state
+        .acquire_link_operation(&anonymous_client(request))
+        .await?;
     let grant = resolve_grant(state, request, token).await?;
     if grant.permission != "editor" {
         return Err(error::ErrorForbidden("editor permission required"));
@@ -1356,7 +1362,7 @@ mod tests {
         assert!(!access.contains("resolve_grant("));
         assert!(!access.contains("require_shared_node("));
         let admission = access
-            .find("acquire_interactive_operation")
+            .find("acquire_link_operation")
             .expect("share access admission should be present");
         let recursive_query = access
             .find("get_share_access_context(")
@@ -1380,7 +1386,7 @@ mod tests {
         assert!(!download.contains("require_shared_node("));
         assert!(!download.contains("query_opt("));
         let admission = download
-            .find("acquire_interactive_operation")
+            .find("acquire_link_operation")
             .expect("share download admission should be present");
         let recursive_query = download
             .find("get_share_download_context(")
@@ -1398,12 +1404,14 @@ mod tests {
             .expect("share removal source should remain inspectable");
 
         let admission = remove
-            .find("acquire_recursive_operation")
+            .find("acquire_link_operation")
             .expect("share removal admission should be present");
-        let recursive_query = remove
-            .find("require_shared_node(")
-            .expect("share removal authorization should be present");
-        assert!(admission < recursive_query);
+        for authorization in ["resolve_grant(", "require_shared_node("] {
+            let query = remove
+                .find(authorization)
+                .expect("share removal authorization should be present");
+            assert!(admission < query);
+        }
         assert!(remove.contains("tree_jobs::mutate("));
     }
 

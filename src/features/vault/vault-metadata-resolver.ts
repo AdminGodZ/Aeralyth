@@ -5,7 +5,7 @@ import type {
   VaultMetadataPlan,
   VaultMetadataReference,
 } from "@/features/vault/protocol";
-import { toBase64Url } from "@/features/vault/protocol";
+import { planAccess, toBase64Url } from "@/features/vault/protocol";
 import {
   getVaultFolderMetadataReferences,
   getVaultMetadataPlans,
@@ -674,15 +674,23 @@ export class VaultMetadataResolver {
         let continuation: number | undefined;
         let snapshot: string | undefined;
         do {
-          const response = await getVaultMetadataPlans(
-            csrfToken,
-            nodeIds,
-            continuation,
-            controller.signal,
-            undefined,
-            snapshot,
-          );
+          let response: Awaited<ReturnType<typeof getVaultMetadataPlans>>;
           requestCount += 1;
+          try {
+            response = await getVaultMetadataPlans(
+              csrfToken,
+              nodeIds,
+              continuation,
+              controller.signal,
+              undefined,
+              snapshot,
+            );
+          } catch (failure) {
+            // None of these nodes can be read right now. The others of the
+            // listing may belong to someone else and still open.
+            if (snapshot === undefined && hasNoReadableNode(failure)) break;
+            throw failure;
+          }
           plans.push(...response.plans);
           if (
             response.continuation !== undefined &&
@@ -839,6 +847,19 @@ export class VaultMetadataResolver {
   }
 }
 
+/**
+ * Whether the API refused a request because it has a plan for none of its
+ * nodes: they are gone or no longer shared (404), or their owner's client has
+ * not finished sharing them (409).
+ */
+function hasNoReadableNode(failure: unknown): boolean {
+  return (
+    failure instanceof Error &&
+    "status" in failure &&
+    (failure.status === 404 || failure.status === 409)
+  );
+}
+
 function replaceMetadataResults(
   results: VaultMetadataOpenResult[],
   replacements: VaultMetadataOpenResult[],
@@ -893,7 +914,10 @@ function cachedMetadataMatchesReference(
   cached: VaultCachedMetadataResult,
   reference: VaultMetadataReference,
 ): boolean {
-  return toBase64Url(cached.manifest.generationId) === reference.generationId;
+  return (
+    cached.access === reference.access &&
+    toBase64Url(cached.manifest.generationId) === reference.generationId
+  );
 }
 
 function revisionKey(nodeId: string, recordHash: string): string {
@@ -913,6 +937,7 @@ function metadataPlanMatchesReference(
 ): boolean {
   return (
     plan.nodeId === reference.nodeId &&
+    planAccess(plan) === reference.access &&
     plan.recordVersion === reference.recordVersion &&
     plan.recordHash === reference.recordHash &&
     plan.generationId === reference.generationId
@@ -929,6 +954,7 @@ function sameMetadataReferences(
       const candidate = left[index];
       return (
         candidate?.nodeId === reference.nodeId &&
+        candidate.access === reference.access &&
         candidate.parentId === reference.parentId &&
         candidate.recordVersion === reference.recordVersion &&
         candidate.recordHash === reference.recordHash &&

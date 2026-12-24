@@ -40,6 +40,13 @@ describe("security header proxy matcher", () => {
 });
 
 describe("content security policy", () => {
+  it("lets previews load pictures from blob and data addresses", () => {
+    const response = proxy(new NextRequest("https://cloud.example/files"));
+    const policy = response.headers.get("Content-Security-Policy");
+    expect(policy).toContain("img-src 'self' blob: data:;");
+    expect(policy).toContain("media-src 'self' blob:;");
+  });
+
   it("frames only this site and decrypted blobs, and lets no site frame a page", () => {
     const response = proxy(new NextRequest("https://cloud.example/files"));
     const policy = response.headers.get("Content-Security-Policy");

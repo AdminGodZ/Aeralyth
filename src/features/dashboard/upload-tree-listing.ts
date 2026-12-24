@@ -5,9 +5,10 @@ import {
   waitForUploadRetry,
 } from "@/features/uploads/upload-retry";
 import { mapWithConcurrency } from "@/features/vault/bounded-async";
-import type {
-  VaultMetadataPlan,
-  VaultMetadataReference,
+import {
+  assertPlanAccess,
+  type VaultMetadataPlan,
+  type VaultMetadataReference,
 } from "@/features/vault/protocol";
 import { getVaultDownloadPlan } from "@/features/vault/vault-api";
 import type { VaultCryptoClient } from "@/features/vault/vault-client";
@@ -128,6 +129,7 @@ export async function loadUploadTreeChildren(
         throw new Error("Unlock the vault before checking existing files.");
       }
       const plan = await getVaultDownloadPlan(entry.id, signal);
+      assertPlanAccess(plan, "owned");
       const opened = await client.openPlan(plan);
       if (opened.manifest.entryType !== entry.entryType) {
         throw new Error("An encrypted file record has an invalid type.");
@@ -187,6 +189,7 @@ function metadataReference(
   }
   return {
     nodeId: entry.id,
+    access: "owned",
     parentId: entry.parentId,
     recordVersion: entry.vaultRecordVersion,
     recordHash: entry.vaultRecordHash,

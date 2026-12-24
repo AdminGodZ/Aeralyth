@@ -3,8 +3,8 @@ import type { CurrentUser } from "@/lib/api";
 
 export const INVALID_CREDENTIALS_MESSAGE = "Invalid username or password.";
 
+/** What deriving a credential needs. Nothing else in the answer is used. */
 export type AccountAuthInfo = {
-  authVersion: number;
   salt: string;
 };
 
@@ -34,6 +34,7 @@ export async function loginAccount(
   input: {
     username: string;
     credential?: string;
+    /** Only for a sign-in the visitor confirmed; see signInWithOlderAccount. */
     legacyPassword?: string;
     remember: boolean;
     next?: string;

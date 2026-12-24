@@ -4,7 +4,7 @@ import { ArrowRight, KeyRound, LoaderCircle } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { randomBytes, toBase64Url } from "@/features/vault/protocol";
@@ -89,7 +89,7 @@ export function OnePasswordInvitationForm({
   }
 
   return (
-    <form className="space-y-5" onSubmit={submit}>
+    <form method="post" className="space-y-5" onSubmit={submit}>
       {error ? (
         <Alert variant="destructive">
           <AlertTitle>Account setup failed</AlertTitle>
@@ -135,14 +135,14 @@ export function OnePasswordInvitationForm({
         This password signs you in and unlocks your encrypted files on this
         device.
       </p>
-      <Button type="submit" size="lg" className="w-full" disabled={busy}>
+      <HydratedSubmitButton size="lg" className="w-full" disabled={busy}>
         {busy ? (
           <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
         ) : (
           <ArrowRight className="size-4" aria-hidden="true" />
         )}
         {busy ? "Creating account..." : "Create account"}
-      </Button>
+      </HydratedSubmitButton>
     </form>
   );
 }

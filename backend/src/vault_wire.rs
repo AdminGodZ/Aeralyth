@@ -2,7 +2,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::e2ee::MAX_SHARE_WRAPPERS;
+use crate::e2ee::{MAX_MANIFEST_CIPHERTEXT, MAX_SHARE_WRAPPERS};
 
 const MAGIC: &[u8; 4] = b"AVLT";
 const VERSION: u8 = 1;
@@ -333,7 +333,7 @@ impl Reader {
     fn owner_epoch_key(&mut self) -> Result<OwnerEpochKey, WireError> {
         Ok(OwnerEpochKey {
             wrapper_id: self.fixed_bytes(16)?,
-            ciphertext: self.fixed_bytes(48)?,
+            ciphertext: self.bytes(49)?,
         })
     }
 
@@ -345,7 +345,7 @@ impl Reader {
             parts,
             bootstrap_cbor: self.bytes(65_536)?,
             bootstrap_signature: self.fixed_bytes(64)?,
-            encrypted_manifest: self.bytes(1_048_576)?,
+            encrypted_manifest: self.bytes(MAX_MANIFEST_CIPHERTEXT)?,
             wrappers: self.bytes_array(4_096, 65_536)?,
         })
     }
@@ -469,6 +469,26 @@ mod tests {
         let content_pointer = batch.uploads[1].content.as_ptr() as usize;
         assert!(content_pointer >= original_pointer);
         assert!(content_pointer < original_pointer + fixture.len());
+    }
+
+    #[test]
+    fn owner_epoch_keys_may_name_the_shared_item() {
+        let encode = |ciphertext: &[u8]| {
+            let mut input = header(PUBLISH_EPOCH);
+            push_bytes(&mut input, &[1; 32]);
+            push_u32(&mut input, 1);
+            push_bytes(&mut input, &[2, 3]);
+            push_u32(&mut input, 0);
+            push_bytes(&mut input, &[3; 16]);
+            push_bytes(&mut input, ciphertext);
+            Bytes::from(input)
+        };
+        for length in [48, 49] {
+            let ciphertext = vec![4; length];
+            let decoded = decode_publish_epoch(encode(&ciphertext)).unwrap();
+            assert_eq!(decoded.owner_epoch_key.ciphertext, ciphertext);
+        }
+        assert!(decode_publish_epoch(encode(&[4; 50])).is_err());
     }
 
     #[test]

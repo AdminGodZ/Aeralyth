@@ -16,6 +16,10 @@ pub const SESSION_COOKIE: &str = "aeralyth_session";
 /// only from this exact host over HTTPS, so a site elsewhere under the same
 /// parent domain cannot plant a session of its own in a visitor's browser.
 pub const HOST_SESSION_COOKIE: &str = "__Host-aeralyth_session";
+/// Shows that this browser signed in to an account before. It grants nothing
+/// but sign-in attempts of its own.
+pub const DEVICE_COOKIE: &str = "aeralyth_device";
+pub const HOST_DEVICE_COOKIE: &str = "__Host-aeralyth_device";
 pub const CSRF_FIELD: &str = "csrf_token";
 const SESSION_PRINCIPAL_QUERY: &str = "
     SELECT sessions.id AS session_id, sessions.csrf_token,
@@ -35,6 +39,14 @@ pub fn session_cookie_name(secure: bool) -> &'static str {
         HOST_SESSION_COOKIE
     } else {
         SESSION_COOKIE
+    }
+}
+
+pub fn device_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        HOST_DEVICE_COOKIE
+    } else {
+        DEVICE_COOKIE
     }
 }
 
@@ -312,9 +324,47 @@ impl AuthUser {
     }
 }
 
+const MAX_LOGIN_NAME_BYTES: usize = 128;
+
+/// A submitted username in the one spelling that stands for its account.
+///
+/// Accounts have ASCII names, which are matched without regard to case.
+/// PostgreSQL's `lower()` would match more than that: it also turns U+212A into
+/// `k` and, in some locales, U+0130 into `i`. Every such spelling would get
+/// attempt budgets of its own, and because all of them return the salt of a real
+/// account but different synthetic ones, they would show whether it exists.
+///
+/// Reproducing the database's locale here is not possible, so a name with other
+/// characters is a name of its own. It finds an account only if that is stored
+/// in exactly this spelling, which an account from before the current rules for
+/// usernames may be. Queries therefore match a name with
+/// `lower(username) = lower($1)`, which has the index, and require the exact
+/// spelling unless both sides are ASCII.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoginName(String);
+
+impl LoginName {
+    /// `None` for a name that no account can have.
+    pub fn parse(submitted: &str) -> Option<Self> {
+        let name = submitted.trim();
+        if name.is_empty() || name.len() > MAX_LOGIN_NAME_BYTES || name.contains('\0') {
+            return None;
+        }
+        Some(Self(if name.is_ascii() {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub async fn authenticate_password(
     state: &AppState,
-    username: &str,
+    username: &LoginName,
     legacy_password: &str,
     one_password_credential: Option<&str>,
 ) -> Result<Option<AuthUser>> {
@@ -342,10 +392,14 @@ pub async fn authenticate_password(
                   EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured
                 FROM users
                 WHERE lower(username) = lower($1)
+                  AND (
+                    username = $1
+                    OR octet_length(username || $1) = char_length(username || $1)
+                  )
                   AND status = 'active'
                 LIMIT 1
             ",
-            &[&username],
+            &[&username.as_str()],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -355,38 +409,36 @@ pub async fn authenticate_password(
         let user = auth_user_from_row(row, state.config.e2ee_mode.as_str());
         (user, password_hash, auth_version)
     });
-    let candidate_secret = candidate.as_ref().and_then(|(_, _, auth_version)| {
-        if *auth_version == 1 {
-            one_password_credential
-        } else if legacy_password.is_empty() {
-            None
-        } else {
-            Some(legacy_password)
-        }
-    });
+    let stored_hash = |version: i16| {
+        candidate
+            .as_ref()
+            .filter(|(_, _, auth_version)| *auth_version == version)
+            .map(|(_, password_hash, _)| password_hash.as_str())
+    };
 
     // Bcrypt is CPU-bound. Return the scarce PostgreSQL connection before
     // waiting for the bounded blocking worker, including for invalid users.
     state.db.release_request_connection().await;
-    let verified = state
-        .passwords
-        .verify_candidate(
-            candidate_secret.unwrap_or(""),
-            candidate
-                .as_ref()
-                .filter(|(_, _, auth_version)| {
-                    (*auth_version == 1 && one_password_credential.is_some())
-                        || (*auth_version == 0 && !legacy_password.is_empty())
-                })
-                .map(|(_, password_hash, _)| password_hash.as_str()),
-        )
-        .await
-        .map_err(|password_error| match password_error {
-            crate::passwords::PasswordError::Busy => {
-                LoadShedError::too_many_requests("too many authentication requests").into()
-            }
-            _ => error::ErrorServiceUnavailable("authentication temporarily unavailable"),
-        })?;
+    let verified = match one_password_credential {
+        Some(credential) => {
+            state
+                .passwords
+                .verify_candidate(credential, stored_hash(1))
+                .await
+        }
+        None => {
+            state
+                .passwords
+                .verify_raw_password(username.as_str(), legacy_password, stored_hash(0))
+                .await
+        }
+    }
+    .map_err(|password_error| match password_error {
+        crate::passwords::PasswordError::Busy => {
+            LoadShedError::too_many_requests("too many authentication requests").into()
+        }
+        _ => error::ErrorServiceUnavailable("authentication temporarily unavailable"),
+    })?;
 
     Ok(candidate.and_then(|(user, _, _)| verified.then_some(user)))
 }
@@ -648,9 +700,9 @@ pub(crate) fn auth_user_from_row(row: tokio_postgres::Row, e2ee_mode: &str) -> A
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal, cached_or_load_principal,
-        constant_time_equal, hash_session_token, parse_json_body, read_control_chunks,
-        read_control_payload, require_principal,
+        LoginName, SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal,
+        cached_or_load_principal, constant_time_equal, hash_session_token, parse_json_body,
+        read_control_chunks, read_control_payload, require_principal,
     };
     use actix_web::{dev, http::StatusCode, test as actix_test};
     use bytes::{Bytes, BytesMut};
@@ -663,6 +715,25 @@ mod tests {
         assert!(constant_time_equal(b"csrf-token", b"csrf-token"));
         assert!(!constant_time_equal(b"csrf-token", b"csrf-tokem"));
         assert!(!constant_time_equal(b"csrf-token", b"csrf"));
+    }
+
+    #[test]
+    fn login_names_have_one_spelling_per_account() {
+        let name = |submitted: &str| LoginName::parse(submitted).map(|name| name.0);
+
+        assert_eq!(name(" Alice.B-1_ \n").as_deref(), Some("alice.b-1_"));
+        // Older accounts may break today's rules for usernames.
+        assert_eq!(name("Jo Doe").as_deref(), Some("jo doe"));
+        assert_eq!(name("a").as_deref(), Some("a"));
+        // Other characters keep their exact spelling and never fold into ASCII.
+        assert_eq!(name("J\u{f6}rg").as_deref(), Some("J\u{f6}rg"));
+        assert_eq!(name("adm\u{130}n").as_deref(), Some("adm\u{130}n"));
+        assert_eq!(name("\u{212a}im").as_deref(), Some("\u{212a}im"));
+
+        assert_eq!(name(&"a".repeat(128)), Some("a".repeat(128)));
+        for unusable in ["", " \t", "ali\0ce", &"a".repeat(129), &"\u{f6}".repeat(65)] {
+            assert_eq!(name(unusable), None, "{unusable:?}");
+        }
     }
 
     #[test]

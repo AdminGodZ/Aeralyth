@@ -22,12 +22,12 @@ use crate::config::E2eeMode;
 use crate::db::{execute_cached, query_cached, query_one_cached, query_opt_cached};
 use crate::e2ee::{
     ARGON2ID_ALGORITHM, ARGON2ID_MEMORY_BYTES, ARGON2ID_OPERATIONS, ARGON2ID_OUTPUT_BYTES,
-    CRYPTO_CHUNK_BYTES, DecodedWrapper, FORMAT_VERSION, MAX_CIPHERTEXT_BYTES, MAX_SHARE_WRAPPERS,
-    SHARE_DIRECTORY_VERSION, SHARE_ENVELOPE_VERSION, ShareEnvelopeMaterialRecord,
-    UPLOAD_PART_BYTES, WrapperSetCommitment, decode_bootstrap, decode_share_directory,
-    decode_wrapper_material, sha256, sha256_parts, uses_vault_multipart_upload,
-    verify_decoded_node_record, verify_ed25519_signature, verify_share_envelope_material,
-    verify_wrapper_set_proof, wrapper_set_commitment,
+    CRYPTO_CHUNK_BYTES, DecodedWrapper, FORMAT_VERSION, MAX_CIPHERTEXT_BYTES,
+    MAX_MANIFEST_CIPHERTEXT, MAX_SHARE_WRAPPERS, SHARE_DIRECTORY_VERSION, SHARE_ENVELOPE_VERSION,
+    ShareEnvelopeMaterialRecord, UPLOAD_PART_BYTES, WrapperSetCommitment, decode_bootstrap,
+    decode_share_directory, decode_wrapper_material, sha256, sha256_parts,
+    uses_vault_multipart_upload, verify_decoded_node_record, verify_ed25519_signature,
+    verify_share_envelope_material, verify_wrapper_set_proof, wrapper_set_commitment,
 };
 use crate::passwords::PasswordError;
 use crate::pipeline::{Outcome, Statement, pipeline, pipeline_all, statement};
@@ -47,7 +47,6 @@ use crate::vault_wire::{
 const MAX_IDENTITY_PRIVATE_CIPHERTEXT: usize = 8_192;
 const VAULT_SHARE_PAGE_SIZE: usize = 100;
 const MAX_ACCOUNT_STATE_CIPHERTEXT: usize = 16 * 1024;
-const MAX_MANIFEST_CIPHERTEXT: usize = 1024 * 1024;
 const MAX_PRESIGN_PARTS: usize = 32;
 const PRESIGN_BATCH_CONCURRENCY: usize = 4;
 const VAULT_CONTROL_JSON_LIMIT: usize = 64 * 1024;
@@ -76,12 +75,21 @@ mod links;
 mod metadata_paging;
 #[path = "vault_move.rs"]
 mod move_node;
+#[path = "vault_record_limits.rs"]
+mod record_limits;
+#[path = "vault_share_keys.rs"]
+mod share_keys;
 pub use inline_uploads::publish_inline_uploads;
 pub use links::{
     create_share_link, link_children, link_download_plan, link_root, list_share_links,
     revoke_share_link, update_share_link,
 };
 pub use move_node::move_node;
+use record_limits::{
+    confirm_metadata_allowance, confirm_new_share_allowance, metadata_usage,
+    superseded_record_prune,
+};
+pub use share_keys::{bind_share_key, unbound_share_keys};
 
 const OWNED_METADATA_PLANS_QUERY: &str = "
     WITH requested AS (
@@ -556,6 +564,7 @@ struct PublicIdentityResponse {
     ed25519_public_key: String,
     fingerprint_sha256: String,
     trust_status: String,
+    acceptance_signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -563,6 +572,8 @@ struct PublicIdentityResponse {
 pub(crate) struct TrustIdentityRequest {
     key_version: u64,
     fingerprint_sha256: String,
+    /// Missing from clients of before contacts were confirmed with a signature.
+    acceptance_signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -687,8 +698,10 @@ struct ShareSyncJobResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ShareSyncJobsResponse {
     jobs: Vec<ShareSyncJobResponse>,
+    unbound_share_keys: bool,
 }
 
 #[derive(Deserialize)]
@@ -811,9 +824,21 @@ enum MetadataPlanPurpose {
 #[derive(Serialize)]
 struct MetadataPlansResponse {
     plans: Vec<MetadataPlanResponse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unavailable: Vec<UnavailableMetadataPlan>,
     snapshot: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<usize>,
+}
+
+/// A node its page has no plan for, so that one share that cannot be read
+/// leaves the names of everything else in the listing readable. `status` is
+/// what a request for the node alone would have been answered with.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnavailableMetadataPlan {
+    node_id: String,
+    status: u16,
 }
 
 #[derive(Serialize)]
@@ -1025,6 +1050,7 @@ struct SharePreparationResponse {
 struct ActiveShareContextResponse {
     share_id: String,
     epoch: i64,
+    root_node_id: String,
     wrapper_id: String,
     ciphertext: String,
 }
@@ -1037,6 +1063,7 @@ struct EpochRecipient {
     x25519_public_key: String,
     ed25519_public_key: String,
     fingerprint_sha256: String,
+    acceptance_signature: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1071,10 +1098,17 @@ struct ShareEnvelopeMaterial {
 
 struct OwnerEpochKeyMaterial {
     wrapper_id: [u8; 16],
-    ciphertext: [u8; 48],
+    ciphertext: Bytes,
 }
 
-type EpochRecipientMaterial = (String, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+struct EpochRecipientMaterial {
+    user_id: String,
+    key_version: i64,
+    x25519_public_key: Vec<u8>,
+    ed25519_public_key: Vec<u8>,
+    fingerprint_sha256: Vec<u8>,
+    acceptance_signature: Option<Vec<u8>>,
+}
 
 #[derive(Eq, PartialEq)]
 struct EpochPublicationSnapshot {
@@ -1894,7 +1928,19 @@ pub async fn identity(
                 SELECT users.id, users.username, identity.key_version,
                        identity.x25519_public_key, identity.ed25519_public_key,
                        identity.fingerprint_sha256,
-                       COALESCE(trust.status, 'pending') AS trust_status
+                       CASE
+                         WHEN trust.status = 'accepted'
+                          AND (trust.peer_key_version <> identity.key_version
+                               OR trust.fingerprint_sha256 <> identity.fingerprint_sha256)
+                         THEN 'changed'
+                         ELSE COALESCE(trust.status, 'pending')
+                       END AS trust_status,
+                       CASE
+                         WHEN trust.status = 'accepted'
+                          AND trust.peer_key_version = identity.key_version
+                          AND trust.fingerprint_sha256 = identity.fingerprint_sha256
+                         THEN trust.acceptance_signature
+                       END AS acceptance_signature
                 FROM users
                 INNER JOIN vault_identity_keys AS identity
                   ON identity.user_id = users.id AND identity.status = 'active'
@@ -1921,6 +1967,9 @@ pub async fn identity(
         ed25519_public_key: encode_bytes(row.get::<_, Vec<u8>>("ed25519_public_key")),
         fingerprint_sha256: encode_bytes(row.get::<_, Vec<u8>>("fingerprint_sha256")),
         trust_status: row.get("trust_status"),
+        acceptance_signature: row
+            .get::<_, Option<Vec<u8>>>("acceptance_signature")
+            .map(encode_bytes),
     }))
 }
 
@@ -1938,6 +1987,11 @@ pub async fn trust_identity(
     let key_version = i64::try_from(body.key_version)
         .map_err(|_| error::ErrorBadRequest("identity key version is invalid"))?;
     let fingerprint = decode_fixed::<32>(&body.fingerprint_sha256, "identity fingerprint")?;
+    let acceptance_signature = body
+        .acceptance_signature
+        .as_deref()
+        .map(|signature| decode_fixed::<64>(signature, "contact confirmation"))
+        .transpose()?;
     let exists = state
         .db
         .query_opt(
@@ -1958,14 +2012,20 @@ pub async fn trust_identity(
         .db
         .execute(
             "
-                INSERT INTO vault_identity_trust (
+                INSERT INTO vault_identity_trust AS trust (
                   user_id, peer_user_id, peer_key_version,
-                  fingerprint_sha256, status, accepted_at
+                  fingerprint_sha256, acceptance_signature, status, accepted_at
                 )
-                VALUES ($1, $2, $3, $4, 'accepted', now())
+                VALUES ($1, $2, $3, $4, $5, 'accepted', now())
                 ON CONFLICT (user_id, peer_user_id) DO UPDATE SET
                   peer_key_version = EXCLUDED.peer_key_version,
                   fingerprint_sha256 = EXCLUDED.fingerprint_sha256,
+                  acceptance_signature = COALESCE(
+                    EXCLUDED.acceptance_signature,
+                    CASE WHEN trust.peer_key_version = EXCLUDED.peer_key_version
+                          AND trust.fingerprint_sha256 = EXCLUDED.fingerprint_sha256
+                         THEN trust.acceptance_signature END
+                  ),
                   status = 'accepted', accepted_at = now(), updated_at = now()
             ",
             &[
@@ -1973,6 +2033,9 @@ pub async fn trust_identity(
                 &peer_user_id,
                 &key_version,
                 &fingerprint.as_slice(),
+                &acceptance_signature
+                    .as_ref()
+                    .map(|signature| signature.as_slice()),
             ],
         )
         .await
@@ -2035,17 +2098,21 @@ struct StagedUpload {
     content_url: Option<UploadUrlResponse>,
 }
 
-/// A published upload keeps its generation for good, so a request that lost the
-/// race for one finds it taken.
+fn generation_taken() -> actix_web::Error {
+    error::ErrorConflict("node generation changed; regenerate the upload")
+}
+
+/// An upload keeps its generation while it is unfinished and for a day after it
+/// was published, so a request that lost the race for one finds it taken.
 fn upload_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
-    let generation_taken = failure.as_db_error().is_some_and(|failure| {
+    let taken = failure.as_db_error().is_some_and(|failure| {
         *failure.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION
             && failure.constraint().is_some_and(|constraint| {
                 constraint.starts_with("vault_uploads_owner_id_node_id_generation_")
             })
     });
-    if generation_taken {
-        error::ErrorConflict("node generation changed; regenerate the upload")
+    if taken {
+        generation_taken()
     } else {
         error::ErrorInternalServerError(failure)
     }
@@ -2220,7 +2287,8 @@ async fn stage_vault_upload(
             .bind(body.migration),
             statement(
                 "
-                    SELECT entry_type, size_bytes, e2ee_state
+                    SELECT entry_type, size_bytes, e2ee_state,
+                           current_generation_number
                     FROM visible_files AS files
                     WHERE id = $1 AND owner_id = $2 AND state = 'active'
                     FOR UPDATE
@@ -2263,6 +2331,14 @@ async fn stage_vault_upload(
             created: false,
             content_url: None,
         });
+    }
+    // Its publication would be refused, but only after the whole transfer.
+    if !body.migration
+        && existing_node
+            .and_then(|node| node.get::<_, Option<i64>>("current_generation_number"))
+            .is_some_and(|current| generation_number <= current)
+    {
+        return Err(generation_taken());
     }
     // A migration claim cleans up its own uploads, and an upload whose object
     // is being assembled is about to publish.
@@ -2944,7 +3020,7 @@ pub async fn publish_record(
         .await
         .map_err(error::ErrorInternalServerError)?;
     let recheck = SessionRecheck::new(&state, &request, &user)?;
-    let [_, session, active_identities, file, head, shares] = pipeline(
+    let [_, session, active_identities, file, head, shares, usage] = pipeline(
         &transaction,
         [
             share_topology_lock(&user.id),
@@ -2956,13 +3032,14 @@ pub async fn publish_record(
                            current_generation_id, size_bytes, entry_type
                     FROM visible_files AS files
                     WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
-                    FOR UPDATE
+                    FOR NO KEY UPDATE
                 ",
             )
             .bind(&node_id)
             .bind(&user.id),
             locked_node_head(&node_id),
             node_shares(&decoded, &node_id, None, &user.id),
+            metadata_usage(&user.id),
         ],
     )
     .await
@@ -3004,9 +3081,11 @@ pub async fn publish_record(
         share_sync_required,
     )?;
     writes.push(statement("UPDATE files SET updated_at = now() WHERE id = $1").bind(&node_id));
-    pipeline_all(&transaction, &writes)
+    writes.push(metadata_usage(&user.id));
+    let written = pipeline_all(&transaction, &writes)
         .await
         .map_err(error::ErrorInternalServerError)?;
+    confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, written.last())?;
     transaction
         .commit()
         .await
@@ -3056,14 +3135,27 @@ pub async fn metadata_plans(
         owned_rows,
         shared_rows,
         order,
+        mut unavailable,
         continuation,
         snapshot,
     } = page;
-    let plans = load_metadata_plan_payloads(&state, &user, owned_rows, shared_rows).await?;
+    let is_whole_request = body.continuation.is_none() && continuation.is_none();
+    let payloads = load_metadata_plan_payloads(&state, &user, owned_rows, shared_rows).await?;
+    unavailable.extend(payloads.unavailable());
+    let MetadataPlanPayloads { plans, failures } = payloads;
+    if plans.is_empty() && is_whole_request {
+        // With nothing to show, the request is answered like one for its
+        // first node alone.
+        let failure = failures.into_iter().next().map_or_else(
+            || (409, "share material is still synchronizing".to_owned()),
+            |(_, failure)| failure,
+        );
+        return Err(publication_body_error(failure));
+    }
     let body = run_metadata_decode(&state, &user.id, move || {
         // Payload queries may group owned/shared work; restore the selected
         // parent-first identity order before the one-pass response writer.
-        metadata_paging::encode_page(plans, order, continuation, snapshot)
+        metadata_paging::encode_page(plans, order, unavailable, continuation, snapshot)
     })
     .await?;
     Ok(HttpResponse::Ok()
@@ -3079,7 +3171,7 @@ async fn load_metadata_plan_payloads(
     user: &SessionPrincipal,
     owned_rows: Vec<tokio_postgres::Row>,
     shared_rows: Vec<(String, tokio_postgres::Row)>,
-) -> Result<Vec<MetadataPlanResponse>> {
+) -> Result<MetadataPlanPayloads> {
     let user_id = user.id.clone();
     // The page already has row and byte limits. Run one bounded CPU job for
     // the whole snapshot, retaining each node's own proof and scope checks.
@@ -3089,19 +3181,47 @@ async fn load_metadata_plan_payloads(
             let wrappers = row.get("wrapper_cbors");
             plans.push(owned_metadata_plan_from_row(row, wrappers));
         }
+        let mut failures = Vec::new();
         let mut verified = VerifiedEnvelopes::new();
         for (node_id, row) in shared_rows {
+            // Someone else's share decides whether its rows can be used, so
+            // each one succeeds or fails for itself.
             let plan = shared_download_plan_from_row(row, &user_id, &node_id, None, &mut verified)
-                .map_err(portable_publication_error)?;
-            let response = match plan {
-                Some(plan) => SharedDownloadCpuResponse::Plan(Box::new(plan)),
-                None => SharedDownloadCpuResponse::Conflict,
-            };
-            plans.push(shared_metadata_response(response).map_err(portable_publication_error)?);
+                .and_then(|plan| {
+                    shared_metadata_response(match plan {
+                        Some(plan) => SharedDownloadCpuResponse::Plan(Box::new(plan)),
+                        None => SharedDownloadCpuResponse::Conflict,
+                    })
+                });
+            match plan {
+                Ok(plan) => plans.push(plan),
+                Err(failure) => {
+                    let failure = portable_publication_error(failure);
+                    log::debug!("shared metadata of {node_id} is unavailable: {}", failure.1);
+                    failures.push((node_id, failure));
+                }
+            }
         }
-        Ok(plans)
+        Ok(MetadataPlanPayloads { plans, failures })
     })
     .await
+}
+
+/// The plans of one metadata page, and why shared nodes of it have none.
+struct MetadataPlanPayloads {
+    plans: Vec<MetadataPlanResponse>,
+    failures: Vec<(String, (u16, String))>,
+}
+
+impl MetadataPlanPayloads {
+    fn unavailable(&self) -> impl Iterator<Item = UnavailableMetadataPlan> {
+        self.failures
+            .iter()
+            .map(|(node_id, (status, _))| UnavailableMetadataPlan {
+                node_id: node_id.clone(),
+                status: *status,
+            })
+    }
 }
 
 /// Builds the metadata-plans request a browser would send for a listing page:
@@ -3126,9 +3246,10 @@ pub(crate) fn listing_metadata_plan_request(
 /// Loads the first metadata page for a listing so the browser can decrypt its
 /// names without a metadata-plans round trip. Authorization is the
 /// metadata-plans route's: the same identity, share and trash rules select
-/// the rows. Plans are opportunistic, so any failure, such as a node revoked
-/// or changed since the listing was read, omits them and the browser fetches
-/// plans itself. `owned` says whether the listing shows the user's own nodes.
+/// the rows. Plans are opportunistic: nodes that were revoked or changed since
+/// the listing was read are left out, any other failure omits all of them, and
+/// the browser fetches what is missing itself. `owned` says whether the listing
+/// shows the user's own nodes.
 pub(crate) async fn listing_metadata_plans(
     state: &AppState,
     user: &SessionPrincipal,
@@ -3141,6 +3262,7 @@ pub(crate) async fn listing_metadata_plans(
             owned_rows,
             shared_rows,
             order,
+            mut unavailable,
             ..
         } = metadata_paging::load_page(
             state,
@@ -3150,8 +3272,10 @@ pub(crate) async fn listing_metadata_plans(
             owned,
         )
         .await?;
-        let plans = load_metadata_plan_payloads(state, user, owned_rows, shared_rows).await?;
-        metadata_paging::order_plans(plans, &order).map_err(publication_body_error)
+        let payloads = load_metadata_plan_payloads(state, user, owned_rows, shared_rows).await?;
+        unavailable.extend(payloads.unavailable());
+        metadata_paging::order_plans(payloads.plans, &order, &unavailable)
+            .map_err(publication_body_error)
     }
     .await;
     plans.ok()
@@ -3617,7 +3741,7 @@ pub async fn share_contexts(
                     AND child.depth < 100
                     AND NOT parent.id = ANY(child.visited_ids)
                 )
-                SELECT shares.id, shares.active_epoch,
+                SELECT shares.id, shares.active_epoch, shares.root_node_id,
                        owner_keys.wrapper_id, owner_keys.root_ciphertext
                 FROM vault_shares AS shares
                 INNER JOIN ancestors ON ancestors.id = shares.root_node_id
@@ -3637,6 +3761,7 @@ pub async fn share_contexts(
         .map(|row| ActiveShareContextResponse {
             share_id: row.get("id"),
             epoch: row.get("active_epoch"),
+            root_node_id: row.get("root_node_id"),
             wrapper_id: encode_bytes(row.get::<_, Vec<u8>>("wrapper_id")),
             ciphertext: encode_bytes(row.get::<_, Vec<u8>>("root_ciphertext")),
         })
@@ -3645,36 +3770,43 @@ pub async fn share_contexts(
     Ok(HttpResponse::Ok().json(contexts))
 }
 
+const SHARE_SYNC_JOBS_QUERY: &str = "
+    SELECT jobs.node_id, files.entry_type,
+           files.current_generation_number,
+           files.current_generation_id,
+           heads.record_version, heads.record_hash
+    FROM vault_share_sync_jobs AS jobs
+    INNER JOIN visible_files AS files ON files.id = jobs.node_id
+    INNER JOIN vault_node_heads AS heads
+      ON heads.node_id = jobs.node_id
+     AND heads.record_version = jobs.record_version
+    WHERE jobs.owner_id = $1
+      AND files.owner_id = $1
+      AND files.e2ee_state = 'encrypted'
+      AND files.state = 'active'
+    ORDER BY jobs.updated_at, jobs.node_id
+    LIMIT 32
+";
+
 pub async fn share_sync_jobs(
     state: web::Data<AppState>,
     request: HttpRequest,
 ) -> Result<HttpResponse> {
     let principal = require_principal(&state, &request).await?;
-    let rows = state
-        .db
-        .query(
-            "
-                SELECT jobs.node_id, files.entry_type,
-                       files.current_generation_number,
-                       files.current_generation_id,
-                       heads.record_version, heads.record_hash
-                FROM vault_share_sync_jobs AS jobs
-                INNER JOIN visible_files AS files ON files.id = jobs.node_id
-                INNER JOIN vault_node_heads AS heads
-                  ON heads.node_id = jobs.node_id
-                 AND heads.record_version = jobs.record_version
-                WHERE jobs.owner_id = $1
-                  AND files.owner_id = $1
-                  AND files.e2ee_state = 'encrypted'
-                  AND files.state = 'active'
-                ORDER BY jobs.updated_at, jobs.node_id
-                LIMIT 32
-            ",
-            &[&principal.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    let jobs = rows
+    let client = state.db.get().await.map_err(crate::db::http_error)?;
+    let [jobs, unbound] = pipeline(
+        &client,
+        [
+            statement(SHARE_SYNC_JOBS_QUERY).bind(&principal.id),
+            statement(share_keys::UNBOUND_SHARE_KEYS_EXIST_QUERY).bind(&principal.id),
+        ],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    drop(client);
+    let unbound_share_keys = unbound.first().is_some_and(|row| row.get("unbound"));
+    let jobs = jobs
+        .rows
         .into_iter()
         .map(|row| ShareSyncJobResponse {
             node_id: row.get("node_id"),
@@ -3685,7 +3817,10 @@ pub async fn share_sync_jobs(
             record_hash: encode_bytes(row.get::<_, Vec<u8>>("record_hash")),
         })
         .collect();
-    Ok(HttpResponse::Ok().json(ShareSyncJobsResponse { jobs }))
+    Ok(HttpResponse::Ok().json(ShareSyncJobsResponse {
+        jobs,
+        unbound_share_keys,
+    }))
 }
 
 pub async fn publish_share_directory(
@@ -3935,7 +4070,15 @@ pub async fn publish_share_directory(
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    lock_share_topology(&transaction, &principal.id).await?;
+    let [_, usage] = pipeline(
+        &transaction,
+        [
+            share_topology_lock(&principal.id),
+            metadata_usage(&principal.id),
+        ],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
     let current_snapshot =
         load_share_directory_snapshot(&transaction, &node_id, &principal.id, true).await?;
     let Some(current_snapshot) = current_snapshot else {
@@ -3993,13 +4136,18 @@ pub async fn publish_share_directory(
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
-    execute_cached(
+    let [_, written] = pipeline(
         &transaction,
-        "DELETE FROM vault_share_sync_jobs WHERE node_id = $1 AND owner_id = $2",
-        &[&node_id, &principal.id],
+        [
+            statement("DELETE FROM vault_share_sync_jobs WHERE node_id = $1 AND owner_id = $2")
+                .bind(&node_id)
+                .bind(&principal.id),
+            metadata_usage(&principal.id),
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
+    confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, Some(&written))?;
     transaction
         .commit()
         .await
@@ -4039,6 +4187,7 @@ pub async fn create_share(
                 INNER JOIN vault_identity_keys AS identity
                   ON identity.user_id = trust.peer_user_id
                  AND identity.key_version = trust.peer_key_version
+                 AND identity.fingerprint_sha256 = trust.fingerprint_sha256
                  AND identity.status = 'active'
                 WHERE trust.user_id = $1 AND trust.peer_user_id = $2
                   AND trust.peer_key_version = $3 AND trust.status = 'accepted'
@@ -4116,18 +4265,17 @@ pub async fn create_share(
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .start()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    // Every statement sees what is there after the lock. One snapshot for the
+    // whole transaction would be older than the lock: it missed an item that
+    // was published while this waited, and any change of the item's row in that
+    // time, such as its timestamp, refused the share.
+    let transaction = client.transaction().await.map_err(share_write_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let root = query_opt_cached(&transaction, "SELECT entry_type FROM visible_files AS files WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted' AND state = 'active' FOR UPDATE",
             &[&body.root_node_id, &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     let Some(root) = root else {
         return Ok(HttpResponse::NotFound().body("encrypted share root not found"));
     };
@@ -4155,7 +4303,7 @@ pub async fn create_share(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(&transaction, "INSERT INTO vault_share_epochs (share_id, epoch, status, protocol_version, wrapper_set_root, wrapper_count, published_at) VALUES ($1, 1, 'published', $2, $3, $4, now())",
             &[
                 &body.share_id,
@@ -4165,7 +4313,7 @@ pub async fn create_share(
             ],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     insert_owner_epoch_key(&transaction, &body.share_id, 1, &owner_epoch_key).await?;
     execute_cached(
         &transaction,
@@ -4177,7 +4325,7 @@ pub async fn create_share(
         &[&body.share_id, &body.recipient_id, &recipient_key_version],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     insert_share_wrappers(
         &transaction,
         wrappers.iter(),
@@ -4202,11 +4350,9 @@ pub async fn create_share(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
+    confirm_new_share_allowance(&transaction, state.config.metadata_quota_bytes, &user.id).await?;
+    transaction.commit().await.map_err(share_write_error)?;
 
     Ok(HttpResponse::Created().json(ShareMutationResponse {
         share_id: body.share_id.clone(),
@@ -4518,7 +4664,7 @@ pub async fn begin_epoch_rotation(
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let share = query_opt_cached(
         &transaction,
@@ -4532,7 +4678,7 @@ pub async fn begin_epoch_rotation(
         &[&share_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     let Some(share) = share else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -4552,7 +4698,7 @@ pub async fn begin_epoch_rotation(
             &[&share_id, &body.revoked_recipient_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     if recipient.is_none() {
         return Err(error::ErrorBadRequest("active share recipient not found"));
     }
@@ -4576,14 +4722,14 @@ pub async fn begin_epoch_rotation(
         &[&pending_epoch, &share_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "INSERT INTO vault_share_epochs (share_id, epoch, status) VALUES ($1, $2, 'pending')",
         &[&share_id, &pending_epoch],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "
@@ -4594,20 +4740,17 @@ pub async fn begin_epoch_rotation(
         &[&share_id, &pending_epoch, &body.revoked_recipient_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "UPDATE vault_shares SET fence_snapshot_hash = $1 WHERE id = $2",
         &[&fence_snapshot_hash.as_slice(), &share_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     let retained_recipients =
         load_epoch_rotation_recipients(&transaction, &share_id, &body.revoked_recipient_id).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(share_write_error)?;
     drop(client);
     let validation_share_id = share_id.clone();
     let plan = run_publication_decode(&state, &user.id, move || {
@@ -4638,12 +4781,19 @@ async fn load_epoch_rotation_recipients(
         "
                 SELECT recipients.recipient_id, recipients.recipient_key_version,
                        identity.x25519_public_key, identity.ed25519_public_key,
-                       identity.fingerprint_sha256
+                       identity.fingerprint_sha256, trust.acceptance_signature
                 FROM vault_share_recipients AS recipients
+                INNER JOIN vault_shares AS shares ON shares.id = recipients.share_id
                 INNER JOIN vault_identity_keys AS identity
                   ON identity.user_id = recipients.recipient_id
                  AND identity.key_version = recipients.recipient_key_version
                  AND identity.status = 'active'
+                LEFT JOIN vault_identity_trust AS trust
+                  ON trust.user_id = shares.owner_id
+                 AND trust.peer_user_id = recipients.recipient_id
+                 AND trust.peer_key_version = identity.key_version
+                 AND trust.fingerprint_sha256 = identity.fingerprint_sha256
+                 AND trust.status = 'accepted'
                 WHERE recipients.share_id = $1 AND recipients.status = 'active'
                   AND recipients.recipient_id <> $2
                 ORDER BY recipients.recipient_id
@@ -4654,14 +4804,13 @@ async fn load_epoch_rotation_recipients(
     .map_err(error::ErrorInternalServerError)?;
     Ok(recipient_rows
         .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, String>("recipient_id"),
-                row.get::<_, i64>("recipient_key_version"),
-                row.get::<_, Vec<u8>>("x25519_public_key"),
-                row.get::<_, Vec<u8>>("ed25519_public_key"),
-                row.get::<_, Vec<u8>>("fingerprint_sha256"),
-            )
+        .map(|row| EpochRecipientMaterial {
+            user_id: row.get("recipient_id"),
+            key_version: row.get("recipient_key_version"),
+            x25519_public_key: row.get("x25519_public_key"),
+            ed25519_public_key: row.get("ed25519_public_key"),
+            fingerprint_sha256: row.get("fingerprint_sha256"),
+            acceptance_signature: row.get("acceptance_signature"),
         })
         .collect())
 }
@@ -4683,21 +4832,14 @@ fn encode_epoch_rotation_plan(
         nodes: snapshot.into_iter().map(snapshot_response).collect(),
         retained_recipients: retained_recipients
             .into_iter()
-            .map(
-                |(
-                    user_id,
-                    key_version,
-                    x25519_public_key,
-                    ed25519_public_key,
-                    fingerprint_sha256,
-                )| EpochRecipient {
-                    user_id,
-                    key_version,
-                    x25519_public_key: encode_bytes(x25519_public_key),
-                    ed25519_public_key: encode_bytes(ed25519_public_key),
-                    fingerprint_sha256: encode_bytes(fingerprint_sha256),
-                },
-            )
+            .map(|recipient| EpochRecipient {
+                user_id: recipient.user_id,
+                key_version: recipient.key_version,
+                x25519_public_key: encode_bytes(recipient.x25519_public_key),
+                ed25519_public_key: encode_bytes(recipient.ed25519_public_key),
+                fingerprint_sha256: encode_bytes(recipient.fingerprint_sha256),
+                acceptance_signature: recipient.acceptance_signature.map(encode_bytes),
+            })
             .collect(),
         record_version: current_record_version + 1,
         previous_record_hash: encode_bytes(previous_record_hash),
@@ -4830,7 +4972,7 @@ pub async fn publish_epoch_rotation(
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let current_snapshot =
         load_epoch_publication_snapshot(&transaction, &share_id, &user.id, true).await?;
@@ -4845,19 +4987,24 @@ pub async fn publish_epoch_rotation(
     let root_node_id = publication_snapshot.root_node_id;
     let revoked = publication_snapshot.revoked_recipient_id;
     let active_epoch = publication_snapshot.active_epoch;
-    insert_owner_epoch_key(&transaction, &share_id, pending_epoch, &owner_epoch_key).await?;
-    insert_share_wrappers(
-        &transaction,
-        wrappers.iter(),
-        Some((&wrapper_commitment, "epoch")),
-    )
-    .await?;
-    insert_share_envelopes(&transaction, &envelopes).await?;
+    // A share that nobody is left in ends here. Its new keys would open
+    // nothing for anyone and would still have to follow every later change.
+    let ends_share = publication_snapshot.retained_recipients.is_empty();
+    if !ends_share {
+        insert_owner_epoch_key(&transaction, &share_id, pending_epoch, &owner_epoch_key).await?;
+        insert_share_wrappers(
+            &transaction,
+            wrappers.iter(),
+            Some((&wrapper_commitment, "epoch")),
+        )
+        .await?;
+        insert_share_envelopes(&transaction, &envelopes).await?;
+    }
     execute_cached(&transaction, "UPDATE vault_share_epochs SET status = 'retired', retired_at = now() WHERE share_id = $1 AND epoch = $2",
             &[&share_id, &active_epoch],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     execute_cached(&transaction, "UPDATE vault_share_epochs SET status = 'published', protocol_version = $3, wrapper_set_root = $4, wrapper_count = $5, published_at = now() WHERE share_id = $1 AND epoch = $2 AND status = 'pending'",
             &[
                 &share_id,
@@ -4868,19 +5015,19 @@ pub async fn publish_epoch_rotation(
             ],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     execute_cached(&transaction, "UPDATE vault_share_recipients SET status = 'revoked', revoked_at = now() WHERE share_id = $1 AND recipient_id = $2",
             &[&share_id, &revoked],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "DELETE FROM file_shares WHERE file_id = $1 AND recipient_id = $2",
         &[&root_node_id, &revoked],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "
@@ -4900,14 +5047,16 @@ pub async fn publish_epoch_rotation(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "
                 UPDATE vault_shares
                 SET active_epoch = $1, pending_epoch = NULL,
                     publication_fenced = FALSE, fence_snapshot_hash = NULL,
-                    status = 'active', record_version = $2,
+                    status = CASE WHEN $5 THEN 'revoked' ELSE 'active' END,
+                    revoked_at = CASE WHEN $5 THEN now() END,
+                    record_version = $2,
                     previous_record_hash = record_hash,
                     record_hash = $3, updated_at = now()
                 WHERE id = $4
@@ -4917,21 +5066,19 @@ pub async fn publish_epoch_rotation(
             &next_record_version,
             &cutoff_hash.as_slice(),
             &share_id,
+            &ends_share,
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     execute_cached(
         &transaction,
         "DELETE FROM vault_share_pending_revocations WHERE share_id = $1 AND pending_epoch = $2",
         &[&share_id, &pending_epoch],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
+    transaction.commit().await.map_err(share_write_error)?;
 
     Ok(HttpResponse::Ok().json(ShareMutationResponse {
         share_id,
@@ -5036,6 +5183,18 @@ async fn active_identity(state: &AppState, user_id: &str) -> Result<ActiveIdenti
     })
 }
 
+/// Shares are created and rotated from one snapshot of the account. PostgreSQL
+/// refuses a write to rows that someone else changed after it was taken, and
+/// the client can prepare the share again.
+fn share_write_error(failure: tokio_postgres::Error) -> actix_web::Error {
+    match failure.code().map(|code| code.code()) {
+        Some("40001" | "40P01") => {
+            error::ErrorConflict("The shared items changed in the meantime. Try again.")
+        }
+        _ => error::ErrorInternalServerError(failure),
+    }
+}
+
 fn validate_owner_epoch_key(request: &OwnerEpochKey) -> Result<OwnerEpochKeyMaterial> {
     Ok(OwnerEpochKeyMaterial {
         wrapper_id: request
@@ -5043,11 +5202,10 @@ fn validate_owner_epoch_key(request: &OwnerEpochKey) -> Result<OwnerEpochKeyMate
             .as_ref()
             .try_into()
             .map_err(|_| error::ErrorBadRequest("owner epoch wrapper id has an invalid length"))?,
-        ciphertext: request
-            .ciphertext
-            .as_ref()
-            .try_into()
-            .map_err(|_| error::ErrorBadRequest("owner epoch ciphertext has an invalid length"))?,
+        ciphertext: Some(&request.ciphertext)
+            .filter(|ciphertext| share_keys::is_owner_key_ciphertext(ciphertext))
+            .cloned()
+            .ok_or_else(|| error::ErrorBadRequest("owner epoch ciphertext is invalid"))?,
     })
 }
 
@@ -5068,11 +5226,11 @@ async fn insert_owner_epoch_key(
             &share_id,
             &epoch,
             &material.wrapper_id.as_slice(),
-            &material.ciphertext.as_slice(),
+            &material.ciphertext.as_ref(),
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     Ok(())
 }
 
@@ -5240,9 +5398,11 @@ fn validate_wrapper_completeness(
 ) -> Result<()> {
     let mut expected = HashSet::new();
     for node in snapshot {
-        expected.insert((node.node_id.clone(), 4_u64, None));
+        let record_version = u64::try_from(node.record_version).ok();
+        expected.insert((node.node_id.clone(), 4_u64, None, record_version));
         if node.entry_type == "file" {
-            expected.insert((node.node_id.clone(), 3_u64, node.generation_id.clone()));
+            let generation_id = node.generation_id.clone();
+            expected.insert((node.node_id.clone(), 3_u64, generation_id, record_version));
         }
     }
     let actual = wrappers
@@ -5252,6 +5412,7 @@ fn validate_wrapper_completeness(
                 identifier(&wrapper.record.node_id).to_owned(),
                 wrapper.record.kind,
                 wrapper.record.generation_id.map(Vec::from),
+                Some(wrapper.record.record_version),
             )
         })
         .collect::<HashSet<_>>();
@@ -5362,7 +5523,7 @@ async fn load_epoch_publication_snapshot(
     };
     let Some(share) = query_opt_cached(transaction, share_query, &[&share_id, &owner_id])
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(share_write_error)?
     else {
         return Ok(None);
     };
@@ -5372,7 +5533,7 @@ async fn load_epoch_publication_snapshot(
             &[&share_id, &pending_epoch],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(share_write_error)?
         .ok_or_else(|| error::ErrorConflict("pending share revocation changed"))?
         .get::<_, String>("recipient_id");
     let retained_recipients = query_cached(
@@ -5386,7 +5547,7 @@ async fn load_epoch_publication_snapshot(
         &[&share_id, &revoked_recipient_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?
+    .map_err(share_write_error)?
     .into_iter()
     .map(|row| {
         (
@@ -5827,6 +5988,10 @@ fn node_record_writes<'a>(
         writes.push(share_wrapper_insert(wrappers, None, "bootstrap")?);
     }
     writes.push(node_head_write(owner_id, decoded, record_version));
+    writes.extend(superseded_record_prune([(
+        decoded.verified.bootstrap.node_id.as_str(),
+        record_version,
+    )]));
     Ok(writes)
 }
 
@@ -5887,7 +6052,7 @@ async fn insert_share_wrappers<'a>(
             )?],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     }
     Ok(())
 }
@@ -6087,7 +6252,7 @@ async fn insert_share_envelopes(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(share_write_error)?;
     Ok(())
 }
 
@@ -6263,8 +6428,17 @@ async fn publish_record_transaction(
         .await
         .map_err(error::ErrorInternalServerError)?;
     let recheck = SessionRecheck::new(state, request, user)?;
-    let [staged, node, head, shares] = publication_reads(&user.id, upload, decoded);
-    let [_, session, active_identities, staged, node, head, shares] = pipeline(
+    let [staged, node, head, shares, usage] = publication_reads(&user.id, upload, decoded);
+    let [
+        _,
+        session,
+        active_identities,
+        staged,
+        node,
+        head,
+        shares,
+        usage,
+    ] = pipeline(
         &transaction,
         [
             share_topology_lock(&user.id),
@@ -6274,6 +6448,7 @@ async fn publish_record_transaction(
             node,
             head,
             shares,
+            usage,
         ],
     )
     .await
@@ -6292,7 +6467,8 @@ async fn publish_record_transaction(
         upload,
         decoded,
         metadata,
-        [staged, node, head, shares],
+        [staged, node, head, shares, usage],
+        state.config.metadata_quota_bytes,
     )
     .await?;
     transaction
@@ -6303,12 +6479,18 @@ async fn publish_record_transaction(
 }
 
 /// The rows a publication checks and locks, in the order every publication
-/// takes them. The owner's share-topology lock must come first.
+/// takes them, and the account's use of its allowance before it. The owner's
+/// share-topology lock must come first.
+///
+/// A publication keeps its node locked until it has written the record, which
+/// updates the owner's usage row. An upload that starts takes that usage row
+/// first and then refers to its parent folder. Nodes are therefore locked in
+/// the mode that lets others refer to them, or both would wait forever.
 fn publication_reads<'a>(
     owner_id: &'a str,
     upload: &'a VaultUpload,
     decoded: &DecodedNodeRecord,
-) -> [Statement<'a>; 4] {
+) -> [Statement<'a>; 5] {
     [
         statement(
             "
@@ -6325,7 +6507,7 @@ fn publication_reads<'a>(
                 SELECT owner_id, parent_id, entry_type, e2ee_state,
                        current_generation_number, current_generation_id,
                        storage_name
-                FROM visible_files AS files WHERE id = $1 FOR UPDATE
+                FROM visible_files AS files WHERE id = $1 FOR NO KEY UPDATE
             ",
         )
         .bind(&upload.node_id),
@@ -6336,6 +6518,7 @@ fn publication_reads<'a>(
             upload.parent_id.as_deref(),
             owner_id,
         ),
+        metadata_usage(owner_id),
     ]
 }
 
@@ -6354,7 +6537,8 @@ async fn publish_record_in_transaction(
     upload: &VaultUpload,
     decoded: &DecodedNodeRecord,
     metadata: Option<&ObjectMetadata>,
-    [staged, node, head, shares]: [Outcome; 4],
+    [staged, node, head, shares, usage]: [Outcome; 5],
+    metadata_quota_bytes: u64,
 ) -> Result<PublishResponse> {
     let upload_status = staged
         .first()
@@ -6450,7 +6634,7 @@ async fn publish_record_in_transaction(
     );
     let object_checksum = metadata.and_then(|value| value.checksum_sha256.as_deref());
     let object_etag = metadata.and_then(|value| value.etag.as_deref());
-    let mut writes = Vec::with_capacity(12);
+    let mut writes = Vec::with_capacity(14);
     if let Some(existing) = existing {
         let old_storage_name: String = existing.get("storage_name");
         writes.push(
@@ -6572,13 +6756,15 @@ async fn publish_record_in_transaction(
             .bind(&upload.id)
             .bind(&user.id),
     );
+    let published = writes.len() - 1;
+    writes.push(metadata_usage(&user.id));
     let written = pipeline_all(transaction, &writes)
         .await
         .map_err(error::ErrorInternalServerError)?;
-    let published = written.last().map_or(0, |outcome| outcome.affected);
-    if published != 1 {
+    if written[published].affected != 1 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }
+    confirm_metadata_allowance(metadata_quota_bytes, &usage, written.last())?;
 
     Ok(PublishResponse {
         node_id: upload.node_id.clone(),
@@ -6801,7 +6987,7 @@ async fn publish_folder_batch_transaction(
         .map_err(error::ErrorInternalServerError)?;
     let external_parent_ids = external_parent_ids.into_iter().collect::<Vec<_>>();
     let recheck = SessionRecheck::new(state, request, user)?;
-    let [_, session, active_identities, existing, parents] = pipeline(
+    let [_, session, active_identities, existing, parents, usage] = pipeline(
         &transaction,
         [
             share_topology_lock(&user.id),
@@ -6834,6 +7020,7 @@ async fn publish_folder_batch_transaction(
                 ",
             )
             .bind(&external_parent_ids),
+            metadata_usage(&user.id),
         ],
     )
     .await
@@ -6903,7 +7090,7 @@ async fn publish_folder_batch_transaction(
 
     // The share states follow the new folders into the pipeline, so they are
     // read with every ancestor in place. A refusal rolls the writes back.
-    let [_, share_states, _, _, _] = pipeline(
+    let [_, share_states, _, _, _, grown] = pipeline(
         &transaction,
         [
             statement(
@@ -7029,10 +7216,12 @@ async fn publish_folder_batch_transaction(
             .bind(&node_ids)
             .bind(&record_hashes)
             .bind(&user.id),
+            metadata_usage(&user.id),
         ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
+    confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, Some(&grown))?;
     let share_sync_required = share_states
         .rows
         .iter()
@@ -7351,7 +7540,7 @@ async fn lock_share_topology(
 ) -> Result<()> {
     pipeline(transaction, [share_topology_lock(owner_id)])
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(share_write_error)?;
     Ok(())
 }
 
@@ -9046,8 +9235,9 @@ fn owner_epoch_key_from_json(owner: OwnerEpochKeyRequest) -> Result<OwnerEpochKe
             &owner.wrapper_id,
             "owner epoch wrapper id",
         )?),
-        ciphertext: Bytes::copy_from_slice(&decode_fixed::<48>(
+        ciphertext: Bytes::from(decode_limited(
             &owner.ciphertext,
+            share_keys::BOUND_OWNER_KEY_BYTES,
             "owner epoch ciphertext",
         )?),
     })
@@ -9353,6 +9543,7 @@ mod tests {
         let encoded = metadata_paging::encode_page(
             vec![plan("fil_first")],
             vec!["fil_first".into()],
+            Vec::new(),
             Some(1),
             "snapshot".to_owned(),
         )
@@ -9362,10 +9553,12 @@ mod tests {
         assert!(encoded.len() <= MAX_METADATA_PLAN_RESPONSE_BYTES);
         assert_eq!(value["plans"].as_array().unwrap().len(), 1);
         assert_eq!(value["continuation"], 1);
+        assert!(value.get("unavailable").is_none());
         assert_eq!(
             metadata_paging::encode_page(
                 vec![plan("fil_first")],
                 vec!["fil_other".into()],
+                Vec::new(),
                 None,
                 "snapshot".into()
             )
@@ -10018,7 +10211,7 @@ mod tests {
         const SAMPLES: usize = 7;
         let bootstrap = vec![3_u8; 8 * 1_024];
         let signature = vec![4_u8; 64];
-        let manifest = vec![5_u8; 1_024 * 1_024];
+        let manifest = vec![5_u8; MAX_MANIFEST_CIPHERTEXT];
         let wrapper = vec![6_u8; 8 * 1_024];
         let json = serde_json::to_vec(&serde_json::json!({
             "parts": [],
@@ -12055,3 +12248,7 @@ mod control_lease_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "vault_share_tests.rs"]
+mod share_tests;

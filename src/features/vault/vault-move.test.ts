@@ -54,7 +54,7 @@ function moved() {
 }
 
 describe("moveVaultNode", () => {
-  const client = { moveNode: vi.fn() };
+  const client = { moveNode: vi.fn(), forgetMove: vi.fn() };
   const openNode = vi.fn();
   const dependencies = {
     client: client as never,
@@ -66,6 +66,7 @@ describe("moveVaultNode", () => {
     vi.clearAllMocks();
     openNode.mockResolvedValue({});
     client.moveNode.mockResolvedValue(moved());
+    client.forgetMove.mockResolvedValue(undefined);
     api.getVaultDownloadPlan.mockResolvedValue(plan("head"));
     api.publishVaultMove.mockResolvedValue(published());
   });
@@ -86,6 +87,7 @@ describe("moveVaultNode", () => {
       undefined,
     );
     expect(result.published.recordHash).toBe("next");
+    expect(client.forgetMove).not.toHaveBeenCalled();
     expect(sync.enqueueShareDirectorySync).not.toHaveBeenCalled();
   });
 
@@ -179,6 +181,28 @@ describe("moveVaultNode", () => {
       ["fol_target", undefined, undefined],
     ]);
     expect(api.getVaultDownloadPlan).toHaveBeenCalledOnce();
+  });
+
+  it("takes a move back that was not published", async () => {
+    const controller = new AbortController();
+    api.publishVaultMove.mockRejectedValueOnce(new TypeError("offline"));
+    await expect(
+      moveVaultNode(dependencies, "fol_node", "fol_target"),
+    ).rejects.toThrow("offline");
+
+    client.moveNode.mockImplementationOnce(async () => {
+      controller.abort();
+      return moved();
+    });
+    await expect(
+      moveVaultNode(dependencies, "fol_node", "fol_target", controller.signal),
+    ).rejects.toThrow();
+    expect(api.publishVaultMove).toHaveBeenCalledOnce();
+
+    expect(client.forgetMove.mock.calls).toEqual([
+      ["fol_node", 3],
+      ["fol_node", 3],
+    ]);
   });
 
   it("queues a share directory sync inside a shared folder", async () => {

@@ -1,3 +1,5 @@
+import { printableMessage } from "@/mcp/printable";
+
 /**
  * A Model Context Protocol server over stdio that offers tools only: one
  * JSON-RPC 2.0 message per line in, one per line out, logs on stderr.
@@ -47,11 +49,14 @@ export type ToolDefinition = {
   title: string;
   description: string;
   inputSchema: JsonSchema & { type: "object" };
-  annotations?: {
-    readOnlyHint?: boolean;
-    destructiveHint?: boolean;
-    idempotentHint?: boolean;
-    openWorldHint?: boolean;
+  /** Arguments that moved elsewhere, with what to tell a caller using them. */
+  movedArguments?: Record<string, string>;
+  /** What the tool does at most, whatever its arguments; never less. */
+  annotations: {
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    idempotentHint: boolean;
+    openWorldHint: boolean;
   };
   handler(
     args: Record<string, unknown>,
@@ -187,9 +192,7 @@ export class StdioMcpServer {
             title: tool.title,
             description: tool.description,
             inputSchema: tool.inputSchema,
-            ...(tool.annotations
-              ? { annotations: { title: tool.title, ...tool.annotations } }
-              : {}),
+            annotations: { title: tool.title, ...tool.annotations },
           })),
         };
       case "tools/call":
@@ -243,7 +246,12 @@ export class StdioMcpServer {
     const tool = this.tools.get(name);
     if (!tool) throw new RpcError(INVALID_PARAMS, `Unknown tool: ${name}`);
     const args = params?.arguments ?? {};
-    const problem = validate(args, tool.inputSchema, "arguments");
+    const moved = Object.entries(tool.movedArguments ?? {}).find(
+      ([argument]) => isObject(args) && args[argument] !== undefined,
+    );
+    const problem = moved
+      ? moved[1]
+      : validate(args, tool.inputSchema, "arguments");
     if (problem) return errorResult(problem);
 
     const controller = new AbortController();
@@ -267,13 +275,17 @@ export class StdioMcpServer {
               progressToken,
               progress,
               ...(total === undefined ? {} : { total }),
-              ...(message ? { message } : {}),
+              ...(message ? { message: printableMessage(message) } : {}),
             },
           });
         },
       });
     } catch (failure) {
-      return errorResult(describe(failure));
+      return errorResult(
+        failure instanceof MultilineError
+          ? failure.message
+          : printableMessage(describe(failure)),
+      );
     } finally {
       if (key && this.running.get(key) === controller) this.running.delete(key);
     }
@@ -281,6 +293,14 @@ export class StdioMcpServer {
 
   private send(message: unknown): void {
     this.options.write(`${JSON.stringify(message)}\n`);
+  }
+}
+
+/** A failure reported on several lines, each of them safe to print as it is. */
+export class MultilineError extends Error {
+  constructor(lines: string[]) {
+    super(lines.join("\n"));
+    this.name = "MultilineError";
   }
 }
 

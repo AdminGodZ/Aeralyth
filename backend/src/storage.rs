@@ -53,6 +53,10 @@ const SESSION_EXPIRY_BATCH_SIZE: i64 = 1_000;
 const SESSION_EXPIRY_BATCHES_PER_TICK: usize = 4;
 const TRASH_EXPIRY_BATCH_SIZE: i32 = 500;
 const TRASH_EXPIRY_BATCHES_PER_TICK: usize = 32;
+const RETIRED_SHARE_WRAPPER_BATCH_SIZE: i64 = 500;
+const RETIRED_SHARE_BATCHES_PER_TICK: usize = 16;
+const FINISHED_UPLOAD_BATCH_SIZE: i64 = 500;
+const FINISHED_UPLOAD_BATCHES_PER_TICK: usize = 16;
 const MAINTENANCE_RESTART_DELAY: Duration = Duration::from_secs(1);
 const S3_REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const S3_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -547,6 +551,8 @@ enum MaintenanceWorker {
     InvitationExpiry,
     SessionExpiry,
     TrashExpiry,
+    RetiredShareMaterial,
+    FinishedUploads,
     MultipartReconciliation,
     CounterReconciliation,
 }
@@ -813,6 +819,18 @@ const MAINTENANCE_SCHEDULES: &[MaintenanceSchedule] = &[
         initial_delay: Duration::from_secs(6),
         interval: Duration::from_secs(1),
         maximum_interval: Duration::from_secs(5 * 60),
+    },
+    MaintenanceSchedule {
+        worker: MaintenanceWorker::RetiredShareMaterial,
+        initial_delay: Duration::from_secs(7),
+        interval: Duration::from_secs(10),
+        maximum_interval: Duration::from_secs(5 * 60),
+    },
+    MaintenanceSchedule {
+        worker: MaintenanceWorker::FinishedUploads,
+        initial_delay: Duration::from_secs(8),
+        interval: Duration::from_secs(5 * 60),
+        maximum_interval: Duration::from_secs(30 * 60),
     },
     MaintenanceSchedule {
         worker: MaintenanceWorker::MultipartReconciliation,
@@ -2317,6 +2335,8 @@ impl MaintenanceWorker {
             Self::InvitationExpiry => "invitation expiry",
             Self::SessionExpiry => "session expiry",
             Self::TrashExpiry => "trash expiry",
+            Self::RetiredShareMaterial => "retired share material",
+            Self::FinishedUploads => "finished uploads",
             Self::MultipartReconciliation => "multipart reconciliation",
             Self::CounterReconciliation => "counter reconciliation",
         }
@@ -2345,7 +2365,10 @@ impl MaintenanceWorker {
             Self::InvitationExpiry => matches!(table, "invitations"),
             Self::SessionExpiry => matches!(table, "sessions"),
             Self::TrashExpiry => matches!(table, "files" | "users"),
-            Self::MultipartReconciliation | Self::CounterReconciliation => false,
+            Self::RetiredShareMaterial => matches!(table, "vault_share_epochs"),
+            Self::FinishedUploads | Self::MultipartReconciliation | Self::CounterReconciliation => {
+                false
+            }
         }
     }
 
@@ -2376,7 +2399,12 @@ impl MaintenanceWorker {
             Self::TrashExpiry => {
                 "SELECT MIN(next_due_at) AS next_at FROM trash_expiry_owners WHERE next_due_at IS NOT NULL"
             }
-            Self::MultipartReconciliation | Self::CounterReconciliation => return Ok(None),
+            // Retired material is due at once. What a run leaves behind waits
+            // for a file tree operation, which the idle interval covers.
+            Self::RetiredShareMaterial
+            | Self::FinishedUploads
+            | Self::MultipartReconciliation
+            | Self::CounterReconciliation => return Ok(None),
         };
         let row = db.query_one(due_expression, &[]).await?;
         let next_at: Option<SystemTime> = row.get("next_at");
@@ -2414,6 +2442,8 @@ impl MaintenanceWorker {
             Self::InvitationExpiry => expire_invitations_batch(db).await,
             Self::SessionExpiry => expire_sessions_batches(db).await,
             Self::TrashExpiry => expire_trash_batches(db).await,
+            Self::RetiredShareMaterial => delete_retired_share_material(db).await,
+            Self::FinishedUploads => delete_finished_uploads(db).await,
             Self::MultipartReconciliation => {
                 reconcile_orphaned_multipart_uploads(db, storage, metrics, storage_concurrency)
                     .await
@@ -3939,6 +3969,241 @@ async fn expire_sessions_batches(db: &Database) -> Result<bool, Box<dyn StdError
     Ok(did_work)
 }
 
+/// Holds off changes of an owner's file tree until the transaction ends. Such
+/// a change takes this lock before it deletes any row, so a clean-up has to do
+/// the same or the two could wait for each other. False while one is running.
+async fn hold_file_tree(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    owner_id: &str,
+) -> Result<bool, tokio_postgres::Error> {
+    let held: bool = query_one_cached(
+        transaction,
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('aeralyth:tree-operation:' || $1::text, 0))",
+        &[&owner_id],
+    )
+    .await?
+    .get(0);
+    if !held {
+        return Ok(false);
+    }
+    let busy: bool = query_one_cached(
+        transaction,
+        "SELECT tree_operation_owner_busy($1)",
+        &[&owner_id],
+    )
+    .await?
+    .get(0);
+    Ok(!busy)
+}
+
+/// The oldest retired share epoch that still has key material. A running file
+/// tree operation removes the same rows, so its owner's epochs wait for it.
+const RETIRED_SHARE_EPOCH_QUERY: &str = "
+    SELECT epochs.share_id, epochs.epoch, shares.owner_id
+    FROM vault_share_epochs AS epochs
+    INNER JOIN vault_shares AS shares ON shares.id = epochs.share_id
+    WHERE epochs.status = 'retired'
+      AND epochs.material_deleted_at IS NULL
+      AND NOT tree_operation_owner_busy(shares.owner_id)
+    ORDER BY epochs.retired_at, epochs.share_id, epochs.epoch
+    LIMIT 1
+";
+
+/// Deletes what a retired share epoch leaves behind: a share of a large folder
+/// has up to 100,000 wrappers, too many to delete while its owner waits.
+async fn delete_retired_share_material(
+    db: &Database,
+) -> Result<bool, Box<dyn StdError + Send + Sync>> {
+    let mut did_work = false;
+    for _ in 0..RETIRED_SHARE_BATCHES_PER_TICK {
+        if !delete_retired_share_batch(db).await? {
+            break;
+        }
+        did_work = true;
+    }
+    Ok(did_work)
+}
+
+async fn delete_retired_share_batch(
+    db: &Database,
+) -> Result<bool, Box<dyn StdError + Send + Sync>> {
+    let mut client = db.get().await?;
+    let transaction = client.transaction().await?;
+    let Some(epoch) = query_opt_cached(&transaction, RETIRED_SHARE_EPOCH_QUERY, &[]).await? else {
+        return Ok(false);
+    };
+    let share_id: String = epoch.get("share_id");
+    let owner_id: String = epoch.get("owner_id");
+    let epoch: i64 = epoch.get("epoch");
+    if !hold_file_tree(&transaction, &owner_id).await? {
+        return Ok(false);
+    }
+    // Only one run at a time deletes from an epoch and marks it.
+    let locked = query_opt_cached(
+        &transaction,
+        "
+            SELECT 1 FROM vault_share_epochs
+            WHERE share_id = $1 AND epoch = $2 AND material_deleted_at IS NULL
+            FOR UPDATE SKIP LOCKED
+        ",
+        &[&share_id, &epoch],
+    )
+    .await?;
+    if locked.is_none() {
+        return Ok(false);
+    }
+    let deleted = execute_cached(
+        &transaction,
+        "
+            DELETE FROM vault_share_wrappers
+            WHERE ctid IN (
+              SELECT ctid FROM vault_share_wrappers
+              WHERE share_id = $1 AND epoch = $2
+              LIMIT $3
+              FOR UPDATE
+            )
+        ",
+        &[&share_id, &epoch, &RETIRED_SHARE_WRAPPER_BATCH_SIZE],
+    )
+    .await?;
+    if deleted < RETIRED_SHARE_WRAPPER_BATCH_SIZE as u64 {
+        execute_cached(
+            &transaction,
+            "DELETE FROM vault_share_envelopes WHERE share_id = $1 AND epoch = $2",
+            &[&share_id, &epoch],
+        )
+        .await?;
+        execute_cached(
+            &transaction,
+            "UPDATE vault_share_epochs SET material_deleted_at = now() WHERE share_id = $1 AND epoch = $2",
+            &[&share_id, &epoch],
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// Rows of one table that nothing asks about any more.
+struct FinishedRows {
+    /// The oldest of them by owner, without owners whose file tree is being
+    /// changed and those in `$2`.
+    due: &'static str,
+    /// Deletes those in `$1` that are still finished.
+    delete: &'static str,
+}
+
+macro_rules! finished_rows {
+    ($table:literal, $key:literal, $since:literal, $finished:literal) => {
+        FinishedRows {
+            due: concat!(
+                "SELECT owner_id, array_agg(key) AS keys FROM (SELECT finished.owner_id, finished.",
+                $key,
+                " AS key FROM ",
+                $table,
+                " AS finished WHERE ",
+                $finished,
+                " AND finished.owner_id <> ALL($2::text[])",
+                " AND NOT tree_operation_owner_busy(finished.owner_id) ORDER BY finished.",
+                $since,
+                " LIMIT $1) AS due GROUP BY owner_id ORDER BY owner_id"
+            ),
+            delete: concat!(
+                "DELETE FROM ",
+                $table,
+                " WHERE ",
+                $key,
+                " IN (SELECT finished.",
+                $key,
+                " FROM ",
+                $table,
+                " AS finished WHERE finished.",
+                $key,
+                " = ANY($1::text[]) AND ",
+                $finished,
+                " FOR UPDATE SKIP LOCKED)"
+            ),
+        }
+    };
+}
+
+/// A client that got no answer may repeat its publication, which the finished
+/// upload answers for a day. A canceled one only keeps the bucket's cleanup
+/// informed, so it goes an hour after its objects are gone.
+const FINISHED_ROWS: [FinishedRows; 3] = [
+    finished_rows!(
+        "vault_uploads",
+        "id",
+        "expires_at",
+        "finished.status = 'aborted' AND finished.expires_at < now() - interval '1 hour'
+         AND NOT EXISTS (
+           SELECT 1 FROM storage_deletion_jobs AS jobs WHERE jobs.object_key = finished.object_key
+         )"
+    ),
+    finished_rows!(
+        "vault_uploads",
+        "id",
+        "expires_at",
+        "finished.status = 'published' AND finished.expires_at < now() - interval '1 day'"
+    ),
+    finished_rows!(
+        "vault_object_generations",
+        "object_key",
+        "retired_at",
+        "finished.status = 'retired' AND finished.retired_at < now() - interval '1 day'
+         AND NOT EXISTS (
+           SELECT 1 FROM storage_deletion_jobs AS jobs WHERE jobs.object_key = finished.object_key
+         )"
+    ),
+];
+
+/// Keeps the rows of uploads and replaced generations from adding up: they
+/// count toward no quota, and every replaced file leaves one of each.
+async fn delete_finished_uploads(db: &Database) -> Result<bool, Box<dyn StdError + Send + Sync>> {
+    let mut did_work = false;
+    for rows in &FINISHED_ROWS {
+        // Owners who are changing their file tree wait for the next run.
+        let mut busy = Vec::<String>::new();
+        for _ in 0..FINISHED_UPLOAD_BATCHES_PER_TICK {
+            let mut due = 0;
+            for owner in db
+                .query(rows.due, &[&FINISHED_UPLOAD_BATCH_SIZE, &busy])
+                .await?
+            {
+                let owner_id: String = owner.get("owner_id");
+                let keys: Vec<String> = owner.get("keys");
+                due += keys.len();
+                match delete_finished_rows(db, rows.delete, &owner_id, &keys).await? {
+                    Some(deleted) => did_work |= deleted > 0,
+                    None => busy.push(owner_id),
+                }
+            }
+            if due < FINISHED_UPLOAD_BATCH_SIZE as usize {
+                break;
+            }
+        }
+    }
+    Ok(did_work)
+}
+
+/// Returns how many rows went, or `None` while the owner's file tree is being
+/// changed.
+async fn delete_finished_rows(
+    db: &Database,
+    delete: &str,
+    owner_id: &str,
+    keys: &[String],
+) -> Result<Option<u64>, Box<dyn StdError + Send + Sync>> {
+    let mut client = db.get().await?;
+    let transaction = client.transaction().await?;
+    if !hold_file_tree(&transaction, owner_id).await? {
+        return Ok(None);
+    }
+    let deleted = execute_cached(&transaction, delete, &[&keys]).await?;
+    transaction.commit().await?;
+    Ok(Some(deleted))
+}
+
 fn retry_delay_seconds(attempts: i32) -> i64 {
     let mut sample = [0_u8; 8];
     if getrandom::fill(&mut sample).is_err() {
@@ -5176,6 +5441,192 @@ mod tests {
         clean_storage_deletion_fixtures(&db, owner).await;
         handle.stop(true).await;
         task.await.unwrap().unwrap();
+    }
+
+    /// What a change of the owner's file tree takes before anything else.
+    const TREE_CHANGE_LOCK: &str =
+        "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:tree-operation:' || $1::text, 0))";
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn retired_share_epochs_lose_their_key_material_in_batches() {
+        let owner = "usr_retired_share_material";
+        let db = storage_deletion_test_database(owner).await;
+        db.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO vault_identity_keys(user_id,key_version,x25519_public_key,ed25519_public_key,fingerprint_sha256)
+                 VALUES('usr_retired_share_material',1,gen_random_bytes(32),gen_random_bytes(32),gen_random_bytes(32));
+                 INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,entry_type,e2ee_state,current_generation_number,current_generation_id)
+                 VALUES('fil_retired_material','usr_retired_share_material','folder','retired/material',0,'folder','encrypted',1,gen_random_bytes(16));
+                 INSERT INTO vault_shares(id,owner_id,root_node_id,active_epoch,pending_epoch,status,record_version,record_hash)
+                 VALUES('shr_retired_material','usr_retired_share_material','fil_retired_material',1,2,'rotating',1,gen_random_bytes(32));
+                 INSERT INTO vault_share_epochs(share_id,epoch,status,protocol_version)
+                 VALUES('shr_retired_material',1,'published',1),('shr_retired_material',2,'published',1);
+                 INSERT INTO vault_share_wrappers(wrapper_id,share_id,epoch,node_id,wrapper_kind,record_version,canonical_cbor,wrapper_hash,commitment_source)
+                 SELECT gen_random_bytes(16),'shr_retired_material',1 + (version % 2),'fil_retired_material','metadata',version,gen_random_bytes(64),gen_random_bytes(32),'epoch'
+                 FROM generate_series(1,1202) AS version;
+                 INSERT INTO vault_share_envelopes(envelope_id,share_id,epoch,sender_id,sender_key_version,recipient_id,recipient_key_version,node_id,permissions,record_version,encapsulated_key,ciphertext,canonical_cbor,signature,envelope_hash)
+                 SELECT gen_random_bytes(16),'shr_retired_material',epoch,'usr_retired_share_material',1,'usr_retired_share_material',1,'fil_retired_material','read',1,gen_random_bytes(32),gen_random_bytes(48),gen_random_bytes(128),gen_random_bytes(64),gen_random_bytes(32)
+                 FROM generate_series(1,2) AS epoch;
+                 UPDATE vault_shares SET active_epoch = 2, pending_epoch = NULL, status = 'active' WHERE id = 'shr_retired_material';",
+            )
+            .await
+            .unwrap();
+        async fn left(db: &Database) -> [(i64, i64, bool); 2] {
+            let rows = db
+                .query(
+                    "SELECT (SELECT count(*) FROM vault_share_wrappers w WHERE w.share_id = e.share_id AND w.epoch = e.epoch),
+                            (SELECT count(*) FROM vault_share_envelopes v WHERE v.share_id = e.share_id AND v.epoch = e.epoch),
+                            e.material_deleted_at IS NOT NULL
+                     FROM vault_share_epochs e WHERE e.share_id = 'shr_retired_material' ORDER BY e.epoch",
+                    &[],
+                )
+                .await
+                .unwrap();
+            [0, 1].map(|index| (rows[index].get(0), rows[index].get(1), rows[index].get(2)))
+        }
+
+        // Nothing is retired yet.
+        assert!(!delete_retired_share_material(&db).await.unwrap());
+        assert_eq!(left(&db).await, [(601, 1, false), (601, 1, false)]);
+
+        db.execute(
+            "UPDATE vault_share_epochs SET status = 'retired', retired_at = now()
+             WHERE share_id = 'shr_retired_material' AND epoch = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+        // It waits for the next run while the owner changes the file tree.
+        let mut changing = db.get().await.unwrap();
+        let change = changing.transaction().await.unwrap();
+        change.execute(TREE_CHANGE_LOCK, &[&owner]).await.unwrap();
+        assert!(!delete_retired_share_batch(&db).await.unwrap());
+        change.rollback().await.unwrap();
+        drop(changing);
+
+        assert!(delete_retired_share_batch(&db).await.unwrap());
+        assert_eq!(left(&db).await, [(101, 1, false), (601, 1, false)]);
+        assert!(delete_retired_share_material(&db).await.unwrap());
+        assert_eq!(left(&db).await, [(0, 0, true), (601, 1, false)]);
+        assert!(!delete_retired_share_material(&db).await.unwrap());
+
+        clean_storage_deletion_fixtures(&db, owner).await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn finished_uploads_go_once_nothing_asks_for_them() {
+        let owner = "usr_finished_uploads";
+        let db = storage_deletion_test_database(owner).await;
+        db.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,entry_type,e2ee_state,current_generation_number,current_generation_id)
+                 VALUES('fil_finished','usr_finished_uploads','file','users/usr_finished_uploads/current',1,'file','encrypted',9,gen_random_bytes(16));
+                 INSERT INTO vault_uploads(id,node_id,owner_id,entry_type,generation_number,generation_id,object_key,ciphertext_length,chunk_count,upload_mode,status,expires_at)
+                 SELECT 'vup_finished_'||name,'fil_finished','usr_finished_uploads','file',number,gen_random_bytes(16),'users/usr_finished_uploads/'||name,1,1,'single',status,now()-age::interval
+                 FROM (VALUES ('published_old',1,'published','25 hours'),('published_new',2,'published','23 hours'),
+                              ('aborted_old',3,'aborted','2 hours'),('aborted_new',4,'aborted','30 minutes'),
+                              ('aborted_object',5,'aborted','2 hours'),('pending',6,'pending','30 hours')) AS uploads(name,number,status,age);
+                 INSERT INTO vault_object_generations(node_id,owner_id,generation_number,generation_id,object_key,ciphertext_length,chunk_count,ciphertext_merkle_root,status,retired_at)
+                 SELECT 'fil_finished','usr_finished_uploads',number,gen_random_bytes(16),'users/usr_finished_uploads/'||name,1,1,gen_random_bytes(32),status,now()-age::interval
+                 FROM (VALUES ('retired_old',1,'retired','25 hours'),('retired_new',2,'retired','23 hours'),
+                              ('retired_object',3,'retired','25 hours'),('current',9,'published',NULL)) AS generations(name,number,status,age);
+                 INSERT INTO storage_deletion_jobs(object_key,available_at)
+                 VALUES('users/usr_finished_uploads/aborted_object',now()+interval '1 hour'),
+                       ('users/usr_finished_uploads/retired_object',now()+interval '1 hour');",
+            )
+            .await
+            .unwrap();
+        async fn left(db: &Database) -> Vec<String> {
+            db.query(
+                "SELECT replace(object_key,'users/usr_finished_uploads/','') AS name FROM vault_uploads WHERE owner_id='usr_finished_uploads'
+                 UNION ALL
+                 SELECT replace(object_key,'users/usr_finished_uploads/','') FROM vault_object_generations WHERE owner_id='usr_finished_uploads'
+                 ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+        }
+        let reserved = async || -> i64 {
+            db.query_one(
+                "SELECT pending_uploads FROM user_storage_usage WHERE owner_id='usr_finished_uploads'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+        };
+        let before = reserved().await;
+
+        // A change of the owner's file tree may still need the rows.
+        let job: i64 = db
+            .query_one(
+                "INSERT INTO tree_operation_jobs(owner_id,root_id,action) VALUES('usr_finished_uploads','fil_finished','trash') RETURNING id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        delete_finished_uploads(&db).await.unwrap();
+        assert_eq!(left(&db).await.len(), 10);
+        db.execute("DELETE FROM tree_operation_jobs WHERE id = $1", &[&job])
+            .await
+            .unwrap();
+
+        // Neither does the clean-up touch a row while such a change holds the
+        // owner's lock, or each would wait for what the other has.
+        let mut changing = db.get().await.unwrap();
+        let change = changing.transaction().await.unwrap();
+        change.execute(TREE_CHANGE_LOCK, &[&owner]).await.unwrap();
+        delete_finished_uploads(&db).await.unwrap();
+        assert_eq!(left(&db).await.len(), 10);
+        change.rollback().await.unwrap();
+        drop(changing);
+
+        assert!(delete_finished_uploads(&db).await.unwrap());
+        assert_eq!(
+            left(&db).await,
+            [
+                "aborted_new",
+                "aborted_object",
+                "current",
+                "pending",
+                "published_new",
+                "retired_new",
+                "retired_object",
+            ]
+        );
+        assert_eq!(reserved().await, before);
+
+        // The rows of an object wait until the bucket no longer has it.
+        db.execute(
+            "DELETE FROM storage_deletion_jobs WHERE object_key LIKE 'users/usr_finished_uploads/%'",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(delete_finished_uploads(&db).await.unwrap());
+        assert_eq!(
+            left(&db).await,
+            [
+                "aborted_new",
+                "current",
+                "pending",
+                "published_new",
+                "retired_new",
+            ]
+        );
+
+        clean_storage_deletion_fixtures(&db, owner).await;
     }
 
     #[actix_web::test]

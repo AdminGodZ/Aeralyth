@@ -1,13 +1,27 @@
 import type { ItemFailure, Target } from "@/mcp/operations";
+import { labelOf, printable, printableMessage } from "@/mcp/printable";
 import type { VaultEntry } from "@/mcp/session";
-import type { JsonSchema, ToolResult } from "@/mcp/stdio-server";
+import {
+  type JsonSchema,
+  MultilineError,
+  type ToolDefinition,
+  type ToolResult,
+} from "@/mcp/stdio-server";
 
 export const MAX_BATCH_ITEMS = 1_000;
+
+/** For tools that only look something up. */
+export const readOnlyAnnotations: ToolDefinition["annotations"] = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
 export const pathProperty: JsonSchema = {
   type: "string",
   description:
-    "Absolute vault path such as /Documents/report.pdf. Use / for the top level.",
+    "Absolute vault path such as /Documents/report.pdf, as the tools print it. Use / for the top level.",
   maxLength: 4096,
 };
 
@@ -66,7 +80,10 @@ export function formatFailures(failed: ItemFailure[]): string[] {
     `${failed.length} could not be handled:`,
     ...failed
       .slice(0, 50)
-      .map((failure) => `- ${failure.item}: ${failure.error}`),
+      .map(
+        (failure) =>
+          `- ${printableMessage(failure.item)}: ${printableMessage(failure.error)}`,
+      ),
     ...(failed.length > 50 ? [`- … and ${failed.length - 50} more`] : []),
   ];
 }
@@ -78,16 +95,21 @@ export function batchResult(
   lines: string[],
 ) {
   if (done === 0 && failed.length > 0) {
-    throw new Error(formatFailures(failed).join("\n"));
+    throw new MultilineError(formatFailures(failed));
   }
   return text([...lines, ...formatFailures(failed)].join("\n"));
 }
 
-export function formatEntry(entry: VaultEntry, label: string): string {
+/**
+ * One line of a listing. Two spaces and a parenthesis start the details;
+ * a printed name never contains them.
+ */
+export function formatEntry(entry: VaultEntry, path: string | null): string {
+  const label = labelOf({ path, name: entry.name });
   const details = [
     entry.type === "folder" ? "folder" : formatBytes(entry.size),
     `modified ${formatDate(entry.updatedAt)}`,
-    `id ${entry.id}`,
+    `id ${printable(entry.id)}`,
   ];
   if (entry.state === "trashed") {
     details.push(
@@ -97,13 +119,15 @@ export function formatEntry(entry: VaultEntry, label: string): string {
   if (entry.favorite) details.push("favorite");
   if (entry.shared) details.push("shared");
   if (entry.hasActiveShareLink) details.push("has link");
-  if (entry.owner) details.push(`owner ${entry.owner}`);
-  if (entry.unreadable) details.push(`name unreadable: ${entry.unreadable}`);
+  if (entry.owner) details.push(`owner ${printable(entry.owner)}`);
+  if (entry.unreadable) {
+    details.push(`name unreadable: ${printableMessage(entry.unreadable)}`);
+  }
   return `${entry.type === "folder" ? `${label}/` : label}  (${details.join(", ")})`;
 }
 
 export function formatDate(value: string): string {
-  return value.slice(0, 16).replace("T", " ");
+  return printable(value.slice(0, 16).replace("T", " "));
 }
 
 export function formatBytes(bytes: number | null): string {

@@ -34,6 +34,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -51,6 +52,7 @@ import { AccentColorPreference } from "@/features/dashboard/accent-color-prefere
 import { normalizeTrashRetentionMinutes } from "@/features/dashboard/trash-retention";
 import { TrashRetentionInput } from "@/features/dashboard/trash-retention-input";
 import { useRealtimeActivity } from "@/features/realtime/realtime-provider";
+import { OwnKeyFingerprint } from "@/features/vault/own-key-fingerprint";
 import { randomBytes, toBase64Url } from "@/features/vault/protocol";
 import { getUnlockMaterial } from "@/features/vault/vault-api";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
@@ -671,6 +673,13 @@ function ProfileSettingsFormView({
               aria-describedby={`${folderZipPromptId}-description`}
             />
           </div>
+
+          {currentUser.e2eeMode === "off" ? null : (
+            <>
+              <Separator />
+              <OwnKeyFingerprint />
+            </>
+          )}
         </div>
       </SettingsSection>
 
@@ -749,38 +758,34 @@ function ChangePasswordDialog({
     setChangeError(null);
 
     try {
-      let path = "/api/profile/password";
-      let body: object = { currentPassword, newPassword };
-      if (currentUser.onePasswordEnabled) {
-        const client = new VaultCryptoClient();
-        try {
-          const authInfo = await getAccountAuthInfo(currentUser.username);
-          const currentCredential = await client.deriveAuthCredential(
-            currentUser.username,
-            currentPassword,
-            authInfo.salt,
-          );
-          const newSalt = toBase64Url(randomBytes(16));
-          const newCredential = await client.deriveAuthCredential(
-            currentUser.username,
-            newPassword,
-            newSalt,
-          );
-          const vault = currentUser.vaultConfigured
-            ? await client.rewrapPassword(
-                currentPassword,
-                newPassword,
-                await getUnlockMaterial(),
-              )
-            : undefined;
-          path = "/api/vault/change-one-password";
-          body = { currentCredential, newCredential, newSalt, vault };
-        } finally {
-          await client.close();
-        }
+      let body: object;
+      const client = new VaultCryptoClient();
+      try {
+        const authInfo = await getAccountAuthInfo(currentUser.username);
+        const currentCredential = await client.deriveAuthCredential(
+          currentUser.username,
+          currentPassword,
+          authInfo.salt,
+        );
+        const newSalt = toBase64Url(randomBytes(16));
+        const newCredential = await client.deriveAuthCredential(
+          currentUser.username,
+          newPassword,
+          newSalt,
+        );
+        const vault = currentUser.vaultConfigured
+          ? await client.rewrapPassword(
+              currentPassword,
+              newPassword,
+              await getUnlockMaterial(),
+            )
+          : undefined;
+        body = { currentCredential, newCredential, newSalt, vault };
+      } finally {
+        await client.close();
       }
 
-      const response = await fetch(path, {
+      const response = await fetch("/api/vault/change-one-password", {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -807,16 +812,41 @@ function ChangePasswordDialog({
     }
   }
 
+  const trigger = (
+    <DialogTrigger asChild>
+      <Button type="button" variant="outline">
+        <KeyRound className="size-4" aria-hidden="true" />
+        Change password
+      </Button>
+    </DialogTrigger>
+  );
+
+  // Only a sign-in moves an older account to the credential used here.
+  if (!currentUser.onePasswordEnabled) {
+    return (
+      <Dialog open={open} onOpenChange={changeOpen}>
+        {trigger}
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Sign in again first</DialogTitle>
+            <DialogDescription>
+              This account still uses the older sign-in. Sign out, then sign in
+              again: if your password is not accepted, choose “Sign in with an
+              older account” below the form. After that you can change your
+              password here.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter showCloseButton />
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogTrigger asChild>
-        <Button type="button" variant="outline">
-          <KeyRound className="size-4" aria-hidden="true" />
-          Change password
-        </Button>
-      </DialogTrigger>
+      {trigger}
       <DialogContent>
-        <form className="contents" onSubmit={changePassword}>
+        <form method="post" className="contents" onSubmit={changePassword}>
           <DialogHeader>
             <DialogTitle>Change login password</DialogTitle>
             <DialogDescription>
@@ -882,7 +912,7 @@ function ChangePasswordDialog({
                 Cancel
               </Button>
             </DialogClose>
-            <Button type="submit" disabled={isChanging}>
+            <HydratedSubmitButton disabled={isChanging}>
               {isChanging ? (
                 <LoaderCircle
                   className="size-4 animate-spin"
@@ -892,7 +922,7 @@ function ChangePasswordDialog({
                 <KeyRound className="size-4" aria-hidden="true" />
               )}
               {isChanging ? "Changing..." : "Change password"}
-            </Button>
+            </HydratedSubmitButton>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -903,12 +933,6 @@ function ChangePasswordDialog({
 function getPasswordChangeError(status: number, detail: string) {
   if (detail.includes("current password is incorrect")) {
     return "The current password is incorrect.";
-  }
-  if (detail.includes("new password must be different")) {
-    return "Choose a password different from the current one.";
-  }
-  if (detail.includes("12 to 72 bytes")) {
-    return "Use a new password between 12 and 72 bytes.";
   }
   if (detail.includes("vault password material")) {
     return "The encrypted vault changed. Sign in again and retry.";

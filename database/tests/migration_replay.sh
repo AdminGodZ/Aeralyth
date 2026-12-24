@@ -106,7 +106,11 @@ retired=$(docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 \
       AND EXISTS (SELECT FROM schema_migrations WHERE version = '044-remove-repositories')
       AND EXISTS (SELECT FROM schema_migrations WHERE version = '046-vault-write-paths')
       AND EXISTS (SELECT FROM schema_migrations WHERE version = '048-realtime-dispatch-plans')
-      AND EXISTS (SELECT FROM schema_migrations WHERE version = '049-retry-unfinished-uploads');
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '049-retry-unfinished-uploads')
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '050-login-sources')
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '051-share-key-binding')
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '052-metadata-usage')
+      AND EXISTS (SELECT FROM schema_migrations WHERE version = '053-finished-uploads');
   ")
 if [[ "${retired}" != t ]]; then
   echo "current-schema replay recreated repositories or missed a migration" >&2

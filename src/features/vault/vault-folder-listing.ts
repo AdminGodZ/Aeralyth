@@ -215,6 +215,7 @@ function referenceOf(
   return [
     {
       nodeId: node.id,
+      access: "owned",
       parentId,
       recordVersion: node.vaultRecordVersion,
       recordHash: node.vaultRecordHash,

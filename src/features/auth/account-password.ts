@@ -1,5 +1,3 @@
-export const ONE_PASSWORD_AUTH_VERSION = 1;
-
 export const ACCOUNT_AUTH_KDF = Object.freeze({
   algorithm: "argon2id13",
   operations: 3,

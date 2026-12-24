@@ -6,16 +6,21 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::net::{IpAddr, Ipv4Addr};
+use time::OffsetDateTime;
 
 use crate::auth::{
-    authenticate_password, current_user, hash_session_token, parse_json_body, require_csrf,
-    require_principal, session_cookie_name,
+    AuthUser, LoginName, authenticate_password, current_user, device_cookie_name,
+    hash_session_token, parse_json_body, require_csrf, require_principal, session_cookie_name,
 };
+use crate::passwords::{DeviceId, LoginAdmission, LoginAttempt, rate_limit_address};
 use crate::state::{AppState, LoadShedError};
 
 const DEFAULT_SESSION_SECONDS: i64 = 24 * 60 * 60;
 const REMEMBER_SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const DEVICE_COOKIE_SECONDS: i64 = 180 * 24 * 60 * 60;
 const AUTH_JSON_LIMIT: usize = 4 * 1024;
+/// Percent-encoding makes a form up to three times as long as its fields.
+const LOGIN_FORM_LIMIT: usize = 3 * AUTH_JSON_LIMIT;
 
 #[derive(Deserialize)]
 pub struct LoginForm {
@@ -33,7 +38,7 @@ pub struct CsrfForm {
 
 #[derive(Serialize)]
 struct MeResponse {
-    user: Option<crate::auth::AuthUser>,
+    user: Option<AuthUser>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +51,11 @@ struct CsrfResponse {
 pub struct AuthInfoQuery {
     username: String,
 }
+
+/// What `info` answers for every name. Names without an active account and
+/// accounts that still have an old raw password look like any other: they get a
+/// synthetic salt, and a credential derived from it is a wrong password.
+const ANNOUNCED_AUTH_VERSION: i16 = 1;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,7 +77,7 @@ pub struct JsonLoginRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonLoginResponse {
-    user: crate::auth::AuthUser,
+    user: AuthUser,
     csrf_token: String,
     next: String,
     /// What `/api/vault/unlock-material` answers for the new session, so the
@@ -88,36 +98,43 @@ pub async fn info(
     state: web::Data<AppState>,
     query: web::Query<AuthInfoQuery>,
 ) -> Result<HttpResponse> {
-    let username = query.username.trim().to_ascii_lowercase();
-    if username.is_empty() || username.len() > 128 {
+    let Some(username) = LoginName::parse(&query.username) else {
         return Ok(HttpResponse::BadRequest().body("username is invalid"));
-    }
+    };
     let row = state
         .db
         .query_opt_idempotent(
             "
-                SELECT COALESCE(auth_version, 0::smallint) AS auth_version, auth_kdf_salt
+                SELECT auth_kdf_salt
                 FROM users
-                WHERE lower(username) = lower($1) AND status = 'active'
+                WHERE lower(username) = lower($1)
+                  AND (
+                    username = $1
+                    OR octet_length(username || $1) = char_length(username || $1)
+                  )
+                  AND status = 'active'
                 LIMIT 1
             ",
-            &[&username],
+            &[&username.as_str()],
         )
         .await
         .map_err(crate::db::http_error)?;
     state.db.release_request_connection().await;
-    let synthetic_salt = synthetic_auth_salt(&state, &username);
-    let auth_version = row
-        .as_ref()
-        .map(|row| row.get::<_, i16>("auth_version"))
-        .unwrap_or(i16::from(synthetic_salt[0] & 1));
+    let synthetic_salt = synthetic_auth_salt(&state.config.share_link_secret, &username);
     let salt = row
         .and_then(|row| row.get::<_, Option<Vec<u8>>>("auth_kdf_salt"))
         .unwrap_or(synthetic_salt);
     Ok(HttpResponse::Ok().json(AuthInfoResponse {
-        auth_version,
+        auth_version: ANNOUNCED_AUTH_VERSION,
         salt: URL_SAFE_NO_PAD.encode(salt),
     }))
+}
+
+/// Bounds the form of `login`, which anyone may send.
+pub fn login_form_config() -> web::FormConfig {
+    web::FormConfig::default()
+        .limit(LOGIN_FORM_LIMIT)
+        .error_handler(|_, _| crate::malformed_request())
 }
 
 pub async fn login(
@@ -126,20 +143,14 @@ pub async fn login(
     form: web::Form<LoginForm>,
 ) -> Result<HttpResponse> {
     require_same_origin_login(&request)?;
-    let username = form.username.trim();
-
-    if username.is_empty() || form.password.is_empty() {
+    let username = LoginName::parse(&form.username).filter(|_| !form.password.is_empty());
+    let Some(username) = username else {
         return Ok(redirect(login_error_location(form.next.as_deref())));
-    }
+    };
 
-    let address = login_client_address(&request);
-    if !state.login_rate_limiter.allow(address, username) {
-        return Err(LoadShedError::too_many_requests("login rate limit exceeded").into());
-    }
+    let login = verify_login(&state, &request, &username, &form.password, None).await?;
 
-    let user = authenticate_password(&state, username, &form.password, None).await?;
-
-    let Some(user) = user else {
+    let Some(login) = login else {
         return Ok(redirect(login_error_location(form.next.as_deref())));
     };
 
@@ -152,7 +163,7 @@ pub async fn login(
     let token_hash = hash_session_token(&token);
     let csrf_token = create_session_token()?;
 
-    create_session(&state, &user.id, &token_hash, &csrf_token, session_seconds).await?;
+    create_session(&state, &login, &token_hash, &csrf_token, session_seconds).await?;
 
     let location = safe_next_path(form.next.as_deref())
         .unwrap_or("/files")
@@ -165,6 +176,7 @@ pub async fn login(
             session_seconds,
             state.config.cookie_secure,
         ))
+        .cookie(login.device_cookie)
         .finish())
 }
 
@@ -175,21 +187,18 @@ pub async fn login_json(
 ) -> Result<HttpResponse> {
     require_same_origin_login(&request)?;
     let body = parse_json_body::<JsonLoginRequest>(&request, body, AUTH_JSON_LIMIT).await?;
-    let username = body.username.trim();
     let legacy_password = body.legacy_password.as_deref().unwrap_or("");
     let credential = body
         .credential
         .as_deref()
         .filter(|value| valid_credential(value));
-    if username.is_empty() || (legacy_password.is_empty() && credential.is_none()) {
+    let username = LoginName::parse(&body.username)
+        .filter(|_| !legacy_password.is_empty() || credential.is_some());
+    let Some(username) = username else {
         return Ok(HttpResponse::Unauthorized().body("invalid username or password"));
-    }
-    let address = login_client_address(&request);
-    if !state.login_rate_limiter.allow(address, username) {
-        return Err(LoadShedError::too_many_requests("login rate limit exceeded").into());
-    }
-    let user = authenticate_password(&state, username, legacy_password, credential).await?;
-    let Some(user) = user else {
+    };
+    let login = verify_login(&state, &request, &username, legacy_password, credential).await?;
+    let Some(login) = login else {
         return Ok(HttpResponse::Unauthorized().body("invalid username or password"));
     };
     let session_seconds = if body.remember.unwrap_or(false) {
@@ -201,8 +210,8 @@ pub async fn login_json(
     let token_hash = hash_session_token(&token);
     let csrf_token = create_session_token()?;
     let material = async {
-        if user.vault_configured && user.e2ee_mode != "off" {
-            super::vault::login_unlock_material(&state, &user.id).await
+        if login.user.vault_configured && login.user.e2ee_mode != "off" {
+            super::vault::login_unlock_material(&state, &login.user.id).await
         } else {
             None
         }
@@ -210,7 +219,7 @@ pub async fn login_json(
     // Creating the session proves the request's connection first; the read
     // waits for that and then uses the same connection.
     let (session, unlock_material) = tokio::join!(
-        create_session(&state, &user.id, &token_hash, &csrf_token, session_seconds),
+        create_session(&state, &login, &token_hash, &csrf_token, session_seconds),
         material,
     );
     session?;
@@ -223,8 +232,9 @@ pub async fn login_json(
             session_seconds,
             state.config.cookie_secure,
         ))
+        .cookie(login.device_cookie)
         .json(JsonLoginResponse {
-            user,
+            user: login.user,
             csrf_token,
             next,
             unlock_material,
@@ -403,6 +413,101 @@ fn is_same_origin_request(headers: &HeaderMap) -> bool {
     )
 }
 
+/// A sign-in whose password was right.
+struct VerifiedLogin {
+    user: AuthUser,
+    source_hash: [u8; 32],
+    device_cookie: Cookie<'static>,
+}
+
+/// Checks a password within the attempt budgets. `None` is a wrong one.
+async fn verify_login(
+    state: &AppState,
+    request: &HttpRequest,
+    username: &LoginName,
+    legacy_password: &str,
+    credential: Option<&str>,
+) -> Result<Option<VerifiedLogin>> {
+    let secret = &state.config.share_link_secret;
+    let secure = state.config.cookie_secure;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let address = login_client_address(request);
+    let source_hash = login_source_hash(secret, username, address);
+    let device = request
+        .cookie(device_cookie_name(secure))
+        .and_then(|cookie| verify_device_token(secret, username, cookie.value(), now));
+
+    let attempt =
+        admit_login_attempt(state, address, username, device.as_ref(), &source_hash).await?;
+    let user = authenticate_password(state, username, legacy_password, credential).await;
+    if !matches!(user, Ok(None)) {
+        attempt.give_back();
+    }
+    let Some(user) = user? else {
+        return Ok(None);
+    };
+
+    // A browser keeps its id, so signing in again never adds to its attempts.
+    let device = match device {
+        Some(device) => device,
+        None => create_device_id()?,
+    };
+    let token = device_token(secret, username, &device, now + DEVICE_COOKIE_SECONDS);
+    Ok(Some(VerifiedLogin {
+        user,
+        source_hash,
+        device_cookie: host_cookie(
+            device_cookie_name(secure),
+            token,
+            DEVICE_COOKIE_SECONDS,
+            secure,
+        ),
+    }))
+}
+
+async fn admit_login_attempt(
+    state: &AppState,
+    address: IpAddr,
+    username: &LoginName,
+    device: Option<&DeviceId>,
+    source_hash: &[u8; 32],
+) -> Result<LoginAttempt> {
+    match state
+        .login_rate_limiter
+        .admit(address, username.as_str(), device)
+    {
+        LoginAdmission::Allowed(attempt) => Ok(attempt),
+        LoginAdmission::KnownSourceOnly(attempt)
+            if has_session_from_source(state, source_hash).await? =>
+        {
+            Ok(attempt)
+        }
+        LoginAdmission::KnownSourceOnly(_) | LoginAdmission::Refused => {
+            Err(LoadShedError::too_many_requests("login rate limit exceeded").into())
+        }
+    }
+}
+
+/// Whether this source signed in to the account before, for clients that do
+/// not keep cookies. An expired session still counts until it is cleaned up.
+async fn has_session_from_source(state: &AppState, source_hash: &[u8; 32]) -> Result<bool> {
+    let row = state
+        .db
+        .query_one_idempotent(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE source_hash = $1) AS known",
+            &[&source_hash.as_slice()],
+        )
+        .await
+        .map_err(crate::db::http_error)?;
+    Ok(row.get("known"))
+}
+
+/// The key under which requests without a session share out a budget: one IPv4
+/// address or one IPv6 /64.
+pub(super) fn anonymous_client(request: &HttpRequest) -> String {
+    rate_limit_address(login_client_address(request)).to_string()
+}
+
 /// The address the login limiter keys on. In production the API listens on
 /// loopback behind Caddy, so every connection's peer is 127.0.0.1. Caddy
 /// overwrites X-Forwarded-For with the client address it resolved through its
@@ -444,7 +549,7 @@ fn forwarded_client_address(headers: &HeaderMap) -> Option<IpAddr> {
 /// call alone, so running the statement twice still leaves one session.
 async fn create_session(
     state: &AppState,
-    user_id: &str,
+    login: &VerifiedLogin,
     token_hash: &[u8; 32],
     csrf_token: &str,
     seconds: i64,
@@ -453,17 +558,26 @@ async fn create_session(
         .db
         .execute_idempotent(
             "
-                INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                INSERT INTO sessions (
+                  id, user_id, token_hash, csrf_token, expires_at, source_hash
+                )
                 VALUES (
                   gen_random_uuid()::text,
                   $1,
                   $2,
                   $3,
-                  now() + ($4::bigint * interval '1 second')
+                  now() + ($4::bigint * interval '1 second'),
+                  $5
                 )
                 ON CONFLICT (token_hash) DO NOTHING
             ",
-            &[&user_id, &token_hash.as_slice(), &csrf_token, &seconds],
+            &[
+                &login.user.id,
+                &token_hash.as_slice(),
+                &csrf_token,
+                &seconds,
+                &login.source_hash.as_slice(),
+            ],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -476,12 +590,79 @@ pub(super) fn create_session_token() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn synthetic_auth_salt(state: &AppState, username: &str) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(state.config.share_link_secret.as_bytes())
-        .expect("the configured authentication salt key is valid");
-    mac.update(b"aeralyth/auth-info-salt/v1/");
-    mac.update(username.as_bytes());
+fn create_device_id() -> Result<DeviceId> {
+    let mut device = DeviceId::default();
+    getrandom::fill(&mut device).map_err(error::ErrorInternalServerError)?;
+    Ok(device)
+}
+
+/// A MAC under the server's secret. Each label is used for one purpose only and
+/// is followed by a fixed layout.
+fn labeled_mac(secret: &str, label: &[u8]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+        .expect("the configured secret is a valid key");
+    mac.update(label);
+    mac
+}
+
+fn synthetic_auth_salt(secret: &str, username: &LoginName) -> Vec<u8> {
+    let mut mac = labeled_mac(secret, b"aeralyth/auth-info-salt/v1/");
+    mac.update(username.as_str().as_bytes());
     mac.finalize().into_bytes()[..16].to_vec()
+}
+
+/// Recognizes a source without storing its address. The account is part of it,
+/// so equal hashes never show that two accounts share an address.
+fn login_source_hash(secret: &str, username: &LoginName, address: IpAddr) -> [u8; 32] {
+    let address = match rate_limit_address(address) {
+        IpAddr::V4(address) => address.to_ipv6_mapped(),
+        IpAddr::V6(address) => address,
+    };
+    let mut mac = labeled_mac(secret, b"aeralyth/login-source/v1/");
+    mac.update(&address.octets());
+    mac.update(username.as_str().as_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+fn device_token_mac(
+    secret: &str,
+    username: &LoginName,
+    device: &DeviceId,
+    expires_at: i64,
+) -> Hmac<Sha256> {
+    let mut mac = labeled_mac(secret, b"aeralyth/login-device/v1/");
+    mac.update(&expires_at.to_be_bytes());
+    mac.update(device);
+    mac.update(username.as_str().as_bytes());
+    mac
+}
+
+/// The device cookie: expiry, device id and MAC. The account is only in the
+/// MAC, so the cookie does not say whose device it is.
+fn device_token(secret: &str, username: &LoginName, device: &DeviceId, expires_at: i64) -> String {
+    let mac = device_token_mac(secret, username, device, expires_at).finalize();
+    let mut token = Vec::with_capacity(56);
+    token.extend_from_slice(&expires_at.to_be_bytes());
+    token.extend_from_slice(device);
+    token.extend_from_slice(&mac.into_bytes());
+    URL_SAFE_NO_PAD.encode(token)
+}
+
+/// The id of a device that signed in to exactly this account before.
+fn verify_device_token(
+    secret: &str,
+    username: &LoginName,
+    token: &str,
+    now: i64,
+) -> Option<DeviceId> {
+    let token: [u8; 56] = URL_SAFE_NO_PAD.decode(token).ok()?.try_into().ok()?;
+    let (expires_at, token) = token.split_first_chunk::<8>()?;
+    let (device, mac) = token.split_first_chunk::<16>()?;
+    let expires_at = i64::from_be_bytes(*expires_at);
+    device_token_mac(secret, username, device, expires_at)
+        .verify_slice(mac)
+        .ok()?;
+    (now < expires_at).then_some(*device)
 }
 
 pub(crate) fn valid_credential(value: &str) -> bool {
@@ -498,7 +679,16 @@ pub(crate) fn decode_fixed_auth_value<const N: usize>(value: &str, label: &str) 
 }
 
 fn session_cookie(value: String, max_age_seconds: i64, secure: bool) -> Cookie<'static> {
-    Cookie::build(session_cookie_name(secure), value)
+    host_cookie(session_cookie_name(secure), value, max_age_seconds, secure)
+}
+
+fn host_cookie(
+    name: &'static str,
+    value: String,
+    max_age_seconds: i64,
+    secure: bool,
+) -> Cookie<'static> {
+    Cookie::build(name, value)
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -560,9 +750,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::{
-        client_address, encode_query_component, expired_session_cookie, is_same_origin_request,
-        login_error_location, safe_next_path, session_cookie,
+        DEVICE_COOKIE_SECONDS, client_address, device_token, encode_query_component,
+        expired_session_cookie, host_cookie, is_same_origin_request, login_error_location,
+        login_source_hash, safe_next_path, session_cookie, synthetic_auth_salt,
+        verify_device_token,
     };
+    use crate::auth::{DEVICE_COOKIE, LoginName, SESSION_COOKIE, device_cookie_name};
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -693,6 +886,93 @@ mod tests {
             session_cookie("token".to_owned(), 60, false).name(),
             "aeralyth_session"
         );
+    }
+
+    fn name(submitted: &str) -> LoginName {
+        LoginName::parse(submitted).unwrap()
+    }
+
+    #[test]
+    fn device_tokens_hold_for_one_account_until_they_expire() {
+        let device = [9_u8; 16];
+        let token = device_token("secret", &name("Alice"), &device, 1_000);
+        assert_eq!(
+            verify_device_token("secret", &name("alice "), &token, 999),
+            Some(device)
+        );
+        for (secret, account, now) in [
+            ("secret", "alice", 1_000),
+            ("secret", "alice2", 999),
+            ("other secret", "alice", 999),
+        ] {
+            assert_eq!(
+                verify_device_token(secret, &name(account), &token, now),
+                None
+            );
+        }
+
+        // Neither the expiry nor the id nor the MAC can be changed.
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let bytes = URL_SAFE_NO_PAD.decode(&token).unwrap();
+        for index in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1;
+            let changed = URL_SAFE_NO_PAD.encode(changed);
+            assert_eq!(
+                verify_device_token("secret", &name("alice"), &changed, 0),
+                None
+            );
+        }
+        for malformed in ["", "!", &token[1..], &format!("{token}AAAA")] {
+            assert_eq!(
+                verify_device_token("secret", &name("alice"), malformed, 0),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn device_cookies_follow_the_rules_of_the_session_cookie() {
+        let cookie = |secure| {
+            host_cookie(
+                device_cookie_name(secure),
+                "token".to_owned(),
+                DEVICE_COOKIE_SECONDS,
+                secure,
+            )
+        };
+        assert_eq!(
+            cookie(true).to_string(),
+            "__Host-aeralyth_device=token; HttpOnly; SameSite=Lax; Secure; Path=/; \
+             Max-Age=15552000"
+        );
+        assert_eq!(cookie(false).name(), "aeralyth_device");
+        assert_eq!(cookie(false).secure(), Some(false));
+    }
+
+    #[test]
+    fn source_hashes_name_a_network_and_an_account_but_no_address() {
+        let hash = |account: &str, address: &str| {
+            login_source_hash("secret", &name(account), address.parse().unwrap())
+        };
+        let home = hash("alice", "2001:db8:1:2::3");
+        assert_eq!(home, hash("ALICE", "2001:db8:1:2:ffff::4"));
+        assert_ne!(home, hash("alice", "2001:db8:1:3::3"));
+        // Two accounts behind one address cannot be linked to each other.
+        assert_ne!(home, hash("bob", "2001:db8:1:2::3"));
+        assert_ne!(
+            home,
+            login_source_hash(
+                "other secret",
+                &name("alice"),
+                "2001:db8:1:2::3".parse().unwrap()
+            )
+        );
+        assert_eq!(
+            hash("alice", "::ffff:198.51.100.4"),
+            hash("alice", "198.51.100.4")
+        );
+        assert_ne!(hash("alice", "198.51.100.5"), hash("alice", "198.51.100.4"));
     }
 
     #[test]
@@ -878,6 +1158,419 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Requests through the real routes, as `address` with `cookies`.
+    macro_rules! send {
+        ($app:expr, $request:expr, $address:expr, $cookies:expr) => {{
+            let mut request =
+                $request.peer_addr(std::net::SocketAddr::new($address.parse().unwrap(), 40_000));
+            let cookies: Vec<&str> = $cookies;
+            if !cookies.is_empty() {
+                request = request.insert_header(("cookie", cookies.join("; ")));
+            }
+            let response = actix_web::test::call_service(&$app, request.to_request()).await;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = actix_web::test::read_body(response).await;
+            (status, headers, body)
+        }};
+    }
+
+    fn json_login(username: &str, secret: (&str, &str)) -> actix_web::test::TestRequest {
+        actix_web::test::TestRequest::post()
+            .uri("/api/auth/login-json")
+            .set_json(serde_json::json!({ "username": username, secret.0: secret.1 }))
+    }
+
+    fn form_login(username: &str, password: &str) -> actix_web::test::TestRequest {
+        actix_web::test::TestRequest::post()
+            .uri("/api/auth/login")
+            .set_form([("username", username), ("password", password)])
+    }
+
+    fn set_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
+        headers
+            .get_all("set-cookie")
+            .map(|value| {
+                let (pair, _) = value.to_str().unwrap().split_once(';').unwrap();
+                let (name, value) = pair.split_once('=').unwrap();
+                (name.to_owned(), value.to_owned())
+            })
+            .collect()
+    }
+
+    /// Username, password hash, status, authentication version and salt.
+    type UserFixture<'a> = (&'a str, &'a str, &'a str, i16, Option<&'a [u8]>);
+
+    /// Inserts accounts, in place of those a failed run left behind.
+    async fn reset_users(state: &crate::state::AppState, users: &[UserFixture<'_>]) {
+        for (username, password_hash, status, auth_version, salt) in users {
+            state
+                .db
+                .execute("DELETE FROM users WHERE username = $1", &[username])
+                .await
+                .unwrap();
+            state
+                .db
+                .execute(
+                    "INSERT INTO users (id, username, password_hash, role, status,
+                       auth_version, auth_kdf_salt)
+                     VALUES (gen_random_uuid()::text, $1, $2, 'user', $3, $4, $5)",
+                    &[username, password_hash, status, auth_version, salt],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn remove_users(state: &crate::state::AppState, usernames: &[&str]) {
+        for username in usernames {
+            state
+                .db
+                .execute("DELETE FROM users WHERE username = $1", &[username])
+                .await
+                .unwrap();
+        }
+    }
+
+    fn header_names(headers: &HeaderMap) -> Vec<String> {
+        let mut names = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn info_and_wrong_passwords_answer_alike_for_every_name() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let state = crate::state::database_test_state(1).await;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure),
+        )
+        .await;
+        let credential = URL_SAFE_NO_PAD.encode([3_u8; 32]);
+        let wrong = URL_SAFE_NO_PAD.encode([4_u8; 32]);
+        let credential_hash = bcrypt::hash(&credential, 4).unwrap();
+        let old_hash = bcrypt::hash("old password", 4).unwrap();
+        // `kim` could be typed with the Kelvin sign, which lower() folds to k.
+        let old_spelling = "J\u{f6}rg info";
+        let salt: &[u8] = &[1; 16];
+        let old_salt: &[u8] = &[2; 16];
+        reset_users(
+            &state,
+            &[
+                ("info.kim", &credential_hash, "active", 1, Some(salt)),
+                ("info.old", &old_hash, "active", 0, None),
+                ("info.disabled", &credential_hash, "disabled", 1, Some(salt)),
+                (old_spelling, &credential_hash, "active", 1, Some(old_salt)),
+            ],
+        )
+        .await;
+
+        let secret = &state.config.share_link_secret;
+        let synthetic = |submitted: &str| synthetic_auth_salt(secret, &name(submitted));
+        let mut answers = Vec::new();
+        for (submitted, expected_salt) in [
+            ("info.kim", salt.to_vec()),
+            (" Info.KIM ", salt.to_vec()),
+            ("info.\u{212a}im", synthetic("info.\u{212a}im")),
+            ("info.k\u{130}m", synthetic("info.k\u{130}m")),
+            ("info.nobody", synthetic("info.nobody")),
+            ("INFO.nobody", synthetic("info.nobody")),
+            ("info.old", synthetic("info.old")),
+            ("info.disabled", synthetic("info.disabled")),
+            (old_spelling, old_salt.to_vec()),
+            ("j\u{f6}rg info", synthetic("j\u{f6}rg info")),
+        ] {
+            let query = super::encode_query_component(submitted);
+            let request = actix_web::test::TestRequest::get()
+                .uri(&format!("/api/auth/info?username={query}"));
+            let (status, headers, body) = send!(app, request, "192.0.2.1", vec![]);
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "authVersion": 1,
+                    "salt": URL_SAFE_NO_PAD.encode(expected_salt),
+                }),
+                "{submitted}"
+            );
+            answers.push((header_names(&headers), body.len()));
+        }
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        for unusable in ["", "%20", "ali%00ce", &"a".repeat(129)] {
+            let request = actix_web::test::TestRequest::get()
+                .uri(&format!("/api/auth/info?username={unusable}"));
+            assert_eq!(send!(app, request, "192.0.2.1", vec![]).0, 400);
+        }
+
+        // A credential for an account with an old password is a wrong password,
+        // even when it is right for that password.
+        let mut refusals = Vec::new();
+        for (index, (username, credential)) in [
+            ("info.kim", &wrong),
+            ("info.nobody", &credential),
+            ("info.old", &credential),
+            ("info.disabled", &credential),
+            ("info.\u{212a}im", &credential),
+            ("info.k\u{130}m", &credential),
+            ("j\u{f6}rg info", &credential),
+            ("ali\0ce", &credential),
+            (&"a".repeat(30_000), &credential),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let login = json_login(username, ("credential", credential));
+            let (status, headers, body) =
+                send!(app, login, format!("192.0.2.{}", index + 10), vec![]);
+            if username.len() > 4_096 {
+                assert_eq!(status, 413);
+                continue;
+            }
+            refusals.push((status, header_names(&headers), body));
+        }
+        refusals.dedup();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].0, 401);
+
+        // A refused raw password takes the same time for every name.
+        for (index, username) in ["info.kim", "info.nobody", "info.old"].iter().enumerate() {
+            let login = json_login(username, ("legacyPassword", "not the password"));
+            let started = std::time::Instant::now();
+            let (status, _, _) = send!(app, login, format!("192.0.2.{}", index + 30), vec![]);
+            assert_eq!(status, 401, "{username}");
+            assert!(started.elapsed() >= crate::passwords::RAW_PASSWORD_REFUSAL_TIME);
+        }
+
+        for (username, secret) in [
+            ("INFO.kim", ("credential", credential.as_str())),
+            ("info.old", ("legacyPassword", "old password")),
+            (old_spelling, ("credential", credential.as_str())),
+        ] {
+            let login = json_login(username, secret);
+            assert_eq!(send!(app, login, "192.0.2.90", vec![]).0, 200, "{username}");
+        }
+
+        remove_users(
+            &state,
+            &["info.kim", "info.old", "info.disabled", old_spelling],
+        )
+        .await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn strangers_cannot_use_up_the_sign_in_attempts_of_the_owner() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(2).await;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure),
+        )
+        .await;
+        let password_hash = bcrypt::hash("right password", 4).unwrap();
+        reset_users(
+            &state,
+            &[
+                ("lockout.owner", &password_hash, "active", 0, None),
+                ("lockout.other", &password_hash, "active", 0, None),
+            ],
+        )
+        .await;
+        let right = ("legacyPassword", "right password");
+        let wrong = ("legacyPassword", "wrong password");
+
+        // The owner signed in from home, as a browser and as a program that
+        // keeps no cookies. The other account has a device cookie as well.
+        let home = "198.51.100.1";
+        let (status, headers, _) = send!(app, json_login("Lockout.Owner", right), home, vec![]);
+        assert_eq!(status, 200);
+        let cookies = set_cookies(&headers);
+        assert_eq!(
+            cookies
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [SESSION_COOKIE, DEVICE_COOKIE],
+            "clients that read one cookie expect the session first"
+        );
+        let session = format!("{SESSION_COOKIE}={}", cookies[0].1);
+        let device = format!("{DEVICE_COOKIE}={}", cookies[1].1);
+        let (status, headers, _) = send!(
+            app,
+            form_login("lockout.other", "right password"),
+            "198.51.100.2",
+            vec![]
+        );
+        assert_eq!(status, 303);
+        let foreign_device = format!("{DEVICE_COOKIE}={}", set_cookies(&headers)[1].1);
+        let stored = state
+            .db
+            .query_one(
+                "SELECT source_hash FROM sessions
+                 INNER JOIN users ON users.id = sessions.user_id
+                 WHERE username = 'lockout.owner'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, Vec<u8>>("source_hash");
+        assert_eq!(
+            stored,
+            login_source_hash(
+                &state.config.share_link_secret,
+                &name("lockout.owner"),
+                home.parse().unwrap()
+            )
+        );
+
+        // A hundred wrong passwords, from ten networks with ten attempts each.
+        for network in 1..=10 {
+            for attempt in 0..10 {
+                let address = format!("203.0.113.{network}");
+                let status = if attempt % 2 == 0 {
+                    send!(app, json_login("lockout.owner", wrong), address, vec![]).0
+                } else {
+                    let (status, headers, _) = send!(
+                        app,
+                        form_login("lockout.owner", "wrong password"),
+                        address,
+                        vec![]
+                    );
+                    assert_eq!(headers.get("location").unwrap(), "/login?error=invalid");
+                    if status == 303 { 401 } else { status }
+                };
+                assert_eq!(status, 401);
+            }
+        }
+
+        // The account takes no more guesses from anywhere, right or wrong.
+        for (cookies, address) in [
+            (vec![], "203.0.113.50"),
+            (vec![foreign_device.as_str()], "203.0.113.51"),
+            // The address belongs to a session, but of the other account.
+            (vec![], "198.51.100.2"),
+        ] {
+            for request in [
+                json_login("lockout.owner", right),
+                form_login("lockout.owner", "right password"),
+            ] {
+                assert_eq!(send!(app, request, address, cookies.clone()).0, 429);
+            }
+        }
+        // Other accounts are not affected.
+        let other = json_login("lockout.other", right);
+        assert_eq!(send!(app, other, "203.0.113.52", vec![]).0, 200);
+
+        // The owner gets in: at home without a cookie, elsewhere with it.
+        let at_home = json_login("lockout.owner", right);
+        assert_eq!(send!(app, at_home, home, vec![]).0, 200);
+        let at_home = form_login("lockout.owner", "right password");
+        assert_eq!(send!(app, at_home, home, vec![]).0, 303);
+        let roaming = form_login("lockout.owner", "right password");
+        let (status, headers, _) = send!(app, roaming, "203.0.113.60", vec![device.as_str()]);
+        assert_eq!(status, 303);
+        assert_eq!(headers.get("location").unwrap(), "/files");
+
+        // Signing in again renews the cookie and keeps the device's id, so it
+        // has ten attempts and not ten per sign-in.
+        let secret = &state.config.share_link_secret;
+        let device_id = |token: &str| {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            verify_device_token(secret, &name("lockout.owner"), token, now).unwrap()
+        };
+        let renewed = set_cookies(&headers)[1].1.clone();
+        assert_eq!(device_id(&renewed), device_id(&cookies[1].1));
+        let renewed = format!("{DEVICE_COOKIE}={renewed}");
+        for attempt in 2..=11 {
+            let guess = json_login("lockout.owner", wrong);
+            let address = format!("203.0.113.{}", 100 + attempt);
+            let status = send!(app, guess, address, vec![renewed.as_str()]).0;
+            assert_eq!(status, if attempt <= 10 { 401 } else { 429 });
+        }
+
+        // Signing out ends the session and leaves the device known.
+        let csrf: String = state
+            .db
+            .query_one(
+                "SELECT csrf_token FROM sessions WHERE token_hash = $1",
+                &[&crate::auth::hash_session_token(&cookies[0].1).as_slice()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let logout = actix_web::test::TestRequest::post()
+            .uri("/api/auth/logout")
+            .set_form([("csrf_token", csrf.as_str())]);
+        let (status, headers, _) =
+            send!(app, logout, home, vec![session.as_str(), device.as_str()]);
+        assert_eq!(status, 303);
+        assert_eq!(
+            set_cookies(&headers),
+            [(SESSION_COOKIE.to_owned(), String::new())]
+        );
+
+        remove_users(&state, &["lockout.owner", "lockout.other"]).await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn the_sign_in_form_has_a_small_body() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure),
+        )
+        .await;
+
+        let location = |headers: &HeaderMap| headers.get("location").cloned();
+        // A password as long as the JSON route takes still fits.
+        let long_password = "\u{f6}".repeat(2_000);
+        let login = form_login("form.nobody", &long_password);
+        let (status, headers, _) = send!(app, login, "192.0.2.1", vec![]);
+        assert_eq!(status, 303);
+        assert_eq!(location(&headers).unwrap(), "/login?error=invalid");
+        let login = form_login("form.nobody", &"a".repeat(13_000));
+        assert_eq!(send!(app, login, "192.0.2.1", vec![]).0, 400);
+
+        // Names that no account can have are wrong without a try.
+        for username in ["", " ", "form\0nobody", &"a".repeat(129)] {
+            for _ in 0..11 {
+                let login = form_login(username, "password");
+                let (status, headers, _) = send!(app, login, "192.0.2.2", vec![]);
+                assert_eq!(status, 303);
+                assert_eq!(location(&headers).unwrap(), "/login?error=invalid");
+            }
+        }
+        // Other methods get the answer they get on the JSON route.
+        let get =
+            |route: &str| actix_web::test::TestRequest::get().uri(&format!("/api/auth/{route}"));
+        let (status, headers, _) = send!(app, get("login"), "192.0.2.2", vec![]);
+        let (json_status, json_headers, _) = send!(app, get("login-json"), "192.0.2.2", vec![]);
+        assert_eq!(
+            (status, headers.get("allow")),
+            (json_status, json_headers.get("allow"))
+        );
+        assert_eq!(status, 405);
     }
 
     #[test]

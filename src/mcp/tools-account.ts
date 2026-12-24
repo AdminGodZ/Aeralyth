@@ -1,7 +1,13 @@
 import type { AdminUser, ProfileUpdate, VaultAccount } from "@/mcp/account";
+import { printable } from "@/mcp/printable";
 import type { AeralythSession } from "@/mcp/session";
 import type { JsonSchema, ToolDefinition } from "@/mcp/stdio-server";
-import { formatBytes, formatDate, text } from "@/mcp/tool-helpers";
+import {
+  formatBytes,
+  formatDate,
+  readOnlyAnnotations,
+  text,
+} from "@/mcp/tool-helpers";
 
 const usernameProperty: JsonSchema = {
   type: "string",
@@ -11,20 +17,24 @@ const usernameProperty: JsonSchema = {
     "Account name: 3 to 32 letters, digits, dots, dashes or underscores.",
 };
 const roleProperty: JsonSchema = { type: "string", enum: ["user", "admin"] };
+const MAX_CURSOR_LENGTH = 512;
 const passwordProperty: JsonSchema = {
   type: "string",
   minLength: 12,
   maxLength: 128,
 };
 
-const adminAnnotations = {
-  readOnlyHint: false,
-  destructiveHint: false,
-  openWorldHint: false,
-} as const;
+/** A username, with the display name the person chose, if any. */
+function formatPerson(user: {
+  username: string;
+  displayName: string | null;
+}): string {
+  const name = printable(user.username);
+  return user.displayName ? `${name} (${printable(user.displayName)})` : name;
+}
 
 function formatUser(user: AdminUser): string {
-  return `${user.username}${user.displayName ? ` (${user.displayName})` : ""}  (${user.role}, ${user.status}, id ${user.id}, since ${formatDate(user.createdAt)})`;
+  return `${formatPerson(user)}  (${printable(user.role)}, ${printable(user.status)}, id ${printable(user.id)}, since ${formatDate(user.createdAt)})`;
 }
 
 export function createAccountTools(
@@ -42,7 +52,7 @@ export function createAccountTools(
         properties: {},
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: readOnlyAnnotations,
       handler: (_args, { signal }) =>
         session.run(
           async () => {
@@ -51,10 +61,10 @@ export function createAccountTools(
             const { user, fingerprint } = await account.info(signal);
             return text(
               [
-                `Signed in to ${session.origin} as ${user.username}${user.displayName ? ` (${user.displayName})` : ""}, ${user.role}, ${user.status}.`,
-                `User id: ${user.id}`,
+                `Signed in to ${session.origin} as ${formatPerson(user)}, ${printable(user.role)}, ${printable(user.status)}.`,
+                `User id: ${printable(user.id)}`,
                 `Key fingerprint: ${fingerprint ?? "not available"}`,
-                `Theme: ${user.themePreference}; accent color ${user.accentColor}`,
+                `Theme: ${printable(user.themePreference)}; accent color ${printable(user.accentColor)}`,
                 `Trash keeps items for ${formatMinutes(user.trashRetentionMinutes)}.`,
                 `Vault locks in the browser after ${formatMinutes(user.vaultAutoLockMinutes)} idle.`,
                 `Ask before zipping folder downloads: ${user.folderZipPromptEnabled ? "yes" : "no"}`,
@@ -75,7 +85,7 @@ export function createAccountTools(
         properties: {},
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: readOnlyAnnotations,
       handler: (_args, { signal }) =>
         session.run(
           async () => {
@@ -101,7 +111,7 @@ export function createAccountTools(
       name: "update_profile",
       title: "Update profile and settings",
       description:
-        "Change the display name, profile picture, theme, accent color, trash retention, browser vault auto-lock or the folder-zip prompt. Give only what should change.",
+        "Change the display name, profile picture, theme, accent color, browser vault auto-lock or the folder-zip prompt. Give only what should change; a replaced or removed profile picture is deleted. How long the trash keeps items is set with set_trash_retention.",
       inputSchema: {
         type: "object",
         properties: {
@@ -111,12 +121,6 @@ export function createAccountTools(
             type: "string",
             maxLength: 7,
             description: "Hex color like #1a2b3c.",
-          },
-          trash_retention_minutes: {
-            type: "integer",
-            minimum: 1,
-            maximum: 525_600,
-            description: "How long the trash keeps items before deleting them.",
           },
           vault_auto_lock_minutes: {
             type: "integer",
@@ -137,9 +141,13 @@ export function createAccountTools(
         },
         additionalProperties: false,
       },
+      movedArguments: {
+        trash_retention_minutes:
+          "trash_retention_minutes is no longer part of update_profile, and nothing was changed. Use the tool set_trash_retention with minutes instead.",
+      },
       annotations: {
         readOnlyHint: false,
-        destructiveHint: false,
+        destructiveHint: true,
         idempotentHint: true,
         openWorldHint: false,
       },
@@ -150,9 +158,6 @@ export function createAccountTools(
               displayName: args.display_name as string | undefined,
               themePreference: args.theme as ProfileUpdate["themePreference"],
               accentColor: args.accent_color as string | undefined,
-              trashRetentionMinutes: args.trash_retention_minutes as
-                | number
-                | undefined,
               vaultAutoLockMinutes: args.vault_auto_lock_minutes as
                 | number
                 | undefined,
@@ -171,6 +176,46 @@ export function createAccountTools(
         ),
     },
     {
+      name: "set_trash_retention",
+      title: "Set trash retention",
+      description:
+        "Set how long the trash keeps items before they are deleted for good. This applies to what is in the trash now: anything that has been there for longer is deleted soon afterwards, and nothing brings it back. account_info shows the current time.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          minutes: {
+            type: "integer",
+            minimum: 1,
+            maximum: 525_600,
+            description: "Minutes the trash keeps items (a day is 1440).",
+          },
+        },
+        required: ["minutes"],
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      handler: (args, { signal }) =>
+        session.run(
+          async (connection) => {
+            const minutes = args.minutes as number;
+            await account.updateProfile(
+              connection,
+              { trashRetentionMinutes: minutes },
+              signal,
+            );
+            return text(
+              `The trash now keeps items for ${formatMinutes(minutes)}. Anything that has been in it for longer is deleted for good.`,
+            );
+          },
+          { repeatable: false },
+        ),
+    },
+    {
       name: "change_password",
       title: "Change password",
       description:
@@ -184,6 +229,7 @@ export function createAccountTools(
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
+        idempotentHint: false,
         openWorldHint: false,
       },
       handler: (args, { signal }) =>
@@ -219,7 +265,7 @@ export function createAccountTools(
         },
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: readOnlyAnnotations,
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -233,21 +279,23 @@ export function createAccountTools(
                     signal,
                     maxEntries: 1,
                   })
-                ).path ?? folderId,
+                ).path ?? printable(folderId),
               signal,
             );
             if (cursor === undefined) {
               return text(
-                `Cursor: ${result.cursor}\nPass it as cursor later to see what changed after now.`,
+                `Cursor: ${printable(result.cursor)}\nPass it as cursor later to see what changed after now.`,
               );
             }
             if (result.reset) {
               return text(
-                `Too much changed (or the cursor is too old) to list. List the folders you care about again.\nNew cursor: ${result.cursor}`,
+                `Too much changed (or the cursor is too old) to list. List the folders you care about again.\nNew cursor: ${printable(result.cursor)}`,
               );
             }
             if (result.changes.length === 0) {
-              return text(`Nothing changed.\nCursor: ${result.cursor}`);
+              return text(
+                `Nothing changed.\nCursor: ${printable(result.cursor)}`,
+              );
             }
             return text(
               [
@@ -255,7 +303,7 @@ export function createAccountTools(
                   (change) =>
                     `- ${change.scope}${change.folders.length > 0 ? `: ${change.folders.join(", ")}` : ""}`,
                 ),
-                `Cursor: ${result.cursor}`,
+                `Cursor: ${printable(result.cursor)}`,
               ].join("\n"),
             );
           },
@@ -272,12 +320,12 @@ export function createAccountTools(
         properties: {
           query: { type: "string", maxLength: 100 },
           limit: { type: "integer", minimum: 1, maximum: 100 },
-          users_cursor: { type: "string", maxLength: 512 },
-          invitations_cursor: { type: "string", maxLength: 512 },
+          users_cursor: { type: "string", maxLength: MAX_CURSOR_LENGTH },
+          invitations_cursor: { type: "string", maxLength: MAX_CURSOR_LENGTH },
         },
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: readOnlyAnnotations,
       handler: (args, { signal }) =>
         session.run(
           async () => {
@@ -298,17 +346,19 @@ export function createAccountTools(
                 "Users:",
                 ...page.users.map((user) => `- ${formatUser(user)}`),
                 ...(page.usersHasMore
-                  ? [`More users: pass users_cursor ${page.usersNextCursor}`]
+                  ? [
+                      `More users: pass users_cursor ${printable(page.usersNextCursor ?? "", MAX_CURSOR_LENGTH)}`,
+                    ]
                   : []),
                 "Invitations:",
                 ...(page.invitations.length === 0 ? ["- none"] : []),
                 ...page.invitations.map(
                   (invitation) =>
-                    `- ${invitation.invitedUsername}  (${invitation.role}, ${invitation.status}, expires ${formatDate(invitation.expiresAt)}, by ${invitation.createdByUsername})`,
+                    `- ${printable(invitation.invitedUsername)}  (${printable(invitation.role)}, ${printable(invitation.status)}, expires ${formatDate(invitation.expiresAt)}, by ${printable(invitation.createdByUsername)})`,
                 ),
                 ...(page.invitationsHasMore
                   ? [
-                      `More invitations: pass invitations_cursor ${page.invitationsNextCursor}`,
+                      `More invitations: pass invitations_cursor ${printable(page.invitationsNextCursor ?? "", MAX_CURSOR_LENGTH)}`,
                     ]
                   : []),
               ].join("\n"),
@@ -328,7 +378,12 @@ export function createAccountTools(
         required: ["username"],
         additionalProperties: false,
       },
-      annotations: adminAnnotations,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -356,7 +411,12 @@ export function createAccountTools(
         required: ["username"],
         additionalProperties: false,
       },
-      annotations: adminAnnotations,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -382,7 +442,12 @@ export function createAccountTools(
         required: ["username"],
         additionalProperties: false,
       },
-      annotations: { ...adminAnnotations, destructiveHint: true },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -413,7 +478,12 @@ export function createAccountTools(
         required: ["username", "password"],
         additionalProperties: false,
       },
-      annotations: adminAnnotations,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -446,7 +516,12 @@ export function createAccountTools(
         required: ["username"],
         additionalProperties: false,
       },
-      annotations: { ...adminAnnotations, idempotentHint: true },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -477,7 +552,12 @@ export function createAccountTools(
         required: ["username"],
         additionalProperties: false,
       },
-      annotations: { ...adminAnnotations, destructiveHint: true },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
@@ -486,7 +566,7 @@ export function createAccountTools(
               args.username as string,
               signal,
             );
-            return text(`Deleted the account ${user.username}.`);
+            return text(`Deleted the account ${printable(user.username)}.`);
           },
           { repeatable: false },
         ),
@@ -501,12 +581,17 @@ export function createAccountTools(
         properties: {},
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: readOnlyAnnotations,
       handler: (_args, { signal }) =>
         session.run(
           async () =>
             text(
-              JSON.stringify(await account.storageOverview(signal), null, 2),
+              JSON.stringify(
+                await account.storageOverview(signal),
+                (_key, value) =>
+                  typeof value === "string" ? printable(value) : value,
+                2,
+              ),
             ),
           { repeatable: true },
         ),

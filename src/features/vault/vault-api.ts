@@ -12,10 +12,20 @@ import type {
   VaultSetupPayload,
   VaultShareNodeSnapshot,
   VaultSharePreparationPlan,
+  VaultShareRecipient,
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
-import { fromBase64Url, toArrayBuffer } from "@/features/vault/protocol";
+import {
+  fromBase64Url,
+  toArrayBuffer,
+  toBase64Url,
+} from "@/features/vault/protocol";
 import { sendWithProgress } from "@/features/vault/send-with-progress";
+import {
+  rememberEndedShare,
+  rememberShareEpoch,
+} from "@/features/vault/share-epoch-memory";
+import type { VaultShareKeyBindingInput } from "@/features/vault/vault-messages";
 import {
   encodeCreateShareLinkPublication,
   encodeCreateSharePublication,
@@ -143,13 +153,7 @@ export type VaultEpochRotationPlan = {
   pendingEpoch: number;
   fenceSnapshotHash: string;
   nodes: VaultShareNodeSnapshot[];
-  retainedRecipients: Array<{
-    userId: string;
-    keyVersion: number;
-    x25519PublicKey: string;
-    ed25519PublicKey: string;
-    fingerprintSha256: string;
-  }>;
+  retainedRecipients: Array<Omit<VaultShareRecipient, "username">>;
   recordVersion: number;
   previousRecordHash: string;
 };
@@ -527,9 +531,7 @@ export async function getVaultAccountState(
  * Proof that the caller knows the account password. The API refuses to create
  * a vault for a session that cannot give one.
  */
-export type AccountPasswordProof =
-  | { currentCredential: string }
-  | { legacyPassword: string };
+export type AccountPasswordProof = { currentCredential: string };
 
 export function setupVault(
   csrfToken: string,
@@ -803,10 +805,44 @@ export async function publishVaultFoldersBatch(
   );
 }
 
-export function getShareSyncJobs(
-  signal?: AbortSignal,
-): Promise<{ jobs: VaultShareSyncJob[] }> {
+export function getShareSyncJobs(signal?: AbortSignal): Promise<{
+  jobs: VaultShareSyncJob[];
+  /** Whether owner keys from before they named the shared item remain. */
+  unboundShareKeys?: boolean;
+}> {
   return vaultRequest("/api/vault/share-sync-jobs", { signal });
+}
+
+/** An earlier owner key with the evidence for which item it was made. */
+export type VaultUnboundShareKey = VaultShareKeyBindingInput;
+
+/** The unbound owner keys after `after`, in order of their share ID. */
+export function getUnboundShareKeys(
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<{ shareKeys: VaultUnboundShareKey[]; hasMore: boolean }> {
+  const search = after ? `?${new URLSearchParams({ after })}` : "";
+  return vaultRequest(`/api/vault/share-keys/unbound${search}`, { signal });
+}
+
+/** Replaces an unbound owner key with the one that names the shared item. */
+export async function publishBoundShareKey(
+  csrfToken: string,
+  previous: VaultUnboundShareKey,
+  ownerKey: { wrapperId: Uint8Array; ciphertext: Uint8Array },
+  signal?: AbortSignal,
+): Promise<void> {
+  await vaultMutation(
+    `/api/vault/share-keys/${encodeURIComponent(previous.shareId)}/bind`,
+    csrfToken,
+    {
+      epoch: previous.epoch,
+      previousWrapperId: previous.wrapperId,
+      wrapperId: toBase64Url(ownerKey.wrapperId),
+      ciphertext: toBase64Url(ownerKey.ciphertext),
+    },
+    signal,
+  );
 }
 
 export async function publishShareDirectory(
@@ -940,6 +976,8 @@ export function getVaultMetadataPlans(
   snapshot?: string,
 ): Promise<{
   plans: VaultMetadataPlan[];
+  /** Requested nodes without a plan; the others are not affected by them. */
+  unavailable?: Array<{ nodeId: string; status: number }>;
   continuation?: number;
   snapshot?: string;
 }> {
@@ -1057,6 +1095,7 @@ export async function getVaultFolderMetadataReferences(
     return [
       {
         nodeId: entry.id,
+        access: view === "shared" ? ("shared" as const) : ("owned" as const),
         parentId: entry.parentId,
         recordVersion: entry.vaultRecordVersion,
         recordHash: entry.vaultRecordHash,
@@ -1076,9 +1115,14 @@ export function getVaultIdentity(
   });
 }
 
+/** Records that this account confirmed someone's keys, with its signature. */
 export async function trustVaultIdentity(
   csrfToken: string,
-  identity: VaultPublicIdentity,
+  identity: Pick<
+    VaultShareRecipient,
+    "userId" | "keyVersion" | "fingerprintSha256"
+  >,
+  acceptanceSignature: string,
   signal?: AbortSignal,
 ): Promise<void> {
   await vaultMutation(
@@ -1087,6 +1131,7 @@ export async function trustVaultIdentity(
     {
       keyVersion: identity.keyVersion,
       fingerprintSha256: identity.fingerprintSha256,
+      acceptanceSignature,
     },
     signal,
   );
@@ -1208,6 +1253,7 @@ export async function revokeVaultShareLink(
     { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } },
     true,
   );
+  rememberEndedShare(shareId);
 }
 
 export function getOwnedVaultShares(
@@ -1256,7 +1302,7 @@ export function getPendingVaultEpochRotation(
   );
 }
 
-export function publishVaultEpochRotation(
+export async function publishVaultEpochRotation(
   csrfToken: string,
   shareId: string,
   epoch: number,
@@ -1275,9 +1321,9 @@ export function publishVaultEpochRotation(
     ...payload,
     fenceSnapshotHash: fromBase64Url(payload.fenceSnapshotHash),
   });
-  return runVaultRecursiveOperation(
+  const published = await runVaultRecursiveOperation(
     () =>
-      vaultBinaryMutation(
+      vaultBinaryMutation<VaultShareMutation>(
         `/api/vault/shares/${encodeURIComponent(shareId)}/epochs/${epoch}/publish`,
         csrfToken,
         publication,
@@ -1285,6 +1331,8 @@ export function publishVaultEpochRotation(
       ),
     signal,
   );
+  rememberShareEpoch(shareId, epoch);
+  return published;
 }
 
 export async function abortVaultEpochRotation(

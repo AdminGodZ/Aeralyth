@@ -15,6 +15,11 @@ pub const AAD_SCHEMA_ID: u64 = 1;
 pub const CRYPTO_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 pub const UPLOAD_PART_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: u64 = 2_415_919_104;
+/// A manifest holds one item's name, type, size and dates.
+pub const MAX_MANIFEST_CIPHERTEXT: usize = 64 * 1024;
+/// A wrapper or envelope seals one 32-byte key. The rest is room for a later
+/// key format, not for data that belongs in a file.
+const MAX_SEALED_KEY_BYTES: usize = 1_024;
 pub const ARGON2ID_ALGORITHM: &str = "argon2id13";
 pub const ARGON2ID_OPERATIONS: u64 = 3;
 pub const ARGON2ID_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
@@ -294,7 +299,7 @@ pub fn decode_wrapper_material(canonical: Bytes) -> Result<DecodedWrapper, Proto
     reader.expect_key(9)?;
     let record_version = reader.read_uint()?;
     reader.expect_key(10)?;
-    let ciphertext = reader.read_bytes(65_536)?;
+    let ciphertext = reader.read_bytes(MAX_SEALED_KEY_BYTES)?;
     reader.expect_key(11)?;
     let aad_schema_id = reader.read_uint()?;
     reader.finish()?;
@@ -347,7 +352,7 @@ fn validate_wrapper_fields(
         || aad_schema_id != AAD_SCHEMA_ID
         || !matches!(kind, 1..=4)
         || record_version == 0
-        || !(16..=65_536).contains(&ciphertext_len)
+        || !(16..=MAX_SEALED_KEY_BYTES).contains(&ciphertext_len)
     {
         return Err(ProtocolError::new("wrapper protocol fields are invalid"));
     }
@@ -406,7 +411,7 @@ pub fn verify_share_envelope_material(
     reader.expect_key(15)?;
     let encapsulated_key = reader.read_fixed_bytes::<32>()?;
     reader.expect_key(16)?;
-    let ciphertext = reader.read_bytes(65_536)?;
+    let ciphertext = reader.read_bytes(MAX_SEALED_KEY_BYTES)?;
     reader.expect_key(17)?;
     let aad_schema_id = reader.read_uint()?;
     reader.expect_key(18)?;
@@ -432,7 +437,7 @@ pub fn verify_share_envelope_material(
         || recipient_key_version == 0
         || permissions != 1
         || record_version == 0
-        || !(48..=65_536).contains(&ciphertext.len())
+        || !(48..=MAX_SEALED_KEY_BYTES).contains(&ciphertext.len())
         || (record_version == 1) != previous_record_hash.is_none()
         || (format_version == FORMAT_VERSION && wrapper_hashes.is_empty())
         || (format_version == SHARE_ENVELOPE_VERSION
@@ -509,7 +514,7 @@ pub fn verify_decoded_node_record(
     wrappers: &[DecodedWrapper],
     ed25519_public_key: &[u8],
 ) -> Result<VerifiedNodeRecord, ProtocolError> {
-    if encrypted_manifest.len() < 16 || encrypted_manifest.len() > 1_048_576 {
+    if !(16..=MAX_MANIFEST_CIPHERTEXT).contains(&encrypted_manifest.len()) {
         return Err(ProtocolError::new("encrypted manifest length is invalid"));
     }
     if sha256(encrypted_manifest) != bootstrap.manifest_hash {

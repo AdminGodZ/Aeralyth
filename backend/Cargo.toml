@@ -5,10 +5,12 @@ edition = "2024"
 
 [dependencies]
 actix-multipart = "0.8.9"
-actix-web = "4"
+# The default features without "http2": the API listens on plain HTTP/1.1.
+actix-web = { version = "4", default-features = false, features = ["compat", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "macros", "unicode", "ws"] }
 aws-config = "1"
 aws-credential-types = "1"
-aws-sdk-s3 = "1"
+# The default features without "rustls", which only adds the SDK's old client.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 aws-smithy-runtime-api = "1"
 aws-types = "1"
 base64 = "0.23.1"

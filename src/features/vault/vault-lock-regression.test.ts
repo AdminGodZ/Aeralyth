@@ -32,7 +32,7 @@ describe("vault lock lifecycle", () => {
     expect(source).not.toContain('addEventListener("pagehide"');
   });
 
-  it("binds the resume record to the server session and a non-extractable root key", () => {
+  it("encrypts the root key in the resume record with the server session", () => {
     const source = readFileSync(
       resolve(import.meta.dirname, "vault.worker.ts"),
       "utf8",
@@ -45,16 +45,14 @@ describe("vault lock lifecycle", () => {
       .split("async function resumeVaultSession(")[1]
       ?.split("async function persistVaultResumeSession(")[0];
 
-    expect(storedSession).toContain("sessionBindingHash: string");
     expect(storedSession).toContain("identityFingerprint: string");
-    expect(storedSession).toContain("rootKey: CryptoKey");
+    expect(storedSession).toContain("sealedRoot: ArrayBuffer");
+    expect(storedSession).not.toContain("CryptoKey");
     expect(storedSession).not.toContain("password");
     expect(resumeValidation).toContain(
       "!validVaultResumeExpiration(stored.expiresAt, now)",
     );
-    expect(resumeValidation).toContain(
-      "stored.sessionBindingHash !== sessionBindingHash",
-    );
+    expect(resumeValidation).toContain("resumeSealKey(sessionBinding,");
     expect(resumeValidation).toContain(
       "stored.identityFingerprint !== material.identity.fingerprintSha256",
     );

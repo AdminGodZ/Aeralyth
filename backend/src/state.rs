@@ -30,11 +30,15 @@ pub struct AppState {
     pub inline_windows: MutationLimiter,
     pub recursive_operation_limiter: QueuedMutationLimiter,
     pub interactive_operation_limiter: QueuedMutationLimiter,
+    /// Share links are open to anyone, so their visitors never wait in the two
+    /// queues above, which signed-in people need.
+    pub link_operation_limiter: QueuedMutationLimiter,
     pub storage_operations: AsyncOperationService,
     // Signing is bounded separately so provider latency cannot starve it.
     pub url_signing: AsyncOperationService,
     pub vault_validation: VaultValidationService,
     pub interactive_validation: VaultValidationService,
+    pub link_validation: VaultValidationService,
 }
 
 #[derive(Clone)]
@@ -343,6 +347,13 @@ impl VaultValidationService {
         (service(interactive), service(bulk))
     }
 
+    /// Decoding for visitors of share links, apart from both classes of
+    /// `partition`. It has as many workers as one of their users may occupy.
+    pub fn for_links(workers: usize, per_user: usize, queue: usize) -> Self {
+        let workers = per_user.min(workers.div_ceil(2));
+        Self::new(workers, workers, queue, queue)
+    }
+
     pub fn observed(mut self, metrics: Metrics, class: &'static str) -> Self {
         self.observation = Some((metrics, class));
         self
@@ -439,6 +450,19 @@ impl QueuedMutationLimiter {
         )
     }
 
+    /// The budget for visitors of share links, on top of both classes of
+    /// `partition`. One client gets the workers and the queue that one user has
+    /// for browsing. There are no more workers than that, because each may hold
+    /// a request connection.
+    pub fn for_links(workers: usize, per_user: usize, queue: usize, per_user_queue: usize) -> Self {
+        let workers = Self::link_workers(workers, per_user);
+        Self::new(workers, workers, queue, per_user_queue)
+    }
+
+    pub fn link_workers(workers: usize, per_user: usize) -> usize {
+        per_user.min(workers.div_ceil(2))
+    }
+
     /// Takes a free worker without waiting. Tokio semaphores hand released
     /// permits to queued waiters first, so this cannot overtake the queue.
     pub fn try_acquire_now(&self, user_id: &str) -> Option<QueuedMutationPermit> {
@@ -498,6 +522,26 @@ impl AppState {
         let result = self.interactive_operation_limiter.acquire(user_id).await;
         self.metrics
             .record_admission_wait("interactive", started.elapsed(), result.is_ok());
+        result
+    }
+
+    /// Admits a request that a share link's visitor may send without signing
+    /// in. `client` identifies where it came from; the caller chooses the link
+    /// id and the token, so those cannot share out the budget.
+    pub async fn acquire_link_operation(
+        &self,
+        client: &str,
+    ) -> Result<QueuedMutationPermit, LoadShedError> {
+        if let Some(permit) = self.link_operation_limiter.try_acquire_now(client) {
+            self.metrics
+                .record_admission_wait("link", Duration::ZERO, true);
+            return Ok(permit);
+        }
+        self.db.release_request_connection().await;
+        let started = Instant::now();
+        let result = self.link_operation_limiter.acquire(client).await;
+        self.metrics
+            .record_admission_wait("link", started.elapsed(), result.is_ok());
         result
     }
 }
@@ -646,10 +690,12 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
         upload_control_limiter: MutationLimiter::new(8, 4),
         recursive_operation_limiter,
         interactive_operation_limiter,
+        link_operation_limiter: QueuedMutationLimiter::for_links(2, 1, 8, 4),
         storage_operations: AsyncOperationService::new(1, 1, 4, 2),
         url_signing: AsyncOperationService::new(1, 1, 4, 2),
         vault_validation: VaultValidationService::new(1, 1, 4, 2),
         interactive_validation: VaultValidationService::new(1, 1, 4, 2),
+        link_validation: VaultValidationService::for_links(1, 1, 4),
     })
 }
 
@@ -920,6 +966,10 @@ mod tests {
                 "pub async fn acquire_interactive_operation(",
                 "interactive_operation_limiter",
             ),
+            (
+                "pub async fn acquire_link_operation(",
+                "link_operation_limiter",
+            ),
         ] {
             let helper = source
                 .split_once(start)
@@ -962,6 +1012,76 @@ mod tests {
         );
         drop((browse, bulk_progress));
     }
+    #[actix_web::test]
+    async fn link_visitors_cannot_take_capacity_from_signed_in_users() {
+        // The defaults for a pool of eight connections.
+        let (interactive, bulk) = QueuedMutationLimiter::partition(6, 2, 48, 16);
+        let links = QueuedMutationLimiter::for_links(6, 2, 48, 16);
+
+        // One visitor may use every link worker, as much as one link had when
+        // it was served from the interactive class.
+        let mut held = Vec::new();
+        while let Some(permit) = links.try_acquire_now("visitor") {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), 2);
+
+        let mut waiting = Vec::new();
+        for index in 0..200 {
+            let links = links.clone();
+            waiting.push(actix_web::rt::spawn(async move {
+                links.acquire(&format!("client-{}", index / 20)).await
+            }));
+        }
+        while links.admission.global.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // The links are full, and every place of the other classes is free.
+        for (class, workers) in [(&interactive, 3), (&bulk, 3)] {
+            let permits = (0..workers)
+                .map(|index| {
+                    class
+                        .try_acquire_now(&format!("user-{index}"))
+                        .expect("a signed-in user finds an idle worker")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(permits.len(), workers);
+            assert_eq!(class.admission.global.available_permits(), 24 - workers);
+        }
+        let refused = links.acquire("late").await.err().expect("links are full");
+        assert_eq!(
+            refused.error_response().status(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // One client cannot fill the queue by itself.
+        for task in waiting {
+            task.abort();
+        }
+        drop(held);
+        while links.admission.global.available_permits() < 48 {
+            tokio::task::yield_now().await;
+        }
+        let mut places = Vec::new();
+        while let Ok(place) = links.admission.try_acquire("flooder") {
+            places.push(place);
+        }
+        assert_eq!(places.len(), 16);
+        drop(links.try_acquire_now("visitor").expect("room for others"));
+    }
+
+    #[test]
+    fn link_budgets_fit_every_configuration() {
+        for workers in 1..=16 {
+            for per_user in 1..=workers {
+                let links = QueuedMutationLimiter::for_links(workers, per_user, workers, per_user);
+                assert!(links.limiter.per_user <= per_user);
+                VaultValidationService::for_links(workers, per_user, 32);
+            }
+        }
+    }
+
     #[actix_web::test]
     #[ignore = "requires an initialized PostgreSQL test database"]
     async fn storage_admission_wait_releases_the_request_pool() {

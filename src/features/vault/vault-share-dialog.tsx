@@ -34,7 +34,12 @@ import {
 } from "@/components/ui/select";
 import { useRealtimeActivity } from "@/features/realtime/realtime-provider";
 import { formatShareDateTime } from "@/features/sharing/share-dates";
-import { randomPrefixedId } from "@/features/vault/protocol";
+import { keptRecipients } from "@/features/vault/kept-recipients";
+import { formatKeyFingerprint } from "@/features/vault/key-fingerprint";
+import {
+  randomPrefixedId,
+  type VaultShareRecipient,
+} from "@/features/vault/protocol";
 import { shareLinkUrl } from "@/features/vault/share-link-key";
 import {
   abortVaultEpochRotation,
@@ -47,11 +52,13 @@ import {
   getVaultSharePreparationPlans,
   publishVaultEpochRotation,
   revokeVaultShareLink,
+  trustVaultIdentity,
   type VaultEpochRotationPlan,
   type VaultOwnedShare,
   type VaultOwnedShareLink,
   type VaultShareLinkScope,
 } from "@/features/vault/vault-api";
+import { VaultWorkerError } from "@/features/vault/vault-client";
 import { useVault } from "@/features/vault/vault-provider";
 
 type VaultShareDialogProps = {
@@ -61,6 +68,13 @@ type VaultShareDialogProps = {
   nodeName: string;
   currentUserId: string;
   csrfToken: string;
+};
+
+/** Someone who keeps access and whose keys the new share key would go to. */
+type UnconfirmedContact = {
+  contact: VaultShareRecipient;
+  /** Continues the revocation once the keys are confirmed. */
+  retry(): Promise<void>;
 };
 
 type ExpirationChoice = "3600" | "86400" | "604800" | "2592000" | "never";
@@ -101,6 +115,9 @@ function useVaultShareDialogController({
   } | null>(null);
   useRealtimeActivity(busy);
   const [error, setError] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedContact | null>(
+    null,
+  );
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [links, setLinks] = useState<VaultOwnedShareLink[]>([]);
@@ -260,6 +277,7 @@ function useVaultShareDialogController({
       const linkKey = await vault.client.revealShareLinkKey({
         shareId: link.shareId,
         epoch: link.epoch,
+        rootNodeId: nodeId,
         wrapperId: link.ownerEpochKey.wrapperId,
         ciphertext: link.ownerEpochKey.ciphertext,
       });
@@ -314,7 +332,9 @@ function useVaultShareDialogController({
     const requestId = beginBusyRequest();
     if (requestId === null) return;
     setError(null);
+    setUnconfirmed(null);
     let pendingEpoch: number | null = null;
+    let retained: VaultShareRecipient[] = [];
     try {
       const plan = await beginVaultEpochRotation(
         csrfToken,
@@ -322,7 +342,8 @@ function useVaultShareDialogController({
         recipientId,
       );
       pendingEpoch = plan.pendingEpoch;
-      await completeRotation(share, plan, requestId);
+      retained = keptRecipients(plan, share.recipients, recipientId);
+      await completeRotation(share, plan, retained, requestId);
     } catch (failure) {
       if (pendingEpoch !== null) {
         await abortVaultEpochRotation(
@@ -331,7 +352,10 @@ function useVaultShareDialogController({
           pendingEpoch,
         ).catch(() => undefined);
       }
-      if (shareRequestRef.current === requestId) {
+      if (
+        shareRequestRef.current === requestId &&
+        !askToConfirm(failure, retained, () => revoke(share, recipientId))
+      ) {
         setError(
           failure instanceof Error
             ? failure.message
@@ -350,11 +374,21 @@ function useVaultShareDialogController({
     const requestId = beginBusyRequest();
     if (requestId === null) return;
     setError(null);
+    setUnconfirmed(null);
+    let retained: VaultShareRecipient[] = [];
     try {
       const plan = await getPendingVaultEpochRotation(share.shareId);
-      await completeRotation(share, plan, requestId);
+      retained = keptRecipients(
+        plan,
+        share.recipients,
+        share.pendingRevokedRecipientId,
+      );
+      await completeRotation(share, plan, retained, requestId);
     } catch (failure) {
-      if (shareRequestRef.current === requestId) {
+      if (
+        shareRequestRef.current === requestId &&
+        !askToConfirm(failure, retained, () => resumeRotation(share))
+      ) {
         setError(
           failure instanceof Error
             ? failure.message
@@ -366,6 +400,55 @@ function useVaultShareDialogController({
       // react-doctor-disable-next-line react-doctor/no-loading-flag-reset-outside-finally
       finishBusyRequest(requestId);
     }
+  }
+
+  /** Shows the keys to compare when the vault has no confirmation of them. */
+  function askToConfirm(
+    failure: unknown,
+    retained: VaultShareRecipient[],
+    retry: () => Promise<void>,
+  ): boolean {
+    if (
+      !(failure instanceof VaultWorkerError) ||
+      failure.code !== "CONTACT_UNCONFIRMED"
+    )
+      return false;
+    const contact = retained.find(({ userId }) =>
+      failure.message.endsWith(`:${userId}`),
+    );
+    if (!contact) return false;
+    setUnconfirmed({ contact, retry });
+    return true;
+  }
+
+  async function confirmContact(): Promise<void> {
+    if (!vault.client || !unconfirmed) return;
+    const { contact, retry } = unconfirmed;
+    const requestId = beginBusyRequest();
+    if (requestId === null) return;
+    setError(null);
+    let confirmed = false;
+    try {
+      await trustVaultIdentity(
+        csrfToken,
+        contact,
+        await vault.client.acceptContact(contact),
+      );
+      confirmed = true;
+    } catch (failure) {
+      if (shareRequestRef.current === requestId) {
+        setError(
+          failure instanceof Error
+            ? failure.message
+            : "The key could not be confirmed.",
+        );
+      }
+    } finally {
+      // This helper resets the loading state only for the request owned by this finally.
+      // react-doctor-disable-next-line react-doctor/no-loading-flag-reset-outside-finally
+      finishBusyRequest(requestId);
+    }
+    if (confirmed && shareRequestRef.current === requestId) await retry();
   }
 
   async function cancelRotation(share: VaultOwnedShare): Promise<void> {
@@ -398,6 +481,7 @@ function useVaultShareDialogController({
   async function completeRotation(
     share: VaultOwnedShare,
     plan: VaultEpochRotationPlan,
+    recipients: VaultShareRecipient[],
     requestId: number,
   ): Promise<void> {
     if (!vault.client) throw new Error("Unlock the vault first.");
@@ -413,7 +497,7 @@ function useVaultShareDialogController({
         epoch: plan.pendingEpoch,
         recordVersion: plan.recordVersion,
         previousRecordHash: plan.previousRecordHash,
-        recipients: plan.retainedRecipients,
+        recipients,
         nodes: plan.nodes,
         plans,
       },
@@ -498,6 +582,7 @@ function useVaultShareDialogController({
       shareRequestRef.current += 1;
       setCreatedUrl(null);
       setError(null);
+      setUnconfirmed(null);
       setProgress(null);
       setLoadingMoreShares(false);
     }
@@ -513,6 +598,9 @@ function useVaultShareDialogController({
     busy,
     progress,
     error,
+    unconfirmed,
+    confirmContact,
+    dismissUnconfirmed: () => setUnconfirmed(null),
     createdUrl,
     copiedId,
     links,
@@ -550,6 +638,9 @@ function VaultShareDialogView({
   busy,
   progress,
   error,
+  unconfirmed,
+  confirmContact,
+  dismissUnconfirmed,
   createdUrl,
   copiedId,
   links,
@@ -749,6 +840,44 @@ function VaultShareDialogView({
               </Button>
             ) : null}
           </div>
+        ) : null}
+
+        {unconfirmed ? (
+          <Alert>
+            <ShieldCheck className="size-4" aria-hidden="true" />
+            <AlertTitle>
+              Confirm {unconfirmed.contact.username}&apos;s encryption key
+            </AlertTitle>
+            <AlertDescription>
+              <p>
+                {unconfirmed.contact.username} keeps access and gets a new key.
+                Compare this fingerprint with the one in their profile settings,
+                by phone or in person.
+              </p>
+              <p className="font-mono text-xs break-all text-foreground">
+                {formatKeyFingerprint(unconfirmed.contact.fingerprintSha256)}
+              </p>
+              <div className="flex gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void confirmContact()}
+                >
+                  It matches
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={dismissUnconfirmed}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
         ) : null}
 
         {error ? (

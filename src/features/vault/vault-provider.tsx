@@ -22,16 +22,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
 import type { RealtimeChange } from "@/features/realtime/changes";
 import { isVaultNodeId } from "@/features/vault/node-id";
-import type {
-  VaultDownloadPlan,
-  VaultManifest,
-  VaultMetadataReference,
-  VaultUnlockMaterial,
+import {
+  assertPlanAccess,
+  planAccess,
+  type VaultAccess,
+  type VaultDownloadPlan,
+  type VaultManifest,
+  type VaultMetadataReference,
+  type VaultUnlockMaterial,
 } from "@/features/vault/protocol";
 import {
   cancelShareDirectorySyncForLock,
@@ -65,6 +69,7 @@ import {
   vaultResumeRecordExpiration,
 } from "@/features/vault/vault-preferences";
 import { persistVaultResumeSession } from "@/features/vault/vault-resume-client";
+import { deleteVaultResumeRecord } from "@/features/vault/vault-resume-store";
 import {
   clearVaultResumeMarker,
   clearVaultResumeMarkers,
@@ -97,6 +102,8 @@ type VaultContextValue = {
     nodeId: string,
     plan?: VaultDownloadPlan,
     signal?: AbortSignal,
+    /** Say "shared" only where the listing shows someone else's items. */
+    access?: VaultAccess,
   ): Promise<VaultManifest>;
   getDownloadPlans(
     nodeIds: readonly string[],
@@ -205,6 +212,9 @@ function useVaultProviderController({
           if (lockTimerRef.current) clearTimeout(lockTimerRef.current);
           lockTimerRef.current = null;
           lockDeadlineRef.current = 0;
+          // The worker that would remove its own record is gone.
+          if (resumeSessionIdRef.current)
+            void deleteVaultResumeRecord(resumeSessionIdRef.current);
           resumeSessionIdRef.current = null;
           persistedResumeExpirationRef.current = 0;
           clearVaultResumeMarkers();
@@ -486,10 +496,11 @@ function useVaultProviderController({
       nodeId: string,
       plan?: VaultDownloadPlan,
       signal?: AbortSignal,
+      access: VaultAccess = "owned",
     ): Promise<VaultManifest> => {
-      const flightKey = plan
-        ? metadataCacheKey(nodeId, plan.recordHash)
-        : nodeId;
+      const flightKey = `${access}:${
+        plan ? metadataCacheKey(nodeId, plan.recordHash) : nodeId
+      }`;
       const existing = nodeOpenFlightsRef.current.get(flightKey);
       if (existing) return waitForVaultOperation(existing, signal);
 
@@ -500,6 +511,7 @@ function useVaultProviderController({
         }
         const client = getClient();
         const nodePlan = plan ?? (await getVaultDownloadPlan(nodeId));
+        assertPlanAccess(nodePlan, access);
         let manifest: VaultManifest;
         try {
           manifest = (await client.openPlan(nodePlan)).manifest;
@@ -513,6 +525,7 @@ function useVaultProviderController({
           status: "ready",
           nodeId,
           recordHash: nodePlan.recordHash,
+          access: planAccess(nodePlan),
           manifest,
         });
         return manifest;
@@ -888,6 +901,7 @@ function VaultProviderView({
               </DialogHeader>
 
               <form
+                method="post"
                 className="space-y-4"
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -974,7 +988,7 @@ function VaultProviderView({
                   ) : (
                     <span />
                   )}
-                  <Button type="submit" disabled={busy}>
+                  <HydratedSubmitButton disabled={busy}>
                     {busy
                       ? "Working..."
                       : mode === "setup"
@@ -984,7 +998,7 @@ function VaultProviderView({
                         : mode === "recover"
                           ? "Recover vault"
                           : "Unlock"}
-                  </Button>
+                  </HydratedSubmitButton>
                 </DialogFooter>
               </form>
             </>

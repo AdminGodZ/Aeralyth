@@ -33,6 +33,7 @@ import {
   copyKindOf,
 } from "@/features/vault/copy-to-clipboard";
 import {
+  displayPreview,
   hasCachedPreview,
   MAX_PREVIEW_BYTES,
   MAX_PREVIEW_LOOKAHEAD_BYTES,
@@ -289,7 +290,7 @@ function PreviewBody({
     switch (entry.kind) {
       case "image":
         return (
-          // biome-ignore lint/performance/noImgElement: a decrypted blob URL cannot go through the image optimizer.
+          // biome-ignore lint/performance/noImgElement: a decrypted image cannot go through the image optimizer.
           <img
             src={state.url}
             alt={entry.name}
@@ -639,7 +640,7 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
       return;
     }
     const controller = new AbortController();
-    let objectUrl: string | null = null;
+    let releaseUrl: (() => void) | null = null;
     let media: EncryptedMediaFile | null = null;
     const fail = (failure: unknown) => {
       if (controller.signal.aborted || isAbortError(failure)) return;
@@ -691,21 +692,27 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
           },
         };
         const read = await readPreview(target, access, options);
-        // The blob gets the type it is shown as: a PDF opens in the viewer and
-        // text never renders as markup.
-        const blob = new Blob([read.blob], {
-          type: previewBlobType(kind, read.mimeType ?? mimeType),
-        });
         let text: string | null = null;
         let truncated = false;
         if (kind === "text") {
-          const full = await blob.text();
+          const full = await read.blob.text();
           truncated = full.length > MAX_TEXT_PREVIEW_CHARACTERS;
           text = truncated ? full.slice(0, MAX_TEXT_PREVIEW_CHARACTERS) : full;
         }
         controller.signal.throwIfAborted();
-        objectUrl = URL.createObjectURL(blob);
-        setState({ status: "ready", url: objectUrl, blob, text, truncated });
+        // The blob gets the type it is shown as: a PDF opens in the viewer and
+        // text never renders as markup.
+        const { url, blob, release } = await displayPreview(
+          kind,
+          read.blob,
+          read.mimeType ?? mimeType,
+        );
+        if (controller.signal.aborted) {
+          release();
+          return;
+        }
+        releaseUrl = release;
+        setState({ status: "ready", url, blob, text, truncated });
       } catch (failure) {
         fail(failure);
       }
@@ -713,7 +720,7 @@ function useFilePreview(entry: FilePreviewEntry | null): PreviewState {
     return () => {
       controller.abort();
       media?.close();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      releaseUrl?.();
     };
   }, [
     client,

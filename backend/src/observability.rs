@@ -710,7 +710,7 @@ impl Metrics {
     pub fn record_admission_wait(&self, class: &'static str, duration: Duration, succeeded: bool) {
         // Classes originate in fixed application gates, never in request data.
         let class = match class {
-            "interactive" | "bulk" => class,
+            "interactive" | "bulk" | "link" => class,
             _ => "other",
         };
         lock_unpoisoned(&self.inner.admission_wait)

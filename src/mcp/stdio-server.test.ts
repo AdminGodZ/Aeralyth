@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  MultilineError,
   StdioMcpServer,
   type ToolDefinition,
   validate,
@@ -37,7 +38,12 @@ const echo: ToolDefinition = {
     required: ["text"],
     additionalProperties: false,
   },
-  annotations: { readOnlyHint: true },
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   handler: async (args) => ({
     content: [{ type: "text", text: String(args.text) }],
   }),
@@ -175,6 +181,69 @@ describe("StdioMcpServer", () => {
         error: { code: -32602, message: "Unknown tool: missing" },
       },
     ]);
+  });
+
+  it("keeps an error on one line unless the tool built several", async () => {
+    const failing = (name: string, failure: Error): ToolDefinition => ({
+      ...echo,
+      name,
+      handler: async (_args, { progress }) => {
+        progress(1, 1, "Read a\nb");
+        throw failure;
+      },
+    });
+    const { server, lines } = harness([
+      failing("raw", new Error("No “a\n- b\u202e\\u{a}”.")),
+      failing("built", new MultilineError(["2 failed:", "- a\\nb: gone"])),
+    ]);
+    for (const [id, name] of ["raw", "built"].entries()) {
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: {
+            name,
+            arguments: { text: "x" },
+            _meta: { progressToken: id },
+          },
+        }),
+      );
+    }
+    expect(lines).toMatchObject([
+      { params: { message: "Read a\\nb" } },
+      {
+        result: {
+          content: [{ text: "No “a\\n- b\\u{202e}\\u{a}”." }],
+          isError: true,
+        },
+      },
+      { params: { message: "Read a\\nb" } },
+      { result: { content: [{ text: "2 failed:\n- a\\nb: gone" }] } },
+    ]);
+  });
+
+  it("says where an argument went that moved to another tool", async () => {
+    const handler = vi.fn(echo.handler);
+    const { server, lines } = harness([
+      { ...echo, movedArguments: { size: "Use resize instead." }, handler },
+    ]);
+    await server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "echo", arguments: { text: "hi", size: 3 } },
+      }),
+    );
+    expect(lines).toMatchObject([
+      {
+        result: { content: [{ text: "Use resize instead." }], isError: true },
+      },
+    ]);
+    expect(handler).not.toHaveBeenCalled();
+    await server.handleLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
+    expect(JSON.stringify(lines[1])).not.toContain("size");
   });
 
   it("answers parse errors, unknown methods and pings, and ignores notifications", async () => {

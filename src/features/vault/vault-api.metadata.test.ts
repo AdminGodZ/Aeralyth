@@ -71,6 +71,7 @@ describe("vault metadata plan API", () => {
         recordVersion: 1,
         recordHash: entry.vaultRecordHash,
         generationId: entry.vaultGenerationId,
+        access: "shared",
       },
     ]);
     expect(listing.plans).toEqual([plan]);

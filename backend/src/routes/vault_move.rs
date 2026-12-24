@@ -10,11 +10,11 @@
 use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 
 use super::{
-    DecodedNodeRecord, PublishResponse, active_signing_identities, confirm_signing_identities,
-    decode_and_verify_node_record, encode_bytes, identifier, locked_node_head, node_record_writes,
-    node_shares, parse_node_publication, publication_share_wrappers, reject_fenced_share_write,
-    share_rotation_conflict, share_topology_lock, signing_identities, validate_head_cas,
-    validate_owner_wrappers,
+    DecodedNodeRecord, PublishResponse, active_signing_identities, confirm_metadata_allowance,
+    confirm_signing_identities, decode_and_verify_node_record, encode_bytes, identifier,
+    locked_node_head, metadata_usage, node_record_writes, node_shares, parse_node_publication,
+    publication_share_wrappers, reject_fenced_share_write, share_rotation_conflict,
+    share_topology_lock, signing_identities, validate_head_cas, validate_owner_wrappers,
 };
 use crate::auth::{SessionRecheck, require_header_csrf, require_principal};
 use crate::collection_timestamps::ancestor_collections_touch;
@@ -25,13 +25,15 @@ use crate::state::{AppState, LoadShedError};
 /// The hierarchy guard allows at most this many ancestors above any node.
 const MAX_ANCESTORS: i32 = 100;
 
-/// The node being moved, locked until its new record is published.
+/// The node being moved, locked until its new record is published. Uploads may
+/// still start inside it: they refer to the folder while holding the owner's
+/// usage row, which the new record needs too.
 pub(super) const MOVE_NODE_QUERY: &str = "
     SELECT parent_id, state, entry_type, current_generation_number,
            current_generation_id, size_bytes
     FROM visible_files AS files
     WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted'
-    FOR UPDATE
+    FOR NO KEY UPDATE
 ";
 
 /// Where the node is now: how many ancestors it has, and the shares (other
@@ -198,6 +200,7 @@ pub async fn move_node(
         ancestry,
         shares,
         destination_shares,
+        usage,
     ] = pipeline(
         &transaction,
         [
@@ -220,6 +223,7 @@ pub async fn move_node(
             statement(MOVE_SHARE_COVERAGE_QUERY)
                 .bind(&destination)
                 .bind(&user.id),
+            metadata_usage(&user.id),
         ],
     )
     .await
@@ -353,9 +357,11 @@ pub async fn move_node(
     {
         writes.push(ancestor_collections_touch(parent, &user.id));
     }
-    pipeline_all(&transaction, &writes)
+    writes.push(metadata_usage(&user.id));
+    let written = pipeline_all(&transaction, &writes)
         .await
         .map_err(move_write_error)?;
+    confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, written.last())?;
     transaction.commit().await.map_err(move_write_error)?;
 
     Ok(HttpResponse::Ok().json(PublishResponse {
@@ -445,7 +451,7 @@ mod tests {
         assert!(MOVE_SHARE_COVERAGE_QUERY.contains("status <> 'revoked'"));
         assert!(MOVE_CURRENT_PLACE_QUERY.contains("status <> 'revoked'"));
         assert!(MOVE_NODE_QUERY.contains("owner_id = $2"));
-        assert!(MOVE_NODE_QUERY.contains("FOR UPDATE"));
+        assert!(MOVE_NODE_QUERY.contains("FOR NO KEY UPDATE"));
         assert!(MOVE_DESTINATION_QUERY.contains("owner_id = $2"));
         assert!(MOVE_DESTINATION_QUERY.contains("FOR SHARE"));
     }

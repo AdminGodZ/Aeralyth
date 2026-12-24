@@ -122,12 +122,75 @@ const TEXT_MIME_TYPES = new Set([
   "application/yaml",
 ]);
 
+/** Pictures made of pixels, which browsers only ever draw. */
+const RASTER_IMAGE_TYPES = new Set([
+  "image/apng",
+  "image/avif",
+  "image/bmp",
+  "image/gif",
+  "image/heic",
+  "image/heif",
+  "image/jpeg",
+  "image/jxl",
+  "image/png",
+  "image/tiff",
+  "image/vnd.microsoft.icon",
+  "image/webp",
+  "image/x-icon",
+]);
+
+/** Video and audio containers, which browsers only ever play. */
+const PLAYER_TYPES = new Set([
+  "application/mp4",
+  "application/ogg",
+  "audio/3gpp",
+  "audio/aac",
+  "audio/aacp",
+  "audio/aiff",
+  "audio/flac",
+  "audio/m4a",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/mpeg",
+  "audio/ogg",
+  "audio/opus",
+  "audio/vnd.wave",
+  "audio/wav",
+  "audio/wave",
+  "audio/webm",
+  "audio/x-aac",
+  "audio/x-aiff",
+  "audio/x-caf",
+  "audio/x-flac",
+  "audio/x-m4a",
+  "audio/x-wav",
+  "video/3gpp",
+  "video/3gpp2",
+  "video/avi",
+  "video/mp2t",
+  "video/mp4",
+  "video/mpeg",
+  "video/ogg",
+  "video/quicktime",
+  "video/webm",
+  "video/x-m4v",
+  "video/x-matroska",
+  "video/x-msvideo",
+]);
+
+const SVG_TYPE = "image/svg+xml";
+
+/** A media type without its parameters, in lower case; empty when absent. */
+function baseMediaType(mimeType: string | null): string {
+  return mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
 /** How a file can be shown in the browser, or null when it only downloads. */
 export function previewKindOf(
   name: string,
   mimeType: string | null,
 ): PreviewKind | null {
-  const mime = mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  const mime = baseMediaType(mimeType);
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
   if (mime.startsWith("audio/")) return "audio";
@@ -164,8 +227,10 @@ export function previewStreams(
 }
 
 /**
- * The blob type a preview renders with. Text always renders as plain text, so
- * an HTML or SVG file shown as text never becomes a document of this site.
+ * The blob type a preview renders with, from a fixed list. Text always renders
+ * as plain text, so an HTML or SVG file shown as text never becomes a document
+ * of this site. A picture or recording of any other type gets none, and the
+ * browser goes by its contents.
  */
 export function previewBlobType(
   kind: PreviewKind,
@@ -176,9 +241,48 @@ export function previewBlobType(
       return "application/pdf";
     case "text":
       return "text/plain;charset=utf-8";
-    default:
-      return mimeType ?? "application/octet-stream";
+    default: {
+      const mime = baseMediaType(mimeType);
+      const known = kind === "image" ? RASTER_IMAGE_TYPES : PLAYER_TYPES;
+      return known.has(mime) ? mime : "application/octet-stream";
+    }
   }
+}
+
+/** A file ready to be shown: its address, and the typed bytes behind it. */
+export type PreviewDisplay = {
+  url: string;
+  blob: Blob;
+  release(): void;
+};
+
+/**
+ * Gives a file an address its preview element can load. That is a blob address
+ * with a type from the fixed list. An SVG is a document rather than a picture,
+ * so it gets a data address, which belongs to no site: the image element draws
+ * it the same, and opened on its own it has nothing to do with this one.
+ */
+export async function displayPreview(
+  kind: PreviewKind,
+  contents: Blob,
+  mimeType: string | null,
+): Promise<PreviewDisplay> {
+  if (kind === "image" && baseMediaType(mimeType) === SVG_TYPE) {
+    const blob = new Blob([contents], { type: SVG_TYPE });
+    return { url: await readAsDataUrl(blob), blob, release: () => undefined };
+  }
+  const blob = new Blob([contents], { type: previewBlobType(kind, mimeType) });
+  const url = URL.createObjectURL(blob);
+  return { url, blob, release: () => URL.revokeObjectURL(url) };
+}
+
+function readAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
 }
 
 export type PreviewSource = {

@@ -7,6 +7,7 @@ import { IntentLink } from "@/components/intent-link";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type {
+  VaultAccess,
   VaultMetadataPlan,
   VaultMetadataReference,
 } from "@/features/vault/protocol";
@@ -84,7 +85,11 @@ export function VaultBreadcrumbs({
     if (basePath === "/shared") return {};
     const references = breadcrumbs.flatMap((breadcrumb, index) => {
       if (breadcrumb.e2eeState !== "encrypted") return [];
-      const reference = breadcrumbMetadataReference(breadcrumbs, index);
+      const reference = breadcrumbMetadataReference(
+        breadcrumbs,
+        index,
+        "owned",
+      );
       return reference ? [reference] : [];
     });
     return Object.fromEntries(
@@ -124,7 +129,11 @@ export function VaultBreadcrumbs({
     const values: Record<string, VaultNameResolution> = {};
     const references = breadcrumbs.flatMap((breadcrumb, index) => {
       if (breadcrumb.e2eeState !== "encrypted") return [];
-      const reference = breadcrumbMetadataReference(breadcrumbs, index);
+      const reference = breadcrumbMetadataReference(
+        breadcrumbs,
+        index,
+        basePath === "/shared" ? "shared" : "owned",
+      );
       if (!reference) {
         values[breadcrumb.id] = { status: "unavailable" };
         return [];
@@ -263,6 +272,7 @@ export function VaultBreadcrumbs({
 function breadcrumbMetadataReference(
   breadcrumbs: FolderBreadcrumb[],
   index: number,
+  access: VaultAccess,
 ): VaultMetadataReference | null {
   const breadcrumb = breadcrumbs[index];
   if (
@@ -274,6 +284,7 @@ function breadcrumbMetadataReference(
   }
   return {
     nodeId: breadcrumb.id,
+    access,
     parentId: index > 0 ? breadcrumbs[index - 1].id : null,
     recordVersion: breadcrumb.vaultRecordVersion,
     recordHash: breadcrumb.vaultRecordHash,

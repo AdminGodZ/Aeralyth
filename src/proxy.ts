@@ -21,6 +21,7 @@ export function proxy(request: NextRequest) {
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'${isDevelopment ? " 'unsafe-eval'" : ""}`,
     `style-src ${styleSources}`,
     "style-src-attr 'unsafe-inline'",
+    // Decrypted pictures are blob URLs; SVG previews and icons are data URLs.
     "img-src 'self' blob: data:",
     "font-src 'self' data:",
     `connect-src ${connectSources}`,
@@ -29,11 +30,11 @@ export function proxy(request: NextRequest) {
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    // Decrypted PDFs open in the browser's viewer from a blob URL. Blob
-    // documents inherit this policy, so they still cannot run scripts. The
-    // video and audio player sits in an empty same-origin document that the
-    // download worker serves with its own policy; every page of the app
-    // refuses to be framed.
+    // Decrypted PDFs open in the browser's viewer from a blob URL. No other
+    // preview is a document: blobs are typed from the fixed lists in
+    // file-preview.ts, which leave out SVG and HTML. The video and audio
+    // player sits in an empty same-origin document that the download worker
+    // serves with its own policy; every page of the app refuses to be framed.
     "frame-src 'self' blob:",
     "frame-ancestors 'none'",
     "manifest-src 'self'",

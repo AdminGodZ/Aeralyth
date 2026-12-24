@@ -20,6 +20,20 @@ describe("profile settings form security", () => {
     );
   });
 
+  it("changes a password with derived credentials only", () => {
+    const source = readFileSync(
+      resolve(import.meta.dirname, "profile-settings-form.tsx"),
+      "utf8",
+    );
+
+    expect(source).toContain('fetch("/api/vault/change-one-password"');
+    expect(source).toContain(
+      "body = { currentCredential, newCredential, newSalt, vault };",
+    );
+    expect(source).not.toContain("/api/profile/password");
+    expect(source).toContain("if (!currentUser.onePasswordEnabled) {");
+  });
+
   it("autosaves changed fields through one serialized queue", () => {
     const source = readFileSync(
       resolve(import.meta.dirname, "profile-settings-form.tsx"),
