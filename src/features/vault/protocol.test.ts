@@ -25,22 +25,72 @@ import {
   fromBase64Url,
   MAX_SHARE_WRAPPERS,
   merkleRootFromLeaves,
+  padManifest,
   padmeLength,
   sha256,
   sha256Parts,
   shareAuthorizationVersion,
   toArrayBuffer,
   toBase64Url,
+  unpadManifest,
   VAULT_AAD_SCHEMA_ID,
   VAULT_FORMAT_VERSION,
+  VAULT_PADDED_RECORD_VERSION,
   VAULT_SHARE_DIRECTORY_VERSION,
   VAULT_SHARE_ENVELOPE_VERSION,
   VAULT_SUITE_ID,
+  validManifestNonce,
   verifyWrapperSetProof,
   wrapperSetRoot,
 } from "@/features/vault/protocol";
 
 describe("vault protocol", () => {
+  it("gives every value one base64url spelling", () => {
+    expect(fromBase64Url("AQ")).toEqual(Uint8Array.of(1));
+    expect(fromBase64Url("AQI")).toEqual(Uint8Array.of(1, 2));
+    // The same bytes with leftover bits set.
+    for (const value of ["AR", "AQJ", "AAECAR"]) {
+      expect(() => fromBase64Url(value)).toThrow();
+    }
+  });
+
+  it("pads manifests to one size and restores them exactly", () => {
+    for (const length of [0, 1, 254, 255, 256, 300, 511]) {
+      // Zeros and 0x80 at the end must not be mistaken for the padding.
+      const manifest = new Uint8Array(length).fill(0x80);
+      if (length > 1) manifest[length - 1] = 0;
+      const padded = padManifest(manifest);
+      expect(padded.length).toBe(length < 256 ? 256 : 512);
+      expect(unpadManifest(padded)).toEqual(manifest);
+    }
+  });
+
+  it("refuses manifests without valid padding", () => {
+    const wrongEnd = padManifest(new Uint8Array(10));
+    wrongEnd[255] = 1;
+    const wholeBlock = new Uint8Array(512);
+    wholeBlock[200] = 0x80;
+    for (const padded of [
+      new Uint8Array(),
+      new Uint8Array(256),
+      new Uint8Array(255).fill(0x80),
+      wrongEnd,
+      wholeBlock,
+    ]) {
+      expect(() => unpadManifest(padded)).toThrow("padding");
+    }
+  });
+
+  it("ties the manifest nonce to the record format", () => {
+    const zero = new Uint8Array(12);
+    const random = Uint8Array.from({ length: 12 }, (_, index) => index);
+    expect(validManifestNonce(VAULT_FORMAT_VERSION, zero)).toBe(true);
+    expect(validManifestNonce(VAULT_FORMAT_VERSION, random)).toBe(false);
+    expect(validManifestNonce(VAULT_PADDED_RECORD_VERSION, random)).toBe(true);
+    expect(validManifestNonce(VAULT_PADDED_RECORD_VERSION, zero)).toBe(false);
+    expect(validManifestNonce(3, random)).toBe(false);
+  });
+
   it("preserves one-shot SHA-256 vectors across incremental parts", async () => {
     const parts = [Uint8Array.of(1, 2), new Uint8Array(0), Uint8Array.of(3, 4)];
 
@@ -139,11 +189,6 @@ describe("vault protocol", () => {
     for (const text of ["A", "AAAAA"]) {
       expect(() => fromBase64Url(text)).toThrow("Invalid base64url value.");
     }
-  });
-
-  it("ignores unused trailing base64url bits, as atob does", () => {
-    expect(Array.from(fromBase64Url("_x"))).toEqual([255]);
-    expect(Array.from(fromBase64Url("__9"))).toEqual([255, 255]);
   });
 
   it("rejects invalid UTF-8 names without affecting the next one", () => {

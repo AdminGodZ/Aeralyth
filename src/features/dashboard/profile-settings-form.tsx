@@ -47,13 +47,23 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  type PasswordChange,
+  preparePasswordChange,
+} from "@/features/auth/account-credentials";
+import {
+  hasPasswordLength,
+  MAX_PASSWORD_BYTES,
+  MIN_PASSWORD_BYTES,
+  PASSWORD_LENGTH,
+} from "@/features/auth/account-password";
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
 import { AccentColorPreference } from "@/features/dashboard/accent-color-preference";
+import { AccountSessions } from "@/features/dashboard/account-sessions";
 import { normalizeTrashRetentionMinutes } from "@/features/dashboard/trash-retention";
 import { TrashRetentionInput } from "@/features/dashboard/trash-retention-input";
 import { useRealtimeActivity } from "@/features/realtime/realtime-provider";
 import { OwnKeyFingerprint } from "@/features/vault/own-key-fingerprint";
-import { randomBytes, toBase64Url } from "@/features/vault/protocol";
 import { getUnlockMaterial } from "@/features/vault/vault-api";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 import { VaultMigrationControl } from "@/features/vault/vault-migration-control";
@@ -613,7 +623,7 @@ function ProfileSettingsFormView({
 
       <SettingsSection
         title="Security"
-        description="Encrypted-file access and uploads"
+        description="Encrypted-file access, uploads and sign-ins"
       >
         <div className="space-y-6">
           <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
@@ -674,12 +684,11 @@ function ProfileSettingsFormView({
             />
           </div>
 
-          {currentUser.e2eeMode === "off" ? null : (
-            <>
-              <Separator />
-              <OwnKeyFingerprint />
-            </>
-          )}
+          <Separator />
+          <OwnKeyFingerprint />
+
+          <Separator />
+          <AccountSessions csrfToken={csrfToken} />
         </div>
       </SettingsSection>
 
@@ -738,14 +747,13 @@ function ChangePasswordDialog({
     const currentPassword = String(data.get("current_password") ?? "");
     const newPassword = String(data.get("new_password") ?? "");
     const confirmPassword = String(data.get("confirm_password") ?? "");
-    const newPasswordBytes = new TextEncoder().encode(newPassword).byteLength;
 
     if (newPassword !== confirmPassword) {
       setChangeError("The new passwords do not match.");
       return;
     }
-    if (newPasswordBytes < 12 || newPasswordBytes > 128) {
-      setChangeError("Use a new password between 12 and 128 bytes.");
+    if (!hasPasswordLength(newPassword)) {
+      setChangeError(`Use a new password ${PASSWORD_LENGTH}.`);
       return;
     }
     if (currentPassword === newPassword) {
@@ -758,29 +766,21 @@ function ChangePasswordDialog({
     setChangeError(null);
 
     try {
-      let body: object;
+      let body: PasswordChange;
       const client = new VaultCryptoClient();
       try {
-        const authInfo = await getAccountAuthInfo(currentUser.username);
-        const currentCredential = await client.deriveAuthCredential(
-          currentUser.username,
+        const [info, vault] = await Promise.all([
+          getAccountAuthInfo(currentUser.username),
+          currentUser.vaultConfigured ? getUnlockMaterial() : null,
+        ]);
+        const { change } = await preparePasswordChange(client, {
+          username: currentUser.username,
           currentPassword,
-          authInfo.salt,
-        );
-        const newSalt = toBase64Url(randomBytes(16));
-        const newCredential = await client.deriveAuthCredential(
-          currentUser.username,
           newPassword,
-          newSalt,
-        );
-        const vault = currentUser.vaultConfigured
-          ? await client.rewrapPassword(
-              currentPassword,
-              newPassword,
-              await getUnlockMaterial(),
-            )
-          : undefined;
-        body = { currentCredential, newCredential, newSalt, vault };
+          info,
+          vault,
+        });
+        body = change;
       } finally {
         await client.close();
       }
@@ -863,7 +863,7 @@ function ChangePasswordDialog({
                 type="password"
                 autoComplete="current-password"
                 required
-                maxLength={128}
+                maxLength={MAX_PASSWORD_BYTES}
                 disabled={isChanging}
               />
             </div>
@@ -875,8 +875,8 @@ function ChangePasswordDialog({
                 type="password"
                 autoComplete="new-password"
                 required
-                minLength={12}
-                maxLength={128}
+                minLength={MIN_PASSWORD_BYTES}
+                maxLength={MAX_PASSWORD_BYTES}
                 aria-describedby={`${newPasswordId}-hint`}
                 disabled={isChanging}
               />
@@ -884,7 +884,8 @@ function ChangePasswordDialog({
                 id={`${newPasswordId}-hint`}
                 className="text-xs text-muted-foreground"
               >
-                Use 12 to 128 bytes and do not reuse the current password.
+                Use {MIN_PASSWORD_BYTES} to {MAX_PASSWORD_BYTES} bytes and do
+                not reuse the current password.
               </p>
             </div>
             <div className="grid gap-2">
@@ -895,11 +896,16 @@ function ChangePasswordDialog({
                 type="password"
                 autoComplete="new-password"
                 required
-                minLength={12}
-                maxLength={128}
+                minLength={MIN_PASSWORD_BYTES}
+                maxLength={MAX_PASSWORD_BYTES}
                 disabled={isChanging}
               />
             </div>
+            <p className="text-xs leading-5 text-muted-foreground">
+              Your files keep the key they are encrypted with. If someone may
+              have both your old password and an old copy of the server&apos;s
+              data, move the files to a new account instead.
+            </p>
             {changeError ? (
               <p className="text-sm text-destructive" role="alert">
                 {changeError}
@@ -933,6 +939,9 @@ function ChangePasswordDialog({
 function getPasswordChangeError(status: number, detail: string) {
   if (detail.includes("current password is incorrect")) {
     return "The current password is incorrect.";
+  }
+  if (detail.includes("reload it")) {
+    return "This page is out of date. Reload it and try again.";
   }
   if (detail.includes("vault password material")) {
     return "The encrypted vault changed. Sign in again and retry.";

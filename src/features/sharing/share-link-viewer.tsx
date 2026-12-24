@@ -47,6 +47,8 @@ import {
   deriveShareLinkAccessToken,
   parseShareLinkFragment,
   SHARE_LINK_PATH_PREFIX,
+  type ShareLinkSecret,
+  shareLinkFragment,
 } from "@/features/vault/share-link-key";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 import { isAbortError } from "@/lib/abort";
@@ -109,11 +111,12 @@ function useLinkSession(shareId: string): SessionState {
     const controller = new AbortController();
     let client: VaultCryptoClient | null = null;
     void (async () => {
-      const linkKey = readLinkKey(shareId);
-      if (!linkKey) {
+      const secret = readLinkSecret(shareId);
+      if (!secret) {
         setState({ status: "failed", failure: "missing-key", message: null });
         return;
       }
+      const { linkKey, owner } = secret;
       try {
         // The worker compiles while the item is requested.
         client = new VaultCryptoClient();
@@ -143,6 +146,7 @@ function useLinkSession(shareId: string): SessionState {
           shareId,
           epoch: root.epoch,
           linkKey,
+          owner,
         });
         const [opened] = await client.openMetadataPlans([root.plan], {
           concurrency: 1,
@@ -168,7 +172,9 @@ function useLinkSession(shareId: string): SessionState {
       } catch (failure) {
         if (controller.signal.aborted || isAbortError(failure)) return;
         if (failure instanceof VaultLinkError) {
-          if (failure.failure === "sign-in") rememberLinkKey(shareId, linkKey);
+          if (failure.failure === "sign-in") {
+            rememberLinkSecret(shareId, secret);
+          }
           setState({
             status: "failed",
             failure: failure.failure,
@@ -194,7 +200,7 @@ function useLinkSession(shareId: string): SessionState {
   return state;
 }
 
-function readLinkKey(shareId: string): Uint8Array | null {
+function readLinkSecret(shareId: string): ShareLinkSecret | null {
   const fromFragment = parseShareLinkFragment(window.location.hash);
   if (fromFragment) return fromFragment;
   try {
@@ -215,11 +221,11 @@ function readLinkKey(shareId: string): Uint8Array | null {
   }
 }
 
-function rememberLinkKey(shareId: string, linkKey: Uint8Array): void {
+function rememberLinkSecret(shareId: string, secret: ShareLinkSecret): void {
   try {
     window.sessionStorage.setItem(
       PENDING_KEY_STORAGE_PREFIX + shareId,
-      toBase64Url(linkKey),
+      shareLinkFragment(secret),
     );
   } catch {
     // Without session storage the person opens the link again after signing in.
@@ -283,6 +289,11 @@ function SharedItem({ session }: { session: LinkSession }) {
           )}
         </div>
       </section>
+      <p className="mx-auto mt-4 max-w-xl px-5 text-center text-xs text-muted-foreground">
+        The address of this page contains the key that opens the item, and your
+        browser keeps it in its history. On a computer you share, remove it
+        there when you are done.
+      </p>
       {transfers.previewId ? (
         <FilePreviewDialog
           entries={transfers.previewEntries}
@@ -978,7 +989,7 @@ const FAILURE_COPY: Record<ViewerFailure, { title: string; body: string }> = {
   },
   damaged: {
     title: "This link can't be decrypted",
-    body: "The key in the link doesn't open this item. Ask the owner to copy the link again.",
+    body: "The link doesn't match this item: its key doesn't open it, or someone other than the link's owner made it. Ask the owner to copy the link again.",
   },
   "not-found": {
     title: "Share link unavailable",

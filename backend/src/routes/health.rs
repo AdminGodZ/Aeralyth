@@ -1,47 +1,44 @@
-use actix_web::{HttpResponse, web};
+use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Serialize;
 
+use crate::observability::may_see_details;
 use crate::state::AppState;
 
+// Health is public, so it says only whether the service can take traffic. The
+// version is for callers with the metrics token, and pool and configuration
+// detail is on the metrics endpoint itself.
 #[derive(Serialize)]
-struct LiveResponse {
+struct HealthResponse {
     status: &'static str,
     service: &'static str,
-    version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'static str>,
 }
 
-// Readiness is public, so it says only whether the service can take traffic.
-// Pool and configuration detail is on the token-protected metrics endpoint.
-#[derive(Serialize)]
-struct ReadyResponse {
-    status: &'static str,
-    service: &'static str,
-    version: &'static str,
+impl HealthResponse {
+    fn new(status: &'static str, request: &HttpRequest) -> Self {
+        Self {
+            status,
+            service: "aeralyth-api",
+            version: may_see_details(request).then_some(env!("CARGO_PKG_VERSION")),
+        }
+    }
 }
 
-pub async fn live() -> HttpResponse {
-    HttpResponse::Ok().json(LiveResponse {
-        status: "ok",
-        service: "aeralyth-api",
-        version: env!("CARGO_PKG_VERSION"),
-    })
+pub async fn live(request: HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().json(HealthResponse::new("ok", &request))
 }
 
-pub async fn ready(state: web::Data<AppState>) -> HttpResponse {
+pub async fn ready(state: web::Data<AppState>, request: HttpRequest) -> HttpResponse {
     let database_ready = state
         .database_readiness
         .get_or_check(|| async { state.db.ping().await.is_ok() })
         .await;
-    let response = ReadyResponse {
-        status: if database_ready { "ok" } else { "unavailable" },
-        service: "aeralyth-api",
-        version: env!("CARGO_PKG_VERSION"),
-    };
 
     if database_ready {
-        HttpResponse::Ok().json(response)
+        HttpResponse::Ok().json(HealthResponse::new("ok", &request))
     } else {
-        HttpResponse::ServiceUnavailable().json(response)
+        HttpResponse::ServiceUnavailable().json(HealthResponse::new("unavailable", &request))
     }
 }
 
@@ -59,10 +56,10 @@ mod tests {
     fn readiness_reports_no_pool_or_configuration_detail() {
         let source = include_str!("health.rs");
         let response = source
-            .split_once("struct ReadyResponse {")
+            .split_once("struct HealthResponse {")
             .and_then(|(_, tail)| tail.split_once('}'))
             .map(|(fields, _)| fields)
-            .expect("readiness response should remain inspectable");
+            .expect("health response should remain inspectable");
 
         assert_eq!(response.matches(": ").count(), 3);
         for field in ["status", "service", "version"] {
@@ -74,7 +71,7 @@ mod tests {
     fn liveness_handler_is_dependency_free() {
         let source = include_str!("health.rs");
         let live = source
-            .split_once("pub async fn live()")
+            .split_once("pub async fn live(")
             .and_then(|(_, tail)| tail.split_once("pub async fn ready("))
             .map(|(handler, _)| handler)
             .expect("liveness handler should remain inspectable");

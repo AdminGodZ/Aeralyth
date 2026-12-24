@@ -45,24 +45,7 @@ const b64 = (bytes) =>
     .replaceAll("/", "_")
     .replaceAll("=", "");
 async function run() {
-  let worker = new Worker(assets.UPLOAD_CHECKSUM_WORKER_URL, {
-    type: "module",
-  });
-  try {
-    const response = await exchange(worker, {
-      type: "hash",
-      id: 1,
-      blob: new Blob(["abc"]),
-    });
-    assert(
-      response.checksumSha256 ===
-        "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
-      "Chromium checksum matches SHA-256 known vector",
-    );
-  } finally {
-    worker.terminate();
-  }
-  worker = new Worker(assets.FOLDER_ZIP_WORKER_URL, { type: "module" });
+  let worker = new Worker(assets.FOLDER_ZIP_WORKER_URL, { type: "module" });
   try {
     const text = "Real browser ZIP roundtrip ".repeat(16384);
     const response = await exchange(worker, {
@@ -192,12 +175,6 @@ async function run() {
         try {
           if (key === "VAULT_WORKER_URL")
             await exchange(worker, { type: "lock", id: 1 });
-          else if (key === "UPLOAD_CHECKSUM_WORKER_URL")
-            await exchange(worker, {
-              type: "hash",
-              id: 1,
-              blob: new Blob([]),
-            });
           else
             await exchange(worker, {
               type: "compress",

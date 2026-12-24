@@ -7,7 +7,14 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { randomBytes, toBase64Url } from "@/features/vault/protocol";
+import { createCredential } from "@/features/auth/account-credentials";
+import {
+  hasPasswordLength,
+  MAX_PASSWORD_BYTES,
+  MIN_PASSWORD_BYTES,
+  PASSWORD_LENGTH,
+} from "@/features/auth/account-password";
+import { acceptInvitation } from "@/features/auth/invitation";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 
 export function OnePasswordInvitationForm({
@@ -35,49 +42,27 @@ export function OnePasswordInvitationForm({
     const data = new FormData(form);
     const password = String(data.get("password") ?? "");
     const confirmation = String(data.get("password_confirmation") ?? "");
-    const passwordBytes = new TextEncoder().encode(password).byteLength;
 
     if (password !== confirmation) {
       setError("The passwords do not match.");
       return;
     }
-    if (passwordBytes < 12 || passwordBytes > 128) {
-      setError("Use a password between 12 and 128 bytes.");
+    if (!hasPasswordLength(password)) {
+      setError(`Use a password ${PASSWORD_LENGTH}.`);
       return;
     }
 
     setBusy(true);
     setError(null);
     try {
-      const salt = toBase64Url(randomBytes(16));
       if (!clientRef.current) clientRef.current = new VaultCryptoClient();
-      const client = clientRef.current;
-      const credential = await client.deriveAuthCredential(
+      const created = await createCredential(
+        clientRef.current,
         username,
         password,
-        salt,
       );
-      const response = await fetch(
-        `/api/invitations/${encodeURIComponent(token)}/accept-one-password`,
-        {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ credential, salt }),
-        },
-      );
-      if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(
-          response.status === 409
-            ? "This invitation can no longer be accepted."
-            : detail || "The account could not be created.",
-        );
-      }
-      const result: { username: string } = await response.json();
-      window.location.assign(
-        `/login?username=${encodeURIComponent(result.username)}`,
-      );
+      const name = await acceptInvitation({ ...created, token });
+      window.location.assign(`/login?username=${encodeURIComponent(name)}`);
     } catch (failure) {
       setError(
         failure instanceof Error
@@ -108,8 +93,8 @@ export function OnePasswordInvitationForm({
             name="password"
             type="password"
             autoComplete="new-password"
-            minLength={12}
-            maxLength={128}
+            minLength={MIN_PASSWORD_BYTES}
+            maxLength={MAX_PASSWORD_BYTES}
             required
             autoFocus
             disabled={busy}
@@ -124,8 +109,8 @@ export function OnePasswordInvitationForm({
           name="password_confirmation"
           type="password"
           autoComplete="new-password"
-          minLength={12}
-          maxLength={128}
+          minLength={MIN_PASSWORD_BYTES}
+          maxLength={MAX_PASSWORD_BYTES}
           required
           disabled={busy}
           className="h-11"

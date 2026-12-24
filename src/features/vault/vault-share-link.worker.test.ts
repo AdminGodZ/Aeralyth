@@ -1,9 +1,11 @@
+import sodium from "libsodium-wrappers-sumo";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { decodeWrapper } from "@/features/vault/cbor";
 import {
   concatBytes,
   equalBytes,
+  fromBase64Url,
   randomBytes,
   sha256,
   sha256Parts,
@@ -14,13 +16,17 @@ import {
   type VaultLinkShareMaterial,
   wrapperSetRoot,
 } from "@/features/vault/protocol";
-import { shareLinkAccessHash } from "@/features/vault/share-link-key";
+import {
+  shareLinkAccessHash,
+  shareLinkOwner,
+} from "@/features/vault/share-link-key";
 import type {
   VaultDecryptedChunk,
   VaultDecryptionStart,
   VaultEncryptionComplete,
   VaultOpenPlanResult,
   VaultShareLinkMaterialResult,
+  VaultShareLinkSecret,
 } from "@/features/vault/vault-messages";
 import {
   createVault,
@@ -216,7 +222,7 @@ describe("share links", () => {
     );
 
     // The owner can show the same link again from their copy of the key.
-    const revealed = await send<{ linkKey: Uint8Array }>({
+    const revealed = await send<VaultShareLinkSecret>({
       type: "revealShareLinkKey",
       input: {
         shareId,
@@ -227,6 +233,12 @@ describe("share links", () => {
       },
     });
     expect(revealed.linkKey).toEqual(material.linkKey);
+    expect(revealed.owner).toBe(material.owner);
+    expect(material.owner).toBe(
+      await shareLinkOwner(
+        fromBase64Url(vault.material.identity.ed25519PublicKey),
+      ),
+    );
 
     const hashes = await Promise.all(material.wrappers.map(sha256));
     const root = toBase64Url(await wrapperSetRoot(hashes));
@@ -262,15 +274,29 @@ describe("share links", () => {
 
     await send({
       type: "openLinkSession",
-      input: { shareId, epoch: 1, linkKey: randomBytes(32) },
+      input: { shareId, epoch: 1, linkKey: randomBytes(32), owner: null },
     });
     await expect(
       send({ type: "openPlan", plan: linkPlan(folderPlan) }),
     ).rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
 
+    // The right key does not help when the link names someone else.
     await send({
       type: "openLinkSession",
-      input: { shareId, epoch: 1, linkKey: revealed.linkKey },
+      input: {
+        shareId,
+        epoch: 1,
+        linkKey: revealed.linkKey.slice(),
+        owner: await shareLinkOwner(randomBytes(32)),
+      },
+    });
+    await expect(
+      send({ type: "openPlan", plan: linkPlan(folderPlan) }),
+    ).rejects.toThrow("not made by the owner of the link");
+
+    await send({
+      type: "openLinkSession",
+      input: { shareId, epoch: 1, ...revealed },
     });
     const opened = await send<VaultOpenPlanResult>({
       type: "openPlan",
@@ -280,6 +306,34 @@ describe("share links", () => {
     const decrypted = await decryptAll(linkPlan(filePlan), file.ciphertext);
     expect(decrypted.name).toBe("tickets.txt");
     expect(decrypted.bytes).toEqual(content);
+
+    // A link without an owner stays with whoever signed its first item.
+    await send({
+      type: "openLinkSession",
+      input: {
+        shareId,
+        epoch: 1,
+        linkKey: material.linkKey.slice(),
+        owner: null,
+      },
+    });
+    await send({ type: "openPlan", plan: linkPlan(folderPlan) });
+    const stranger = sodium.crypto_sign_keypair();
+    await expect(
+      send({
+        type: "openPlan",
+        plan: {
+          ...linkPlan(filePlan),
+          signerEd25519PublicKey: toBase64Url(stranger.publicKey),
+          bootstrapSignature: toBase64Url(
+            sodium.crypto_sign_detached(
+              fromBase64Url(filePlan.bootstrapCbor),
+              stranger.privateKey,
+            ),
+          ),
+        },
+      }),
+    ).rejects.toThrow("not made by the owner of the link");
 
     // Another node's wrapper cannot stand in for this node's.
     const swapped = linkPlan(filePlan);

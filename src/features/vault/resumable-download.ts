@@ -13,7 +13,19 @@ export type RenewDownloadPlan = (
 
 class RecoverableDownloadError extends Error {}
 
-/** Keeps completed chunks in the crypto session and retries only incomplete reads. */
+/** An address this close to its end is renewed instead of used. */
+const ADDRESS_MARGIN_MS = 10_000;
+
+/** What a plan was last renewed to, for the next reader of the same file. */
+const renewedPlans = new WeakMap<VaultDownloadPlan, VaultDownloadPlan>();
+/** How far this device's clock is ahead of the one that signs addresses. */
+let clockAheadMs = 0;
+
+/**
+ * Keeps completed chunks in the crypto session and retries only incomplete
+ * reads. A storage address is valid for a short time and only matters when a
+ * request starts, so each later request first gets a new one if needed.
+ */
 export class ResumableDownload {
   private reader: ExactStreamReader | null = null;
   private request: AbortController | null = null;
@@ -97,8 +109,8 @@ export class ResumableDownload {
       this.operation.signal.throwIfAborted();
       try {
         if (!this.reader) {
-          let currentPlan = this.plan;
-          if (this.recoveries > 0) {
+          let currentPlan = renewedPlans.get(this.plan) ?? this.plan;
+          if (this.recoveries > 0 || addressHasExpired(currentPlan)) {
             // Renewal rechecks current authorization without changing the
             // immutable content authenticated by the existing worker session.
             const renewal = new AbortController();
@@ -119,6 +131,7 @@ export class ResumableDownload {
               this.operation.signal.removeEventListener("abort", abort);
             }
             assertSameGeneration(this.plan, currentPlan);
+            rememberRenewal(this.plan, currentPlan);
           }
           await this.openResponse(currentPlan, this.recoveries > 0);
         }
@@ -278,6 +291,41 @@ export class ResumableDownload {
     this.reader = null;
     await reader?.cancel();
   }
+}
+
+/** When storage signed a plan's address and how long it accepts it. */
+function addressLifetime(
+  plan: VaultDownloadPlan,
+): { signedAt: number; milliseconds: number } | null {
+  if (!plan.downloadUrl || !URL.canParse(plan.downloadUrl)) return null;
+  const { searchParams } = new URL(plan.downloadUrl);
+  const date = searchParams
+    .get("X-Amz-Date")
+    ?.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+  const milliseconds = Number(searchParams.get("X-Amz-Expires")) * 1_000;
+  if (!date || !(milliseconds > 0)) return null;
+  const [year, month, ...rest] = date.slice(1).map(Number);
+  return { signedAt: Date.UTC(year, month - 1, ...rest), milliseconds };
+}
+
+function addressHasExpired(plan: VaultDownloadPlan): boolean {
+  const lifetime = addressLifetime(plan);
+  return (
+    lifetime !== null &&
+    Date.now() - clockAheadMs >
+      lifetime.signedAt + lifetime.milliseconds - ADDRESS_MARGIN_MS
+  );
+}
+
+function rememberRenewal(
+  original: VaultDownloadPlan,
+  renewed: VaultDownloadPlan,
+): void {
+  renewedPlans.set(original, renewed);
+  // It was signed a moment ago, which shows how far the two clocks differ. A
+  // wrong clock here would otherwise ask for every address twice.
+  const lifetime = addressLifetime(renewed);
+  if (lifetime) clockAheadMs = Date.now() - lifetime.signedAt;
 }
 
 function assertSameGeneration(

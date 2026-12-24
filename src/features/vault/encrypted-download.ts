@@ -1,4 +1,5 @@
 import { ChunkPipeline } from "@/features/vault/chunk-pipeline";
+import { safeFileName } from "@/features/vault/file-names";
 import {
   ciphertextChunkLength,
   VAULT_CRYPTO_CHUNK_BYTES,
@@ -578,9 +579,5 @@ async function createOriginPrivateDownload(): Promise<OriginPrivateDownload | nu
 }
 
 export function safeDownloadName(name: string): string {
-  const forbidden = new Set(["\\", "/", ":", "*", "?", '"', "<", ">", "|"]);
-  const safe = Array.from(name, (character) =>
-    character.charCodeAt(0) < 32 || forbidden.has(character) ? "_" : character,
-  ).join("");
-  return safe.slice(0, 240) || "download";
+  return safeFileName(name, { maximum: 240, fallback: "download" });
 }

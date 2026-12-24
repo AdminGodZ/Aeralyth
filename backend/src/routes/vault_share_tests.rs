@@ -383,17 +383,21 @@ async fn contact_confirmations_belong_to_one_key() {
 
 /// A share wrapper in the canonical form the publication routes decode.
 fn metadata_wrapper(share: &str, epoch: u8, node: &str) -> String {
+    metadata_wrapper_at(share, epoch, node, 1)
+}
+
+fn metadata_wrapper_at(share: &str, epoch: u8, node: &str, record: u8) -> String {
     fn text(output: &mut Vec<u8>, value: &str) {
         output.extend_from_slice(&[0x78, value.len() as u8]);
         output.extend_from_slice(value.as_bytes());
     }
     let mut output = vec![0xab, 1, 1, 2, 0x50];
-    output.extend_from_slice(&sha256(node.as_bytes())[..16]);
+    output.extend_from_slice(&sha256(format!("{share}/{node}").as_bytes())[..16]);
     output.extend_from_slice(&[3, 4, 4]);
     text(&mut output, node);
     output.extend_from_slice(&[5, 0xf6, 6, 0xf6, 7]);
     text(&mut output, share);
-    output.extend_from_slice(&[8, epoch, 9, 1, 10, 0x58, 48]);
+    output.extend_from_slice(&[8, epoch, 9, record, 10, 0x58, 48]);
     output.extend_from_slice(&[9_u8; 48]);
     output.extend_from_slice(&[11, 1]);
     encode_bytes(output)
@@ -470,6 +474,410 @@ async fn a_share_ends_with_its_last_recipient() {
     }
 
     remove(&state, &[&owner, &last]).await;
+}
+
+/// What a recipient finds in the listing of shared items, in their counters
+/// and behind each of these folders.
+async fn recipient_view(
+    state: &web::Data<AppState>,
+    recipient: &Account,
+    folders: &[&str],
+) -> (Vec<String>, i64, Vec<u16>) {
+    let query = |text: &str| web::Query::from_query(text).unwrap();
+    let (status, body) = answer(crate::routes::files::list_files(
+        state.clone(),
+        get(state, recipient),
+        query("view=shared&includePlans=true"),
+    ))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let mut listed = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    listed.sort();
+    let shared = body["summary"]["sharedFiles"].as_i64().unwrap();
+    let mut opened = Vec::new();
+    for folder in folders {
+        let (listing, _) = answer(crate::routes::files::list_files(
+            state.clone(),
+            get(state, recipient),
+            query(&format!("view=shared&folder={folder}&includePlans=true")),
+        ))
+        .await;
+        let (archive, _) = answer(crate::routes::files::folder_archive_manifest(
+            state.clone(),
+            get(state, recipient),
+            web::Path::from((*folder).to_owned()),
+        ))
+        .await;
+        assert_eq!(listing, archive, "{folder}");
+        opened.push(listing);
+    }
+    (listed, shared, opened)
+}
+
+/// Expands every pending change and returns how many updates of shared items
+/// this person has received so far.
+async fn shared_updates(state: &AppState, owner: &Account, recipient: &Account) -> i64 {
+    let pending = "
+        SELECT EXISTS (SELECT 1 FROM realtime_audience_jobs WHERE owner_id = $1 AND NOT complete)
+            OR EXISTS (SELECT 1 FROM realtime_outbox WHERE user_id IN ($1, $2))
+    ";
+    while state
+        .db
+        .query_one(pending, &[&owner.id, &recipient.id])
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        state
+            .db
+            .query_one("SELECT realtime_dispatch()", &[])
+            .await
+            .unwrap();
+    }
+    state
+        .db
+        .query_one(
+            "SELECT count(*) FROM realtime_events WHERE user_id = $1 AND scope = 'shared'",
+            &[&recipient.id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn begin_removal(
+    state: &web::Data<AppState>,
+    owner: &Account,
+    share: &str,
+    recipient: &Account,
+) -> (u16, Value) {
+    let (request, payload) =
+        post(state, owner, &json!({ "revokedRecipientId": recipient.id })).await;
+    answer(begin_epoch_rotation(
+        state.clone(),
+        request,
+        web::Path::from(share.to_owned()),
+        payload,
+    ))
+    .await
+}
+
+async fn share_status(state: &AppState, share: &str) -> String {
+    state
+        .db
+        .query_one("SELECT status FROM vault_shares WHERE id = $1", &[&share])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn an_item_is_shared_once_with_each_person() {
+    let state = crate::state::database_test_state(4).await;
+    let (owner, key) = signing_account(&state, "once_owner").await;
+    let recipient = account(&state, "once_recipient").await;
+    let other = account(&state, "once_other").await;
+    for contact in [&recipient, &other] {
+        state.db.execute("INSERT INTO vault_identity_trust(user_id,peer_user_id,peer_key_version,fingerprint_sha256,status,accepted_at) SELECT $1,user_id,key_version,fingerprint_sha256,'accepted',now() FROM vault_identity_keys WHERE user_id=$2", &[&owner.id, &contact.id]).await.unwrap();
+    }
+    let root = folder(&state, &owner).await;
+    let second = folder(&state, &owner).await;
+    let create = async |recipient: &Account, root: &str| {
+        let body = share_publication(&key, &owner, recipient, root);
+        let (request, payload) = post(&state, &owner, &body).await;
+        answer(create_share(state.clone(), request, payload)).await
+    };
+
+    let (status, body) = create(&recipient, &root).await;
+    assert_eq!(status, 201, "{body}");
+    let share = body["shareId"].as_str().unwrap().to_owned();
+    assert_eq!(create(&recipient, &root).await.0, 409);
+    // Two requests at the same time create one share as well.
+    let both = futures_util::future::join(create(&other, &root), create(&other, &root)).await;
+    let mut statuses = [both.0.0, both.1.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409], "{both:?}");
+    assert_eq!(create(&recipient, &second).await.0, 201);
+    assert_eq!(
+        count(&state, "vault_shares", "root_node_id", &root).await,
+        2
+    );
+
+    // The removal has to finish or be cancelled before a new share.
+    assert_eq!(
+        begin_removal(&state, &owner, &share, &recipient).await.0,
+        201
+    );
+    assert_eq!(create(&recipient, &root).await.0, 409);
+    state
+        .db
+        .execute(
+            "UPDATE vault_share_recipients SET status = 'revoked' WHERE share_id = $1",
+            &[&share],
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE vault_shares SET status = 'revoked', pending_epoch = NULL WHERE id = $1",
+            &[&share],
+        )
+        .await
+        .unwrap();
+    assert_eq!(create(&recipient, &root).await.0, 201);
+
+    remove(&state, &[&owner, &recipient, &other]).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn removing_a_person_ends_every_share_of_the_item_at_once() {
+    let state = crate::state::database_test_state(4).await;
+    let owner = account(&state, "leave_owner").await;
+    let leaving = account(&state, "leave_leaving").await;
+    let staying = account(&state, "leave_staying").await;
+    let root = folder(&state, &owner).await;
+    let child = folder(&state, &owner).await;
+    let elsewhere = folder(&state, &owner).await;
+    state
+        .db
+        .execute(
+            "UPDATE files SET parent_id = $1 WHERE id = $2",
+            &[&root, &child],
+        )
+        .await
+        .unwrap();
+    // Two shares of the folder, as earlier releases allowed.
+    let first = share(&state, &owner, &root, &[&leaving], &bound_key(1)).await;
+    let second = share(&state, &owner, &root, &[&leaving], &bound_key(2)).await;
+    let beside = share(&state, &owner, &root, &[&staying], &bound_key(3)).await;
+    let other_item = share(&state, &owner, &elsewhere, &[&leaving], &bound_key(4)).await;
+    for (item, recipient) in [(&root, &leaving), (&root, &staying), (&elsewhere, &leaving)] {
+        state
+            .db
+            .execute(
+                "INSERT INTO file_shares(id,file_id,owner_id,recipient_id,counts_toward_shared) VALUES(gen_random_uuid()::text,$1,$2,$3,true)",
+                &[item, &owner.id, &recipient.id],
+            )
+            .await
+            .unwrap();
+    }
+    let folders = [root.as_str(), child.as_str(), elsewhere.as_str()];
+    let mut everything = vec![root.clone(), elsewhere.clone()];
+    everything.sort();
+    let (listed, counted, opened) = recipient_view(&state, &leaving, &folders).await;
+    assert_eq!((listed, opened), (everything.clone(), vec![200; 3]));
+
+    let mut updates = shared_updates(&state, &owner, &leaving).await;
+    let (status, plan) = begin_removal(&state, &owner, &first, &leaving).await;
+    assert_eq!(status, 201, "{plan}");
+    let hidden = (vec![elsewhere.clone()], vec![404, 404, 200]);
+    let (listed, counted_now, opened) = recipient_view(&state, &leaving, &folders).await;
+    assert_eq!((listed, opened), hidden);
+    assert!(counted_now <= counted);
+    // Their client is told once that the item went, and nothing after that.
+    let told = shared_updates(&state, &owner, &leaving).await;
+    assert!(told > updates);
+    updates = told;
+    let mut others = shared_updates(&state, &owner, &staying).await;
+    record(&state, &owner, &root, 2).await;
+    record(&state, &owner, &child, 2).await;
+    assert_eq!(shared_updates(&state, &owner, &leaving).await, updates);
+    let told = shared_updates(&state, &owner, &staying).await;
+    assert!(told > others);
+    others = told;
+
+    assert_eq!(share_status(&state, &first).await, "rotating");
+    assert_eq!(share_status(&state, &second).await, "revoked");
+    for untouched in [&beside, &other_item] {
+        assert_eq!(share_status(&state, untouched).await, "active");
+    }
+    assert_eq!(
+        count(&state, "vault_share_owner_keys", "share_id", &second).await,
+        0
+    );
+
+    // Cancelling gives back what was there, through one share.
+    let (request, _) = post(&state, &owner, &Value::Null).await;
+    let (status, body) = answer(abort_epoch_rotation(
+        state.clone(),
+        request,
+        web::Path::from((first.clone(), 2)),
+    ))
+    .await;
+    assert_eq!(status, 204, "{body}");
+    let (listed, _, opened) = recipient_view(&state, &leaving, &folders).await;
+    assert_eq!((listed, opened), (everything, vec![200; 3]));
+    let told = shared_updates(&state, &owner, &leaving).await;
+    assert!(told > updates);
+
+    // A share that came back in between ends with the last step too.
+    let (status, plan) = begin_removal(&state, &owner, &first, &leaving).await;
+    assert_eq!(status, 201, "{plan}");
+    let third = share(&state, &owner, &root, &[&leaving], &bound_key(5)).await;
+    updates = shared_updates(&state, &owner, &leaving).await;
+    let (request, payload) = post(
+        &state,
+        &owner,
+        &json!({
+            "fenceSnapshotHash": plan["fenceSnapshotHash"],
+            "wrappers": [
+                metadata_wrapper_at(&first, 2, &root, 2),
+                metadata_wrapper_at(&first, 2, &child, 2),
+            ],
+            "envelopes": [],
+            "ownerEpochKey": {
+                "wrapperId": encode_bytes([6_u8; 16]),
+                "ciphertext": encode_bytes(bound_key(3)),
+            },
+        }),
+    )
+    .await;
+    let (status, body) = answer(publish_epoch_rotation(
+        state.clone(),
+        request,
+        web::Path::from((first.clone(), 2)),
+        payload,
+    ))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for ended in [&first, &second, &third] {
+        assert_eq!(share_status(&state, ended).await, "revoked");
+    }
+    let (listed, _, opened) = recipient_view(&state, &leaving, &folders).await;
+    assert_eq!((listed, opened), hidden);
+    // Only the end of that later share is news to them.
+    assert_eq!(shared_updates(&state, &owner, &leaving).await, updates + 1);
+    record(&state, &owner, &root, 3).await;
+    assert_eq!(shared_updates(&state, &owner, &leaving).await, updates + 1);
+    assert!(shared_updates(&state, &owner, &staying).await > others);
+
+    // Accounts go while a removal is unfinished.
+    let (status, plan) = begin_removal(&state, &owner, &other_item, &leaving).await;
+    assert_eq!(status, 201, "{plan}");
+    remove(&state, &[&leaving]).await;
+    state
+        .db
+        .execute("DELETE FROM file_shares WHERE owner_id = $1", &[&owner.id])
+        .await
+        .unwrap();
+    remove(&state, &[&owner, &staying]).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn an_expired_link_cannot_be_extended_and_loses_its_keys() {
+    let state = crate::state::database_test_state(2).await;
+    let owner = account(&state, "expiry_owner").await;
+    let root = folder(&state, &owner).await;
+    let share = format!("shr_{}", random_id().unwrap());
+    let token = [0x3c_u8; 32];
+    let (status, body) = create_link(&state, &owner, &link_publication(&share, &root)).await;
+    assert_eq!(status, 201, "{body}");
+    state
+        .db
+        .execute(
+            "UPDATE vault_shares SET link_access_hash = $2 WHERE id = $1",
+            &[&share, &sha256(&token).as_slice()],
+        )
+        .await
+        .unwrap();
+
+    let visit = async || {
+        let request = TestRequest::get()
+            .peer_addr(([203, 0, 113, 77], 40_000).into())
+            .insert_header(("x-aeralyth-link-access", URL_SAFE_NO_PAD.encode(token)))
+            .to_http_request();
+        answer(links::link_root(
+            state.clone(),
+            request,
+            web::Path::from(share.clone()),
+        ))
+        .await
+        .0
+    };
+    let extend = async |expires: &str| {
+        let (request, payload) = post(
+            &state,
+            &owner,
+            &json!({ "accessScope": "public", "expiresAt": expires }),
+        )
+        .await;
+        answer(links::update_share_link(
+            state.clone(),
+            request,
+            web::Path::from(share.clone()),
+            payload,
+        ))
+        .await
+        .0
+    };
+    let listed = async || {
+        let query = web::Query::from_query(&format!("rootNodeId={root}")).unwrap();
+        let (status, body) = answer(links::list_share_links(
+            state.clone(),
+            get(&state, &owner),
+            query,
+        ))
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body["links"].clone()
+    };
+    let in_days = |days| {
+        (time::OffsetDateTime::now_utc() + time::Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+
+    assert_eq!(visit().await, 200);
+    assert_eq!(extend(&in_days(1)).await, 200);
+    assert_eq!(extend(&in_days(20)).await, 200);
+    assert_eq!(listed().await[0]["status"], "active");
+    assert!(listed().await[0]["ownerEpochKey"].is_object());
+
+    // Extending ends with the expiry, also before the clean-up has run.
+    state
+        .db
+        .execute(
+            "UPDATE vault_shares SET link_expires_at = now() - interval '1 second' WHERE id = $1",
+            &[&share],
+        )
+        .await
+        .unwrap();
+    assert_eq!(visit().await, 410);
+    assert_eq!(extend(&in_days(1)).await, 409);
+    crate::storage::run_retired_share_material(&state.db).await;
+    assert_eq!(share_status(&state, &share).await, "revoked");
+    for table in ["vault_share_owner_keys", "vault_share_wrappers"] {
+        assert_eq!(count(&state, table, "share_id", &share).await, 0, "{table}");
+    }
+
+    // Visitors and the owner still learn that it was the expiry.
+    assert_eq!(visit().await, 410);
+    assert_eq!(extend(&in_days(1)).await, 409);
+    let links = listed().await;
+    assert_eq!(links[0]["status"], "expired");
+    assert_eq!(links[0]["ownerEpochKey"], Value::Null);
+    let (request, _) = post(&state, &owner, &Value::Null).await;
+    let (status, _) = answer(links::revoke_share_link(
+        state.clone(),
+        request,
+        web::Path::from(share.clone()),
+    ))
+    .await;
+    assert_eq!(status, 204);
+    assert_eq!(listed().await, json!([]));
+    assert_eq!(visit().await, 404);
+    assert_eq!(extend(&in_days(1)).await, 404);
+
+    remove(&state, &[&owner]).await;
 }
 
 #[actix_web::test]
@@ -1283,4 +1691,140 @@ fn link_publication(share: &str, root: &str) -> Vec<u8> {
     field(&mut output, &random_wrapper_id());
     field(&mut output, &bound_key(4));
     output
+}
+
+/// A request whose body arrives in the given pieces.
+async fn arriving(
+    state: &web::Data<AppState>,
+    account: &Account,
+    pieces: impl futures_util::Stream<Item = Bytes> + 'static,
+) -> (HttpRequest, web::Payload) {
+    type Piece = std::result::Result<Bytes, error::PayloadError>;
+    let (request, _) = post(state, account, &Value::Null).await;
+    let pieces = futures_util::StreamExt::map(pieces, Ok::<_, error::PayloadError>);
+    let pieces: std::pin::Pin<Box<dyn futures_util::Stream<Item = Piece>>> = Box::pin(pieces);
+    let payload = web::Payload::from_request(&request, &mut pieces.into())
+        .await
+        .unwrap();
+    (request, payload)
+}
+
+fn new_folder(owner: &Account, name: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "nodeId": format!("fil_{}_{name}", owner.id), "parentId": null, "entryType": "folder",
+        "generationNumber": 1, "generationId": URL_SAFE_NO_PAD.encode([1_u8; 16]),
+        "ciphertextLength": 0, "chunkCount": 0,
+    }))
+    .unwrap()
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn requests_that_are_still_arriving_take_no_place_from_others() {
+    use futures_util::{StreamExt, stream};
+    let state = crate::state::database_test_state(2).await;
+    let waiting = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut senders = Vec::new();
+    let mut unfinished = Vec::new();
+    for name in ["arriving_a", "arriving_b", "arriving_c"] {
+        let sender = account(&state, name).await;
+        for _ in 0..4 {
+            let waiting = waiting.clone();
+            let pieces = stream::iter([Bytes::from_static(b"{")]).chain(stream::once(async move {
+                waiting.set(waiting.get() + 1);
+                std::future::pending().await
+            }));
+            let (request, payload) = arriving(&state, &sender, pieces).await;
+            unfinished.push(actix_web::rt::spawn(answer(init_upload(
+                state.clone(),
+                request,
+                payload,
+            ))));
+        }
+        senders.push(sender);
+    }
+    let all_read = async {
+        while waiting.get() < unfinished.len() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), all_read)
+        .await
+        .expect("every request is read before it needs a place");
+
+    let other = account(&state, "arriving_other").await;
+    let body = new_folder(&other, "at_once");
+    let (request, payload) = arriving(&state, &other, stream::iter([Bytes::from(body)])).await;
+    let (status, plan) = Box::pin(answer(init_upload(state.clone(), request, payload))).await;
+    assert_eq!(status, 201, "{plan}");
+
+    // A slow connection that keeps sending gets the same answer.
+    let body = new_folder(&other, "piece_by_piece");
+    let pieces = body.chunks(20).map(Bytes::copy_from_slice);
+    let pieces = stream::iter(pieces.collect::<Vec<_>>()).then(|piece| async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        piece
+    });
+    let (request, payload) = arriving(&state, &other, pieces).await;
+    let (status, plan) = Box::pin(answer(init_upload(state.clone(), request, payload))).await;
+    assert_eq!(status, 201, "{plan}");
+
+    assert!(unfinished.iter().all(|request| !request.is_finished()));
+    for request in unfinished {
+        request.abort();
+    }
+    senders.push(other);
+    remove(&state, &senders.iter().collect::<Vec<_>>()).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn a_change_that_has_arrived_waits_shortly_for_a_place() {
+    let state = crate::state::database_test_state(2).await;
+    let owner = account(&state, "waiting_owner").await;
+    let hold = || {
+        (0..4)
+            .map(|_| state.upload_control_limiter.try_acquire(&owner.id).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let init = async |name: &str| {
+        let body = serde_json::from_slice(&new_folder(&owner, name)).unwrap();
+        let (request, payload) = post(&state, &owner, &body).await;
+        Box::pin(answer(init_upload(state.clone(), request, payload))).await
+    };
+    let shortly = || tokio::time::sleep(std::time::Duration::from_millis(100));
+
+    let mut places = hold();
+    let (_, (status, plan)) = tokio::join!(
+        async {
+            shortly().await;
+            drop(places.pop());
+        },
+        init("in_time")
+    );
+    assert_eq!(status, 201, "{plan}");
+    drop(places);
+
+    let places = hold();
+    let (status, refusal) = init("too_late").await;
+    assert_eq!(status, 429, "{refusal}");
+    drop(places);
+
+    // The session may end while a request waits.
+    let places = hold();
+    let (_, (status, refusal)) = tokio::join!(
+        async {
+            shortly().await;
+            state
+                .db
+                .execute("DELETE FROM sessions WHERE user_id = $1", &[&owner.id])
+                .await
+                .unwrap();
+            drop(places);
+        },
+        init("signed_out")
+    );
+    assert_eq!(status, 401, "{refusal}");
+
+    remove(&state, &[&owner]).await;
 }

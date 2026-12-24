@@ -1,13 +1,30 @@
-import { openAsBlob } from "node:fs";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 
+import {
+  createCredential,
+  type PasswordProof,
+  preparePasswordChange,
+  proofOf,
+} from "@/features/auth/account-credentials";
+import {
+  hasPasswordLength,
+  PASSWORD_LENGTH,
+} from "@/features/auth/account-password";
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
+import { invitationPath } from "@/features/auth/invitation";
+import { ADMIN_REFUSALS } from "@/features/dashboard/admin-outcomes";
 import { mapWithConcurrency } from "@/features/vault/bounded-async";
-import { randomBytes, toBase64Url } from "@/features/vault/protocol";
-import { getUnlockMaterial } from "@/features/vault/vault-api";
+import { getUnlockMaterial, VaultApiError } from "@/features/vault/vault-api";
 import type { CurrentUser } from "@/lib/api";
 import { postForm, postJson, postMultipart } from "@/mcp/api-calls";
-import { guessMimeType, resolveLocalPath } from "@/mcp/local-files";
+import { LocalAccess, readProfileImage } from "@/mcp/local-access";
+import { resolveLocalPath } from "@/mcp/local-files";
+import {
+  generatePassword,
+  type PasswordStore,
+  writeSecretFile,
+} from "@/mcp/password-store";
 import { printable } from "@/mcp/printable";
 import {
   type AeralythSession,
@@ -94,28 +111,30 @@ const PROFILE_MESSAGES: Record<string, string> = {
   "image-too-large": "The profile picture is too large.",
 };
 
-const ADMIN_MESSAGES: Record<string, string> = {
-  "invalid-username":
-    "Usernames are 3 to 32 letters, digits, dots, dashes or underscores.",
-  "invalid-role": "The role must be admin or user.",
-  "invalid-status": "The status must be active or disabled.",
-  "user-exists": "A user with that name already exists.",
-  "invite-exists": "An open invitation for that name already exists.",
-  "self-protected": "An admin cannot change or delete their own account here.",
-  "last-admin": "The last admin cannot be removed or demoted.",
-  missing: "No such user or invitation.",
-};
+/** Long enough for a slow server; no answer after that counts as lost. */
+const PASSWORD_CHANGE_TIMEOUT_MS = 60_000;
+const LOST_ANSWER_CHECKS = 3;
+const LOST_ANSWER_WAIT_MS = 1_000;
 
 export type AccountConfig = {
-  /** Saves a new password where the server reads it from, if configured. */
-  storePassword?: (password: string) => Promise<void>;
+  /** Where this server's own password is read from and saved. */
+  passwordStore?: PasswordStore;
+  /** A private folder for the passwords of accounts made for other people. */
+  newPasswordsFolder?: string;
+  /** Without it, every local folder can be used. */
+  localAccess?: LocalAccess;
+  lostAnswerWaitMs?: number;
 };
 
 export class VaultAccount {
+  private readonly localAccess: LocalAccess;
+
   constructor(
     private readonly session: AeralythSession,
     private readonly config: AccountConfig = {},
-  ) {}
+  ) {
+    this.localAccess = config.localAccess ?? new LocalAccess();
+  }
 
   /** The signed-in user, with this account's own key fingerprint. */
   async info(
@@ -180,8 +199,8 @@ export class VaultAccount {
       fields.push(["remove_profile_image", "1"]);
     } else if (update.profileImagePath !== undefined) {
       const local = resolveLocalPath(update.profileImagePath);
-      const type = guessMimeType(local);
-      const image = await openAsBlob(local, { type });
+      await this.localAccess.requireAllowed(local);
+      const image = await readProfileImage(local);
       fields.push(["profile_image", image, path.basename(local)]);
     }
     if (fields.length === 0)
@@ -202,17 +221,25 @@ export class VaultAccount {
 
   /**
    * Changes the account password and re-wraps the vault key for it. Every
-   * session ends, so the server signs in again with the new password and,
-   * when a store command is configured, saves it there for later starts.
+   * session ends, so the server signs in again with the new password. Without
+   * a given password it makes one, which is saved where this server reads its
+   * own before anything is sent, since nobody else knows it. A given one is
+   * saved afterwards when a store command is configured.
    */
   async changePassword(
     connection: Connection,
-    newPassword: string,
+    givenPassword: string | undefined,
     signal?: AbortSignal,
   ): Promise<{ stored: boolean; storeError: string | null }> {
-    const bytes = new TextEncoder().encode(newPassword).byteLength;
-    if (bytes < 12 || bytes > 128) {
-      throw new Error("Use a new password between 12 and 128 bytes.");
+    const { passwordStore } = this.config;
+    if (givenPassword === undefined && !passwordStore?.canSave) {
+      throw new Error(
+        "This server has no place to save a new password, so nothing was changed. The user can set AERALYTH_PASSWORD_STORE_COMMAND, as the README describes, or change the password in a browser.",
+      );
+    }
+    const newPassword = givenPassword ?? generatePassword();
+    if (!hasPasswordLength(newPassword)) {
+      throw new Error(`Use a new password ${PASSWORD_LENGTH}.`);
     }
     const currentPassword = await this.session.password();
     if (currentPassword === newPassword) {
@@ -224,33 +251,43 @@ export class VaultAccount {
       );
     }
     const { client, username } = connection;
-    const authInfo = await getAccountAuthInfo(username, signal);
-    const currentCredential = await client.deriveAuthCredential(
+    const [info, vault] = await Promise.all([
+      getAccountAuthInfo(username, signal),
+      connection.user.vaultConfigured ? getUnlockMaterial(signal) : null,
+    ]);
+    const prepared = await preparePasswordChange(client, {
       username,
       currentPassword,
-      authInfo.salt,
-    );
-    const newSalt = toBase64Url(randomBytes(16));
-    const newCredential = await client.deriveAuthCredential(
-      username,
       newPassword,
-      newSalt,
-    );
-    const vault = connection.user.vaultConfigured
-      ? await client.rewrapPassword(
-          currentPassword,
-          newPassword,
-          await getUnlockMaterial(signal),
-        )
-      : undefined;
-    await postJson(
-      "/api/vault/change-one-password",
-      connection.csrfToken,
-      { currentCredential, newCredential, newSalt, vault },
-      signal,
-    );
+      info,
+      vault,
+    });
+    signal?.throwIfAborted();
+    const change = (changeSignal?: AbortSignal) =>
+      postJson(
+        "/api/vault/change-one-password",
+        connection.csrfToken,
+        prepared.change,
+        changeSignal,
+      );
+    if (passwordStore && givenPassword === undefined) {
+      await passwordStore.replace(currentPassword, newPassword);
+      // From here on a canceled call must still learn how the change ended.
+      await change(AbortSignal.timeout(PASSWORD_CHANGE_TIMEOUT_MS)).catch(
+        (failure: unknown) =>
+          this.afterFailedChange(failure, {
+            passwordStore,
+            currentPassword,
+            newProof: proofOf(prepared.created),
+          }),
+      );
+      this.session.adoptPassword(newPassword);
+      await passwordStore.finish();
+      return { stored: true, storeError: null };
+    }
+    await change(signal);
     this.session.adoptPassword(newPassword);
-    if (!this.config.storePassword) {
+    if (!passwordStore?.canSave) {
       return {
         stored: false,
         storeError:
@@ -258,11 +295,55 @@ export class VaultAccount {
       };
     }
     try {
-      await this.config.storePassword(newPassword);
+      await passwordStore.save(newPassword);
       return { stored: true, storeError: null };
     } catch (error) {
       return { stored: false, storeError: messageOf(error) };
     }
+  }
+
+  /**
+   * Returns when the password did change although the request failed. A
+   * refusal by the API changed nothing, so the password before is put back.
+   * Without an answer the change may even still happen: both passwords stay
+   * saved then, and a later sign-in finds out which one is right.
+   */
+  private async afterFailedChange(
+    failure: unknown,
+    {
+      passwordStore,
+      currentPassword,
+      newProof,
+    }: {
+      passwordStore: PasswordStore;
+      currentPassword: string;
+      newProof: PasswordProof;
+    },
+  ): Promise<void> {
+    if (isRefusal(failure)) {
+      await passwordStore.undo(currentPassword);
+      throw failure;
+    }
+    for (let check = 1; check <= LOST_ANSWER_CHECKS; check += 1) {
+      // Each check gives the server a little more time.
+      // react-doctor-disable-next-line react-doctor/async-await-in-loop
+      const accepted = await this.session.accepts(newProof).catch(() => false);
+      if (accepted) return;
+      if (check < LOST_ANSWER_CHECKS) {
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        await new Promise((resolve) =>
+          setTimeout(
+            resolve,
+            this.config.lostAnswerWaitMs ?? LOST_ANSWER_WAIT_MS,
+          ),
+        );
+      }
+    }
+    passwordStore.leaveOpen();
+    this.session.signInAgain();
+    throw new Error(
+      `Aeralyth did not say whether the password was changed (${messageOf(failure)}). The new password is saved, and this server also keeps the one before. It uses whichever is right, so its tools go on working. Do not change the password again before a few minutes have passed.`,
+    );
   }
 
   /**
@@ -407,30 +488,60 @@ export class VaultAccount {
     expectOutcome(location, "invite", "revoked");
   }
 
-  /** Creates an account with a password, ready to sign in at once. */
+  /**
+   * Creates an account with a password, ready to sign in at once. Without a
+   * given password it makes one and returns the file that holds it.
+   */
   async createUser(
     connection: Connection,
     username: string,
-    password: string,
+    givenPassword: string | undefined,
     role: "admin" | "user",
     signal?: AbortSignal,
-  ): Promise<void> {
-    const bytes = new TextEncoder().encode(password).byteLength;
-    if (bytes < 12 || bytes > 128) {
-      throw new Error("Use a password between 12 and 128 bytes.");
+  ): Promise<string | null> {
+    const password = givenPassword ?? generatePassword();
+    if (!hasPasswordLength(password)) {
+      throw new Error(`Use a password ${PASSWORD_LENGTH}.`);
     }
-    const salt = toBase64Url(randomBytes(16));
-    const credential = await connection.client.deriveAuthCredential(
+    const created = await createCredential(
+      connection.client,
       username,
       password,
-      salt,
     );
-    await postJson(
-      "/api/admin/users/one-password",
-      connection.csrfToken,
-      { username, credential, salt, role },
-      signal,
-    );
+    signal?.throwIfAborted();
+    const create = () =>
+      postJson(
+        "/api/admin/users/one-password",
+        connection.csrfToken,
+        { username, ...created, role },
+        signal,
+      );
+    if (givenPassword !== undefined) {
+      await create();
+      return null;
+    }
+    const { newPasswordsFolder } = this.config;
+    if (!newPasswordsFolder) {
+      throw new Error("This server has no folder for new passwords.");
+    }
+    // The name becomes a file's name here.
+    if (!/^[\w.-]{3,32}$/u.test(username)) {
+      throw new Error(ADMIN_REFUSALS["invalid-username"]);
+    }
+    // Saved first: an account must not exist whose password nobody has.
+    const file = await writeSecretFile(newPasswordsFolder, username, password);
+    try {
+      await create();
+    } catch (failure) {
+      if (isRefusal(failure)) {
+        await rm(file, { force: true });
+        throw failure;
+      }
+      throw new Error(
+        `Aeralyth did not say whether the account was created (${messageOf(failure)}). Look for it with admin_list_users. If it is there, its password is in ${file}; otherwise delete that file.`,
+      );
+    }
+    return file;
   }
 
   async updateUser(
@@ -488,15 +599,25 @@ export class VaultAccount {
       expectOutcome(location, "invite", "created");
       throw new Error("Aeralyth did not return the invitation link.");
     }
-    return `${this.session.origin}/invite/${token}`;
+    return `${this.session.origin}${invitationPath(token)}`;
   }
+}
+
+/** Whether the API turned a request down, which means it changed nothing. */
+function isRefusal(failure: unknown): boolean {
+  return (
+    failure instanceof VaultApiError &&
+    failure.status >= 400 &&
+    failure.status < 500 &&
+    failure.status !== 408
+  );
 }
 
 function expectOutcome(location: URL | null, key: string, expected: string) {
   const outcome = location?.searchParams.get(key) ?? null;
   if (outcome === expected) return;
   throw new Error(
-    ADMIN_MESSAGES[outcome ?? ""] ??
+    ADMIN_REFUSALS[outcome ?? ""] ??
       `Aeralyth answered “${printable(outcome ?? "without a result")}”.`,
   );
 }

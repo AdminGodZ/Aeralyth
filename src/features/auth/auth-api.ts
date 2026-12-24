@@ -1,11 +1,23 @@
+import type {
+  NewCredential,
+  PasswordChange,
+  PasswordProof,
+} from "@/features/auth/account-credentials";
 import type { VaultUnlockMaterial } from "@/features/vault/protocol";
 import type { CurrentUser } from "@/lib/api";
 
 export const INVALID_CREDENTIALS_MESSAGE = "Invalid username or password.";
 
-/** What deriving a credential needs. Nothing else in the answer is used. */
+/**
+ * What deriving a credential needs. The answer has the same shape for every
+ * name, whether there is an account or not.
+ */
 export type AccountAuthInfo = {
+  /** 1 while any account still uses the first version, 2 after that. */
+  authVersion?: number;
   salt: string;
+  /** The salt for the second version while both are in use. */
+  passwordSalt?: string;
 };
 
 export type AccountLoginResult = {
@@ -31,9 +43,8 @@ export async function getAccountAuthInfo(
 }
 
 export async function loginAccount(
-  input: {
+  input: PasswordProof & {
     username: string;
-    credential?: string;
     /** Only for a sign-in the visitor confirmed; see signInWithOlderAccount. */
     legacyPassword?: string;
     remember: boolean;
@@ -61,13 +72,34 @@ export async function loginAccount(
   return response.json();
 }
 
+/** Changes the password of an account without a vault and ends its sessions. */
+export async function changeAccountPassword(
+  csrfToken: string,
+  change: PasswordChange,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch("/api/vault/change-one-password", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify(change),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(
+      response.status === 401
+        ? "Your session ended. Sign in again."
+        : (await response.text()) || "The password could not be changed.",
+    );
+  }
+}
+
 export async function enrollOnePassword(
   csrfToken: string,
-  input: {
-    currentPassword: string;
-    credential: string;
-    salt: string;
-  },
+  input: NewCredential & { currentPassword: string },
   signal?: AbortSignal,
 ): Promise<void> {
   const response = await fetch("/api/auth/enroll-one-password", {

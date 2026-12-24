@@ -30,10 +30,11 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
-use tokio_postgres::{AsyncMessage, NoTls};
+use tokio_postgres::AsyncMessage;
 
 use crate::config::Config;
 use crate::db::{Database, execute_cached, query_cached, query_one_cached, query_opt_cached};
+use crate::db_tls::DatabaseAddress;
 use crate::e2ee::{UPLOAD_PART_BYTES, uses_vault_multipart_upload};
 use crate::observability::Metrics;
 use crate::upload_completion::{
@@ -73,6 +74,7 @@ const MULTIPART_LIFECYCLE_RULE_ID: &str = "aeralyth-abort-incomplete-multipart";
 const COUNTER_RECONCILIATION_BATCH_SIZE: i64 = 500;
 const STORAGE_JOB_LEASE_SECONDS: i64 = 5 * 60;
 const STORAGE_DELETION_BULK_CLAIM_SIZE: i64 = 500;
+const UPLOAD_LEASE_MARGIN_SECONDS: i64 = 5 * 60;
 const S3_DELETE_OBJECTS_MAX_KEYS: usize = 1_000;
 // Bulk-claimed jobs have no lease heartbeat, so a claim (plus the per-job
 // claim's bulk-eligible jobs) should fit one DeleteObjects request instead of
@@ -273,7 +275,8 @@ const CLAIM_BULK_STORAGE_DELETION_JOBS_QUERY: &str = "
 // Set-based equivalent of the success branch of `finish_storage_deletion_job`:
 // only jobs still held under the caller's lease are touched, a job whose
 // multipart upload changed since the claim is released for another pass, and
-// the rest are deleted together with their upload and migration bookkeeping.
+// the rest are deleted together with their upload and migration bookkeeping. A
+// job that asks for a second deletion stays for it, but holds no more space.
 const FINISH_STORAGE_DELETION_BATCH_QUERY: &str = "
     WITH finished_input AS (
       SELECT *
@@ -299,13 +302,26 @@ const FINISH_STORAGE_DELETION_BATCH_QUERY: &str = "
         AND jobs.lease_token = held.lease_token
         AND NOT held.unchanged
       RETURNING jobs.id
-    ), finished AS (
+    ), rechecked AS (
+      UPDATE storage_deletion_jobs AS jobs
+      SET available_at = recheck_at, recheck_at = NULL, held_bytes = 0,
+          attempts = 0, last_error = NULL, locked_until = NULL, lease_token = NULL
+      FROM held
+      WHERE jobs.id = held.id
+        AND jobs.lease_token = held.lease_token
+        AND held.unchanged
+        AND jobs.recheck_at > now()
+      RETURNING jobs.object_key
+    ), removed AS (
       DELETE FROM storage_deletion_jobs AS jobs
       USING held
       WHERE jobs.id = held.id
         AND jobs.lease_token = held.lease_token
         AND held.unchanged
+        AND (jobs.recheck_at IS NULL OR jobs.recheck_at <= now())
       RETURNING jobs.object_key
+    ), finished AS (
+      SELECT object_key FROM rechecked UNION ALL SELECT object_key FROM removed
     ), aborted_file_uploads AS (
       UPDATE file_uploads
       SET status = 'aborted'
@@ -345,8 +361,32 @@ const FAIL_STORAGE_DELETION_BATCH_QUERY: &str = "
 ";
 const COMPLETE_MIGRATION_CLEANUP_QUERY: &str = "
     UPDATE vault_migrations
-    SET state = 'complete', updated_at = now()
+    SET state = 'complete', last_error = $2, updated_at = now()
     WHERE legacy_object_key = $1 AND state = 'cleanup_queued'
+";
+/// Noted on a migrated file whose unencrypted copy was not at its place.
+const MIGRATED_FILE_MISSING: &str = "the unencrypted file was not found";
+/// Queues the unencrypted copies of migrated files that nobody has seen
+/// deleted: those that were missing, for example because their volume was not
+/// attached, and those that an earlier release recorded without the directory
+/// of their owner and therefore looked for in the wrong place.
+const REQUEUE_MIGRATED_FILES_QUERY: &str = "
+    WITH unseen AS (
+      UPDATE vault_migrations
+      SET legacy_object_key = CASE WHEN position('/' IN legacy_object_key) = 0
+            THEN owner_id || '/' || legacy_object_key ELSE legacy_object_key END,
+          state = CASE WHEN state = 'complete' THEN 'cleanup_queued' ELSE state END,
+          updated_at = now()
+      WHERE position('/' IN legacy_object_key) = 0
+         OR (state = 'complete' AND last_error = $1)
+      RETURNING legacy_object_key, state
+    ), queued AS (
+      INSERT INTO storage_deletion_jobs (object_key)
+      SELECT legacy_object_key FROM unseen WHERE state = 'cleanup_queued'
+      ON CONFLICT (object_key) DO NOTHING
+      RETURNING 1
+    )
+    SELECT count(*)::bigint AS queued FROM queued
 ";
 const EXPIRE_TRASH_BATCH_QUERY: &str = "SELECT expire_trash_batch($1) AS deleted";
 const RECONCILE_USER_COUNTERS_PAGE_QUERY: &str = "
@@ -870,6 +910,7 @@ pub enum Storage {
         bucket: String,
         legacy_root: PathBuf,
         presign_seconds: u64,
+        download_presign_seconds: u64,
         multipart_threshold_bytes: u64,
         multipart_part_bytes: u64,
         multipart_orphan_grace_seconds: u64,
@@ -1042,6 +1083,7 @@ impl Storage {
             bucket,
             legacy_root: PathBuf::from(&config.storage_path),
             presign_seconds: config.storage_presign_seconds,
+            download_presign_seconds: config.storage_download_presign_seconds,
             multipart_threshold_bytes: config.storage_multipart_threshold_bytes,
             multipart_part_bytes: config.storage_multipart_part_bytes,
             multipart_orphan_grace_seconds: config.storage_multipart_orphan_grace_seconds,
@@ -1525,6 +1567,12 @@ impl Storage {
         }
     }
 
+    /// How long a client may still store the object of a signed upload address:
+    /// its lifetime and some time for signing it and starting the request.
+    pub fn upload_lease_seconds(&self) -> i64 {
+        i64::try_from(self.presign_seconds()).unwrap_or(i64::MAX / 2) + UPLOAD_LEASE_MARGIN_SECONDS
+    }
+
     pub fn presign_seconds(&self) -> u64 {
         match self {
             Self::Local { .. } => 0,
@@ -1711,7 +1759,7 @@ impl Storage {
         let Self::S3 {
             client,
             bucket,
-            presign_seconds,
+            download_presign_seconds,
             ..
         } = self
         else {
@@ -1726,39 +1774,25 @@ impl Storage {
             .bucket(bucket)
             .key(object_key)
             .response_content_disposition(disposition)
-            .presigned(presigning_config(*presign_seconds)?)
+            .presigned(presigning_config(*download_presign_seconds)?)
             .await
             .map_err(storage_error)?;
 
         Ok(Some(request.uri().to_string()))
     }
 
-    pub async fn delete_object(&self, object_key: &str) -> Result<(), StorageError> {
+    /// False when a file on a disk was not there. A bucket does not say.
+    pub async fn delete_object(&self, object_key: &str) -> Result<bool, StorageError> {
         match self {
-            Self::Local { .. } => {
-                if let Some(path) = self.local_path(object_key) {
-                    match tokio::fs::remove_file(path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(storage_error(error)),
-                    }
-                }
-            }
+            Self::Local { root } => return delete_local_file(root, object_key).await,
             Self::S3 {
                 maintenance_client,
                 bucket,
                 legacy_root,
                 ..
             } => {
-                if !object_key.starts_with("users/") {
-                    if let Some(path) = safe_local_path(legacy_root, object_key) {
-                        match tokio::fs::remove_file(path).await {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(storage_error(error)),
-                        }
-                    }
-                    return Ok(());
+                if !object_key.starts_with(STORAGE_OBJECT_PREFIX) {
+                    return delete_local_file(legacy_root, object_key).await;
                 }
 
                 let _provider_permit = self.maintenance_provider_permit().await;
@@ -1772,7 +1806,7 @@ impl Storage {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn bulk_delete_available(&self) -> bool {
@@ -1894,6 +1928,13 @@ pub async fn run_maintenance(
     shutdown: watch::Receiver<bool>,
     storage_concurrency: usize,
 ) {
+    match requeue_migrated_files(&db).await {
+        Ok(0) => {}
+        Ok(queued) => {
+            log::info!("looking again for the unencrypted copies of {queued} migrated files");
+        }
+        Err(error) => log::error!("migrated files could not be checked again: {error}"),
+    }
     let (notifications, _) = broadcast::channel::<String>(256);
     let mut supervisors = JoinSet::new();
     supervisors.spawn(supervise_maintenance_notifications(
@@ -1922,18 +1963,32 @@ pub async fn run_maintenance(
     }
 }
 
+async fn requeue_migrated_files(db: &Database) -> Result<i64, Box<dyn StdError + Send + Sync>> {
+    Ok(db
+        .query_one(REQUEUE_MIGRATED_FILES_QUERY, &[&MIGRATED_FILE_MISSING])
+        .await?
+        .get("queued"))
+}
+
 async fn supervise_maintenance_notifications(
     database_url: String,
     notifications: broadcast::Sender<String>,
     shutdown: watch::Receiver<bool>,
 ) {
+    let address = match DatabaseAddress::parse(&database_url) {
+        Ok(address) => address,
+        Err(error) => {
+            log::error!("maintenance notification listener could not start: {error}");
+            return;
+        }
+    };
     loop {
         if *shutdown.borrow() {
             return;
         }
         let connection_result = select(
             Box::pin(wait_for_shutdown(shutdown.clone())),
-            Box::pin(tokio_postgres::connect(&database_url, NoTls)),
+            Box::pin(address.connect()),
         )
         .await;
         let Either::Right((connection_result, _)) = connection_result else {
@@ -2400,11 +2455,14 @@ impl MaintenanceWorker {
                 "SELECT MIN(next_due_at) AS next_at FROM trash_expiry_owners WHERE next_due_at IS NOT NULL"
             }
             // Retired material is due at once. What a run leaves behind waits
-            // for a file tree operation, which the idle interval covers.
-            Self::RetiredShareMaterial
-            | Self::FinishedUploads
-            | Self::MultipartReconciliation
-            | Self::CounterReconciliation => return Ok(None),
+            // for a file tree operation, which the idle interval covers. Links
+            // are due at their expiry.
+            Self::RetiredShareMaterial => {
+                "SELECT MIN(link_expires_at) AS next_at FROM vault_shares WHERE kind = 'link' AND status <> 'revoked' AND link_expires_at IS NOT NULL"
+            }
+            Self::FinishedUploads | Self::MultipartReconciliation | Self::CounterReconciliation => {
+                return Ok(None);
+            }
         };
         let row = db.query_one(due_expression, &[]).await?;
         let next_at: Option<SystemTime> = row.get("next_at");
@@ -3112,6 +3170,8 @@ async fn expire_abandoned_vault_uploads(
                 let admitted_owners =
                     lock_upload_claim_owners(&transaction, &[owner_id]).await?;
                 if !admitted_owners.is_empty() {
+                    // A request that started while the address was valid can
+                    // finish after this. A second deletion covers that.
                     execute_cached(&transaction, "WITH ready AS (
                               SELECT id FROM vault_uploads AS uploads
                               WHERE id = $1 AND owner_id = ANY($2::text[]) AND status = 'aborting'
@@ -3125,9 +3185,18 @@ async fn expire_abandoned_vault_uploads(
                                     )
                                 )
                               FOR UPDATE SKIP LOCKED
+                            ), aborted AS (
+                              UPDATE vault_uploads AS uploads SET status = 'aborted'
+                              FROM ready WHERE uploads.id = ready.id
+                              RETURNING uploads.object_key, uploads.upload_mode,
+                                        uploads.write_expires_at
                             )
-                            UPDATE vault_uploads AS uploads SET status = 'aborted'
-                            FROM ready WHERE uploads.id = ready.id",
+                            INSERT INTO storage_deletion_jobs (object_key, available_at, held_bytes)
+                            SELECT object_key, write_expires_at + interval '1 day', 0
+                            FROM aborted
+                            WHERE upload_mode = 'single'
+                              AND write_expires_at > now() - interval '1 day'
+                            ON CONFLICT (object_key) DO NOTHING",
                             &[&id, &admitted_owners],
                         )
                         .await?;
@@ -3504,7 +3573,7 @@ struct StorageDeletionJob {
 async fn finish_storage_deletion_job(
     db: &Database,
     job: StorageDeletionJob,
-    deletion_result: Result<(), StorageError>,
+    deletion_result: Result<bool, StorageError>,
 ) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let StorageDeletionJob {
         id,
@@ -3515,7 +3584,10 @@ async fn finish_storage_deletion_job(
         ..
     } = job;
     match deletion_result {
-        Ok(()) => {
+        Ok(found) => {
+            if !found {
+                log::warn!("a deleted file was not on the storage volume: {object_key}");
+            }
             let mut client = db.get().await?;
             let transaction = client.transaction().await?;
             let current = query_opt_cached(&transaction, "SELECT multipart_upload_id FROM storage_deletion_jobs WHERE id = $1 AND lease_token = $2 FOR UPDATE",
@@ -3545,7 +3617,21 @@ async fn finish_storage_deletion_job(
             execute_cached(
                 &transaction,
                 COMPLETE_MIGRATION_CLEANUP_QUERY,
-                &[&object_key],
+                &[&object_key, &(!found).then_some(MIGRATED_FILE_MISSING)],
+            )
+            .await?;
+            // A job that asks for a second deletion gives up its lease here
+            // and stays for it.
+            execute_cached(
+                &transaction,
+                "
+                    UPDATE storage_deletion_jobs
+                    SET available_at = recheck_at, recheck_at = NULL, held_bytes = 0,
+                        attempts = 0, last_error = NULL, locked_until = NULL,
+                        lease_token = NULL
+                    WHERE id = $1 AND lease_token = $2 AND recheck_at > now()
+                ",
+                &[&id, &lease_token],
             )
             .await?;
             execute_cached(
@@ -3676,14 +3762,14 @@ async fn claim_storage_deletion_jobs(
         .collect())
 }
 
-async fn run_with_storage_job_lease<OperationFuture>(
+async fn run_with_storage_job_lease<OperationFuture, Output>(
     db: &Database,
     job_id: i64,
     lease_token: &str,
     operation: OperationFuture,
-) -> Result<(), StorageError>
+) -> Result<Output, StorageError>
 where
-    OperationFuture: Future<Output = Result<(), StorageError>>,
+    OperationFuture: Future<Output = Result<Output, StorageError>>,
 {
     let mut operation = Box::pin(operation);
     let mut heartbeat = interval_at(
@@ -3718,6 +3804,12 @@ where
             }
         }
     }
+}
+
+/// Deletes every object that is due.
+#[cfg(test)]
+pub(crate) async fn run_storage_deletion(db: &Database, storage: &Storage) {
+    while process_deletion_jobs(db, storage, 4).await.unwrap() {}
 }
 
 async fn process_deletion_jobs(
@@ -4009,12 +4101,73 @@ const RETIRED_SHARE_EPOCH_QUERY: &str = "
     LIMIT 1
 ";
 
+/// Runs this clean-up until nothing is left for it.
+#[cfg(test)]
+pub(crate) async fn run_retired_share_material(db: &Database) {
+    while delete_retired_share_material(db).await.unwrap() {}
+}
+
+/// The link that expired first and has not been ended yet.
+const EXPIRED_LINK_QUERY: &str = "
+    SELECT id, owner_id
+    FROM vault_shares
+    WHERE kind = 'link' AND status <> 'revoked'
+      AND link_expires_at IS NOT NULL AND link_expires_at <= now()
+      AND NOT tree_operation_owner_busy(owner_id)
+    ORDER BY link_expires_at
+    LIMIT 1
+";
+
+/// Ends a link at its expiry as if its owner had turned it off, which retires
+/// its keys. Its `revoked_at` is the expiry, so that both can be told apart.
+async fn end_expired_link(db: &Database) -> Result<bool, Box<dyn StdError + Send + Sync>> {
+    let mut client = db.get().await?;
+    let transaction = client.transaction().await?;
+    let Some(link) = query_opt_cached(&transaction, EXPIRED_LINK_QUERY, &[]).await? else {
+        return Ok(false);
+    };
+    let share_id: String = link.get("id");
+    let owner_id: String = link.get("owner_id");
+    // Publications of this owner write keys for the shares they find under the
+    // second lock. A run that does not get it leaves the link to the next one.
+    if !hold_file_tree(&transaction, &owner_id).await?
+        || !query_one_cached(
+            &transaction,
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 11881376))",
+            &[&owner_id],
+        )
+        .await?
+        .get::<_, bool>(0)
+    {
+        return Ok(false);
+    }
+    let ended = execute_cached(
+        &transaction,
+        "
+            UPDATE vault_shares
+            SET status = 'revoked', revoked_at = link_expires_at, updated_at = now()
+            WHERE id = $1 AND kind = 'link' AND status <> 'revoked'
+              AND link_expires_at <= now()
+        ",
+        &[&share_id],
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(ended > 0)
+}
+
 /// Deletes what a retired share epoch leaves behind: a share of a large folder
 /// has up to 100,000 wrappers, too many to delete while its owner waits.
 async fn delete_retired_share_material(
     db: &Database,
 ) -> Result<bool, Box<dyn StdError + Send + Sync>> {
     let mut did_work = false;
+    for _ in 0..RETIRED_SHARE_BATCHES_PER_TICK {
+        if !end_expired_link(db).await? {
+            break;
+        }
+        did_work = true;
+    }
     for _ in 0..RETIRED_SHARE_BATCHES_PER_TICK {
         if !delete_retired_share_batch(db).await? {
             break;
@@ -4310,6 +4463,27 @@ fn storage_io_error(error: std::io::Error) -> StorageError {
     }
 }
 
+async fn delete_local_file(root: &Path, object_key: &str) -> Result<bool, StorageError> {
+    let Some(path) = safe_local_path(root, object_key) else {
+        return Ok(false);
+    };
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(storage_error(error)),
+    }
+}
+
+/// Where the object of a file lies. The oldest files have only a name, which
+/// is unique within the directory of their owner.
+pub(crate) fn stored_object_key(owner_id: &str, storage_name: &str) -> String {
+    if storage_name.contains('/') {
+        storage_name.to_owned()
+    } else {
+        format!("{owner_id}/{storage_name}")
+    }
+}
+
 fn safe_local_path(root: &Path, object_key: &str) -> Option<PathBuf> {
     if object_key.is_empty()
         || object_key.starts_with('/')
@@ -4338,6 +4512,7 @@ mod tests {
     use aws_smithy_runtime_api::client::interceptors::context::{Input, InterceptorContext};
     use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
     use aws_smithy_runtime_api::http::Request as SmithyRequest;
+    use tokio_postgres::NoTls;
 
     use super::*;
 
@@ -5018,6 +5193,11 @@ mod tests {
             App::new().default_service(web::to(move |request: HttpRequest, body: web::Bytes| {
                 let observed = Arc::clone(&observed);
                 async move {
+                    if request.query_string().contains("uploads") {
+                        return HttpResponse::Ok().content_type("application/xml").body(
+                            "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>",
+                        );
+                    }
                     if !request.query_string().contains("delete") {
                         return HttpResponse::NoContent().finish();
                     }
@@ -5067,13 +5247,44 @@ mod tests {
             metrics: Metrics::new(&config),
             bucket: "test".to_owned(),
             legacy_root: PathBuf::new(),
-            presign_seconds: 60,
+            presign_seconds: config.storage_presign_seconds,
+            download_presign_seconds: config.storage_download_presign_seconds,
             multipart_threshold_bytes: 1,
             multipart_part_bytes: 1,
             multipart_orphan_grace_seconds: 1,
             lifecycle_backstop_enabled: false,
         };
         (storage, requests, handle, task)
+    }
+
+    #[actix_web::test]
+    async fn download_addresses_end_sooner_than_upload_addresses() {
+        let (storage, _, handle, task) = partially_failing_s3();
+        let key = "users/vault/object";
+        let lifetime = |address: &str| {
+            address
+                .split(['?', '&'])
+                .find_map(|field| field.strip_prefix("X-Amz-Expires="))
+                .and_then(|seconds| seconds.parse::<u64>().ok())
+                .unwrap()
+        };
+        let download = storage
+            .download_url(key, "aeralyth-ciphertext.bin")
+            .await
+            .unwrap()
+            .unwrap();
+        let single = storage
+            .presign_single_upload(key, "application/octet-stream", "checksum", 1)
+            .await
+            .unwrap();
+        let part = storage
+            .presign_upload_part(key, "upload", 1, "checksum", 1)
+            .await
+            .unwrap();
+        assert_eq!(lifetime(&download), 120);
+        assert_eq!([lifetime(&single), lifetime(&part)], [900, 900]);
+        handle.stop(false).await;
+        task.await.unwrap().unwrap();
     }
 
     #[actix_web::test]
@@ -5178,6 +5389,20 @@ mod tests {
         )
         .await
         .unwrap();
+        // The address of this upload is still valid.
+        db.execute(
+            "INSERT INTO vault_uploads(
+               id,node_id,owner_id,entry_type,generation_number,generation_id,object_key,
+               ciphertext_length,chunk_count,upload_mode,status,write_expires_at
+             ) VALUES(
+               'vup_' || $1 || '_' || $2 || '_signed', 'nod_' || $1 || '_' || $2 || '_signed',
+               $1, 'file', 1, decode(md5($3 || 'signed'), 'hex'), $3 || '/signed', 7, 1, 'single',
+               'aborting', now() + interval '20 minutes'
+             )",
+            &[&owner, &lane, &prefix],
+        )
+        .await
+        .unwrap();
         // Upload creation reserves usage in the application, not in a trigger.
         db.execute(
             "UPDATE user_storage_usage
@@ -5196,6 +5421,7 @@ mod tests {
             ("done", None, 0, "ours", "ours", true),
             ("vault", None, 0, "ours", "ours", true),
             ("migration", None, 0, "ours", "ours", true),
+            ("signed", None, 2, "ours", "ours", true),
             (
                 "changed",
                 Some("upload-arrived-after-claim"),
@@ -5259,6 +5485,7 @@ mod tests {
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<i64>,
     );
 
     async fn storage_deletion_lane_state(
@@ -5277,8 +5504,9 @@ mod tests {
                jobs.last_error,
                file_uploads.status AS file_status,
                vault_uploads.status AS vault_status,
-               vault_migrations.state AS migration_state
-             FROM unnest(ARRAY['done','vault','migration','changed','stale','failed','dead','failed-stale'])
+               vault_migrations.state AS migration_state,
+               jobs.held_bytes
+             FROM unnest(ARRAY['done','vault','migration','signed','changed','stale','failed','dead','failed-stale'])
                AS scenario
              LEFT JOIN storage_deletion_jobs AS jobs
                ON jobs.object_key = 'users/' || $1 || '/' || $2 || '/' || scenario
@@ -5307,6 +5535,7 @@ mod tests {
                 row.get(8),
                 row.get(9),
                 row.get(10),
+                row.get(11),
             )
         })
         .collect()
@@ -5321,7 +5550,7 @@ mod tests {
         let batched = seed_storage_deletion_lane(&db, owner, "batched").await;
 
         for (job, outcome) in per_object {
-            finish_storage_deletion_job(&db, job, outcome)
+            finish_storage_deletion_job(&db, job, outcome.map(|()| true))
                 .await
                 .unwrap();
         }
@@ -5341,6 +5570,14 @@ mod tests {
         assert_eq!(by_scenario["done"].8.as_deref(), Some("aborted"));
         assert_eq!(by_scenario["vault"].9.as_deref(), Some("aborted"));
         assert_eq!(by_scenario["migration"].10.as_deref(), Some("complete"));
+        // It is deleted once more later, and takes no space until then.
+        let signed = by_scenario["signed"];
+        assert!(signed.1 && signed.3.is_none() && signed.4 == Some(true));
+        assert_eq!(
+            (signed.2, signed.5, signed.11),
+            (Some(0), Some(true), Some(0))
+        );
+        assert_eq!(signed.9.as_deref(), Some("aborted"));
         let changed = by_scenario["changed"];
         assert!(changed.1 && changed.3.is_none() && changed.4 == Some(true));
         assert_eq!(changed.8.as_deref(), Some("aborting"));
@@ -5353,6 +5590,227 @@ mod tests {
         assert_eq!(by_scenario["dead"].6, Some(true));
 
         clean_storage_deletion_fixtures(&db, owner).await;
+    }
+
+    /// Every way of queueing an object ends in the same insert, so the job has
+    /// to find out by itself how long an upload address can still store it.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_queued_object_outlives_its_upload_address() {
+        let owner = "usr_deletion_upload_address";
+        let db = storage_deletion_test_database(owner).await;
+        db.execute(
+            "INSERT INTO vault_uploads(
+               id,node_id,owner_id,entry_type,generation_number,generation_id,object_key,
+               ciphertext_length,chunk_count,upload_mode,status,write_expires_at
+             )
+             SELECT 'vup_address_' || name, 'nod_address_' || name, $1, 'file', 1,
+                    decode(md5($1 || name), 'hex'), 'users/' || $1 || '/' || name, 50, 1, mode,
+                    status, now() + lease
+             FROM (VALUES
+               ('open', 'single', 'published', interval '10 minutes'),
+               ('closed', 'single', 'aborted', interval '-10 minutes'),
+               ('old', 'single', 'published', interval '-2 days'),
+               ('unsigned', 'single', 'aborted', NULL),
+               ('inline', 'single', 'published', NULL),
+               ('parts', 'multipart', 'aborted', NULL)
+             ) AS uploads(name, mode, status, lease)",
+            &[&owner],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO storage_deletion_jobs(object_key)
+             SELECT 'users/' || $1 || '/' || name
+             FROM unnest(ARRAY['open','closed','old','unsigned','inline','parts','unknown']) AS name",
+            &[&owner],
+        )
+        .await
+        .unwrap();
+        let jobs = db
+            .query(
+                "SELECT split_part(jobs.object_key, '/', 3) AS name, jobs.owner_id, jobs.held_bytes,
+                        jobs.available_at <= now() AS due,
+                        jobs.available_at = uploads.write_expires_at AS waits_for_address,
+                        jobs.recheck_at = uploads.write_expires_at + interval '1 day' AS rechecked
+                 FROM storage_deletion_jobs AS jobs
+                 LEFT JOIN vault_uploads AS uploads ON uploads.object_key = jobs.object_key
+                 WHERE starts_with(jobs.object_key, 'users/' || $1 || '/')
+                 ORDER BY name",
+                &[&owner],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                assert_eq!(
+                    row.get::<_, Option<String>>("owner_id").as_deref(),
+                    (row.get::<_, String>("name") != "unknown").then_some(owner)
+                );
+                (
+                    row.get::<_, String>("name"),
+                    row.get::<_, i64>("held_bytes"),
+                    row.get::<_, bool>("due"),
+                    row.get::<_, Option<bool>>("waits_for_address") == Some(true),
+                    row.get::<_, Option<bool>>("rechecked") == Some(true),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            jobs,
+            [
+                ("closed", 50, true, false, true),
+                ("inline", 50, true, false, false),
+                ("old", 50, true, false, false),
+                ("open", 50, false, true, true),
+                ("parts", 50, true, false, false),
+                ("unknown", 0, true, false, false),
+                ("unsigned", 0, true, false, false),
+            ]
+            .map(|(name, held, due, waits, rechecked)| {
+                (name.to_owned(), held, due, waits, rechecked)
+            })
+        );
+        clean_storage_deletion_fixtures(&db, owner).await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn an_expired_upload_is_deleted_again_a_day_after_its_address_ended() {
+        let owner = "usr_deletion_expired_upload";
+        let db = storage_deletion_test_database(owner).await;
+        db.execute(
+            "INSERT INTO vault_uploads(
+               id,node_id,owner_id,entry_type,generation_number,generation_id,object_key,
+               ciphertext_length,chunk_count,upload_mode,status,write_expires_at,expires_at
+             )
+             SELECT 'vup_expired_' || name, 'nod_expired_' || name, $1, 'file', 1,
+                    decode(md5($1 || name), 'hex'), 'users/' || $1 || '/' || name, 50, 1, 'single',
+                    'pending', now() - lease, now() - interval '1 minute'
+             FROM (VALUES ('signed', interval '30 minutes'), ('unsigned', NULL)) AS uploads(name, lease)",
+            &[&owner],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE user_storage_usage SET pending_uploads = 2 WHERE owner_id = $1",
+            &[&owner],
+        )
+        .await
+        .unwrap();
+        let (storage, _, handle, task) = partially_failing_s3();
+        let cursor = UploadClaimCursor::new(None);
+        while expire_abandoned_vault_uploads(&db, &storage, 1, &cursor)
+            .await
+            .unwrap()
+        {}
+
+        let row = db
+            .query_one(
+                "SELECT array_agg(uploads.status ORDER BY uploads.id) AS statuses,
+                        array_agg(jobs.object_key) FILTER (WHERE jobs.id IS NOT NULL) AS queued,
+                        sum(jobs.held_bytes)::bigint AS held_bytes,
+                        bool_and(jobs.available_at = uploads.write_expires_at + interval '1 day')
+                          AS a_day_later
+                 FROM vault_uploads AS uploads
+                 LEFT JOIN storage_deletion_jobs AS jobs USING (object_key)
+                 WHERE uploads.owner_id = $1",
+                &[&owner],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            row.get::<_, Vec<String>>("statuses"),
+            ["aborted", "aborted"]
+        );
+        assert_eq!(
+            row.get::<_, Vec<String>>("queued"),
+            [format!("users/{owner}/signed")]
+        );
+        assert_eq!(row.get::<_, i64>("held_bytes"), 0);
+        assert!(row.get::<_, bool>("a_day_later"));
+        clean_storage_deletion_fixtures(&db, owner).await;
+        handle.stop(true).await;
+        task.await.unwrap().unwrap();
+    }
+
+    /// The oldest files have only a name, within the directory of their owner.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn unencrypted_files_that_were_missed_are_deleted_after_the_next_start() {
+        let owner = "usr_deletion_missed_files";
+        let db = storage_deletion_test_database(owner).await;
+        let volume = std::env::temp_dir().join(format!("aeralyth-{owner}"));
+        let _ = std::fs::remove_dir_all(&volume);
+        std::fs::create_dir_all(volume.join(owner)).unwrap();
+        let (mut storage, _, handle, task) = partially_failing_s3();
+        if let Storage::S3 { legacy_root, .. } = &mut storage {
+            *legacy_root = volume.clone();
+        }
+        // An earlier release recorded these as cleaned up.
+        for name in ["present", "detached"] {
+            db.execute(
+                "INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,entry_type,e2ee_state)
+                 VALUES('fil_' || $2, $1, 'encrypted', 'users/vault/' || $2, 0, 'file', 'encrypted')",
+                &[&owner, &name],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO vault_migrations(node_id,owner_id,legacy_object_key,state)
+                 VALUES('fil_' || $2, $1, $2, 'complete')",
+                &[&owner, &name],
+            )
+            .await
+            .unwrap();
+        }
+        let migrations = async || {
+            db.query(
+                "SELECT legacy_object_key, state, last_error FROM vault_migrations
+                 WHERE owner_id = $1 ORDER BY node_id DESC",
+                &[&owner],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                assert_eq!(row.get::<_, String>("state"), "complete");
+                (
+                    row.get::<_, String>("legacy_object_key"),
+                    row.get::<_, Option<String>>("last_error"),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let file = |name: &str| volume.join(owner).join(name);
+        std::fs::write(file("present"), "plaintext").unwrap();
+
+        assert_eq!(requeue_migrated_files(&db).await.unwrap(), 2);
+        run_storage_deletion(&db, &storage).await;
+        assert!(!file("present").exists());
+        assert_eq!(
+            migrations().await,
+            [
+                (format!("{owner}/present"), None),
+                (
+                    format!("{owner}/detached"),
+                    Some(MIGRATED_FILE_MISSING.to_owned())
+                ),
+            ]
+        );
+
+        // The file turns up with its volume, and the next start finds it.
+        std::fs::write(file("detached"), "plaintext").unwrap();
+        assert_eq!(requeue_migrated_files(&db).await.unwrap(), 1);
+        run_storage_deletion(&db, &storage).await;
+        assert!(!file("detached").exists());
+        assert!(migrations().await.iter().all(|(_, error)| error.is_none()));
+        assert_eq!(requeue_migrated_files(&db).await.unwrap(), 0);
+
+        std::fs::remove_dir_all(&volume).unwrap();
+        clean_storage_deletion_fixtures(&db, owner).await;
+        handle.stop(true).await;
+        task.await.unwrap().unwrap();
     }
 
     #[actix_web::test]
@@ -5852,6 +6310,7 @@ mod tests {
             bucket: "test".to_owned(),
             legacy_root: PathBuf::new(),
             presign_seconds: 60,
+            download_presign_seconds: 60,
             multipart_threshold_bytes: 1,
             multipart_part_bytes: 1,
             multipart_orphan_grace_seconds: 1,
@@ -5954,6 +6413,7 @@ mod tests {
             bucket: "test".to_owned(),
             legacy_root: PathBuf::new(),
             presign_seconds: 60,
+            download_presign_seconds: 60,
             multipart_threshold_bytes: 1,
             multipart_part_bytes: 1,
             multipart_orphan_grace_seconds: 1,

@@ -20,7 +20,7 @@ use crate::auth::{SessionRecheck, require_header_csrf, require_principal};
 use crate::collection_timestamps::ancestor_collections_touch;
 use crate::db::query_one_cached;
 use crate::pipeline::{pipeline, pipeline_all, statement};
-use crate::state::{AppState, LoadShedError};
+use crate::state::AppState;
 
 /// The hierarchy guard allows at most this many ancestors above any node.
 const MAX_ANCESTORS: i32 = 100;
@@ -163,11 +163,8 @@ pub async fn move_node(
     require_header_csrf(&state, &request).await?;
     let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body = parse_node_publication(&state, &user.id, &request, body, false).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let decoded = decode_and_verify_node_record(&state, &user, body, &identities).await?;
     let node_id = path.into_inner();
     if decoded.verified.bootstrap.node_id != node_id {
@@ -211,7 +208,7 @@ pub async fn move_node(
             statement(MOVE_CURRENT_PLACE_QUERY)
                 .bind(&node_id)
                 .bind(&user.id),
-            locked_node_head(&node_id),
+            locked_node_head(&node_id, &user.id),
             statement(MOVE_DESTINATION_QUERY)
                 .bind(&destination)
                 .bind(&user.id),

@@ -8,6 +8,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const FORMAT_VERSION: u64 = 1;
+/// Node records whose manifest is padded and encrypted under a random nonce.
+pub const PADDED_RECORD_VERSION: u64 = 2;
 pub const SHARE_ENVELOPE_VERSION: u64 = 2;
 pub const SHARE_DIRECTORY_VERSION: u64 = 1;
 pub const SUITE_ID: u64 = 1;
@@ -729,14 +731,20 @@ pub fn merkle_root(chunks: &[&[u8]]) -> [u8; 32] {
 }
 
 fn validate_bootstrap(record: &BootstrapRecord) -> Result<(), ProtocolError> {
-    if record.format_version != FORMAT_VERSION
+    // Format 1 always used a zero nonce and format 2 never does.
+    let zero_nonce = record.manifest_iv == [0_u8; 12];
+    let valid_nonce = match record.format_version {
+        FORMAT_VERSION => zero_nonce,
+        PADDED_RECORD_VERSION => !zero_nonce,
+        _ => false,
+    };
+    if !valid_nonce
         || record.suite_id != SUITE_ID
         || record.aad_schema_id != AAD_SCHEMA_ID
         || record.generation_number == 0
         || record.signer_key_version == 0
         || record.record_version == 0
         || record.ciphertext_length > MAX_CIPHERTEXT_BYTES
-        || record.manifest_iv != [0_u8; 12]
         || record.wrapper_ids.is_empty()
         || record.wrapper_ids.len() != record.wrapper_hashes.len()
     {
@@ -1167,6 +1175,31 @@ mod tests {
         assert_eq!(decoded.ciphertext_length, 4_112);
         assert_eq!(decoded.generation_id, [1_u8; 16]);
         assert_eq!(decoded.wrapper_hashes, vec![[4_u8; 32]]);
+    }
+
+    #[test]
+    fn accepts_a_nonce_that_fits_the_record_format() {
+        let bootstrap = encode_bootstrap_for_test([1_u8; 32], [2_u8; 32]);
+        // The version is the first value of the map, the nonce the seventh.
+        let nonce_header = [7_u8, 0x4c];
+        let nonce = bootstrap
+            .windows(nonce_header.len() + 12)
+            .position(|window| window[..2] == nonce_header && window[2..] == [0_u8; 12])
+            .unwrap()
+            + nonce_header.len();
+        let record = |format_version: u8, first_nonce_byte: u8| {
+            let mut record = bootstrap.clone();
+            record[2] = format_version;
+            record[nonce] = first_nonce_byte;
+            decode_bootstrap(&record)
+        };
+
+        assert_eq!(record(1, 0).unwrap().format_version, FORMAT_VERSION);
+        assert_eq!(record(2, 9).unwrap().format_version, PADDED_RECORD_VERSION);
+        assert!(record(1, 9).is_err());
+        assert!(record(2, 0).is_err());
+        assert!(record(3, 9).is_err());
+        assert!(record(0, 0).is_err());
     }
 
     #[test]

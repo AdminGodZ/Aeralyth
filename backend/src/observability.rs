@@ -12,7 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::db;
 use actix_web::HttpMessage;
 use actix_web::body::{BodySize, MessageBody};
-use actix_web::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use actix_web::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue,
+};
+use actix_web::{HttpRequest, web};
 use bytes::Bytes;
 use deadpool_postgres::Status as PoolStatus;
 use futures_util::{StreamExt, TryStreamExt};
@@ -38,6 +41,7 @@ struct MetricsInner {
     success_sample_rate: u64,
     slow_request: Duration,
     warning_budgets: Mutex<[LogBudget; 3]>,
+    refused_password_budget: Mutex<LogBudget>,
     admission_wait: Mutex<BTreeMap<String, DurationStats>>,
     sse_terminations: Mutex<BTreeMap<String, u64>>,
     sse_delivery_lag: Mutex<DurationStats>,
@@ -182,11 +186,21 @@ pub async fn observe_request<B: MessageBody + 'static>(
             HeaderName::from_static("x-request-id"),
             HeaderValue::from_str(&request_id).expect("generated request IDs are valid headers"),
         );
-        response.response_mut().headers_mut().insert(
-            HeaderName::from_static("server-timing"),
-            HeaderValue::from_str(&format!("app;dur={:.3}", duration.as_secs_f64() * 1_000.0))
-                .expect("server timing is a valid header"),
-        );
+        // How long a request took says something about what it found, so only
+        // those who may know that anyway are told.
+        if may_see_details(response.request()) {
+            response.response_mut().headers_mut().insert(
+                HeaderName::from_static("server-timing"),
+                HeaderValue::from_str(&format!("app;dur={:.3}", duration.as_secs_f64() * 1_000.0))
+                    .expect("server timing is a valid header"),
+            );
+        }
+        // Answers are for the one who asked. Handlers whose answers may be kept
+        // or checked again say so themselves.
+        let headers = response.response_mut().headers_mut();
+        if !headers.contains_key(CACHE_CONTROL) {
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        }
         Ok(response.map_body(|_, body| {
             metrics.observe_body(
                 body,
@@ -200,6 +214,35 @@ pub async fn observe_request<B: MessageBody + 'static>(
     }
     .instrument(execution_span)
     .await
+}
+
+/// Whether a request may see internals such as timings and the version: it has
+/// a session or the token for the metrics.
+pub fn may_see_details(request: &HttpRequest) -> bool {
+    request
+        .extensions()
+        .get::<crate::auth::SessionPrincipal>()
+        .is_some()
+        || request
+            .app_data::<web::Data<crate::state::AppState>>()
+            .is_some_and(|state| has_metrics_token(state, request))
+}
+
+/// Whether a request carries the configured token for the metrics.
+pub fn has_metrics_token(state: &crate::state::AppState, request: &HttpRequest) -> bool {
+    let provided = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    state
+        .config
+        .metrics_token
+        .as_deref()
+        .zip(provided)
+        .is_some_and(|(token, provided)| {
+            crate::auth::constant_time_equal(provided.as_bytes(), token.as_bytes())
+        })
 }
 
 /// Counts bytes yielded by a body. A completed observation means the application
@@ -536,6 +579,7 @@ impl Metrics {
                 success_sample_rate: config.request_success_sample_rate as u64,
                 slow_request: Duration::from_millis(config.request_slow_ms),
                 warning_budgets: Mutex::new(std::array::from_fn(|_| LogBudget::default())),
+                refused_password_budget: Mutex::new(LogBudget::default()),
                 admission_wait: Mutex::new(BTreeMap::new()),
                 sse_terminations: Mutex::new(BTreeMap::new()),
                 sse_delivery_lag: Mutex::new(DurationStats::default()),
@@ -665,6 +709,18 @@ impl Metrics {
                 );
             }
         }
+    }
+
+    /// Reports a refused password apart from other refused requests, so that
+    /// neither can crowd the other out of the log. `client` is a keyed hash:
+    /// the log never holds an address, a name or anything of the password.
+    pub fn log_refused_password(&self, reason: &'static str, client: &str) {
+        let admitted = lock_unpoisoned(&self.inner.refused_password_budget).admit();
+        let Some(suppressed_since_last) = admitted else {
+            LOG_STATS.suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        tracing::warn!(reason, client, suppressed_since_last, "password refused");
     }
 
     pub fn maintenance_provider_started(&self) {
@@ -1806,6 +1862,45 @@ mod tests {
         }
         budget.window -= Duration::from_secs(2);
         assert_eq!(budget.admit(), Some(100));
+    }
+
+    #[test]
+    fn refused_passwords_have_a_log_budget_of_their_own() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Output(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let metrics = test_metrics();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..500 {
+                metrics.log_refused_password("wrong name or password", "client-hash");
+            }
+        });
+        let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert!((20..=60).contains(&lines.len()), "{}", lines.len());
+        assert!(lines[0].contains("password refused"));
+        assert!(lines[0].contains("wrong name or password") && lines[0].contains("client-hash"));
+        // The budgets for other refused requests are untouched.
+        for budget in super::lock_unpoisoned(&metrics.inner.warning_budgets).iter_mut() {
+            assert_eq!(budget.admit(), Some(0));
+        }
     }
 
     #[test]

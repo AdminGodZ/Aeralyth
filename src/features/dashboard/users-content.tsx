@@ -4,6 +4,7 @@ import {
   Ban,
   Check,
   ChevronRight,
+  CircleAlert,
   Clipboard,
   Clock3,
   Ellipsis,
@@ -80,8 +81,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { createCredential } from "@/features/auth/account-credentials";
+import {
+  hasPasswordLength,
+  MAX_PASSWORD_BYTES,
+  MIN_PASSWORD_BYTES,
+  PASSWORD_LENGTH,
+} from "@/features/auth/account-password";
+import { invitationPath } from "@/features/auth/invitation";
+import { adminRefusal } from "@/features/dashboard/admin-outcomes";
 import { invitationTokenFromFragment } from "@/features/dashboard/invitation-token";
-import { randomBytes, toBase64Url } from "@/features/vault/protocol";
 import { VaultCryptoClient } from "@/features/vault/vault-client";
 import type {
   AdminUser,
@@ -163,6 +172,7 @@ export function UsersContent({
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-auto px-4 py-5 sm:px-6">
       <InvitationLinkDialog />
+      <RefusedChange />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <DirectoryMetric
@@ -263,6 +273,27 @@ export function UsersContent({
       </Tabs>
     </div>
   );
+}
+
+/** Says why the change that led back to this page was not made. */
+function RefusedChange() {
+  const [reason, setReason] = useState<string | null>(null);
+
+  useEffect(() => {
+    const refusal = adminRefusal(window.location.search);
+    if (!refusal) return;
+    // Loading the page again must not repeat it.
+    window.history.replaceState(null, "", window.location.pathname);
+    setReason(refusal);
+  }, []);
+
+  return reason ? (
+    <Alert variant="destructive">
+      <CircleAlert className="size-4" aria-hidden="true" />
+      <AlertTitle>Nothing was changed</AlertTitle>
+      <AlertDescription>{reason}</AlertDescription>
+    </Alert>
+  ) : null;
 }
 
 function DirectoryPager({
@@ -497,25 +528,22 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
     const password = String(data.get("password") ?? "");
     const confirmation = String(data.get("password_confirmation") ?? "");
     const role = String(data.get("role") ?? "user");
-    const passwordBytes = new TextEncoder().encode(password).byteLength;
     if (password !== confirmation) {
       setError("The passwords do not match.");
       return;
     }
-    if (passwordBytes < 12 || passwordBytes > 128) {
-      setError("Use a temporary password between 12 and 128 bytes.");
+    if (!hasPasswordLength(password)) {
+      setError(`Use a temporary password ${PASSWORD_LENGTH}.`);
       return;
     }
     setBusy(true);
     setError(null);
     try {
       if (!clientRef.current) clientRef.current = new VaultCryptoClient();
-      const client = clientRef.current;
-      const salt = toBase64Url(randomBytes(16));
-      const credential = await client.deriveAuthCredential(
+      const created = await createCredential(
+        clientRef.current,
         username,
         password,
-        salt,
       );
       const response = await fetch("/api/admin/users/one-password", {
         method: "POST",
@@ -524,7 +552,7 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
           "Content-Type": "application/json",
           "X-CSRF-Token": csrfToken,
         },
-        body: JSON.stringify({ username, credential, salt, role }),
+        body: JSON.stringify({ ...created, username, role }),
       });
       if (!response.ok) {
         const detail = await response.text();
@@ -562,7 +590,8 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
           <DialogHeader>
             <DialogTitle>Create account</DialogTitle>
             <DialogDescription>
-              Add an account with a temporary password.
+              Add an account with a temporary password. The person chooses their
+              own when they first sign in.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4">
@@ -587,8 +616,8 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
                 type="password"
                 autoComplete="new-password"
                 required
-                minLength={12}
-                maxLength={128}
+                minLength={MIN_PASSWORD_BYTES}
+                maxLength={MAX_PASSWORD_BYTES}
                 disabled={busy}
               />
             </div>
@@ -602,8 +631,8 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
                 type="password"
                 autoComplete="new-password"
                 required
-                minLength={12}
-                maxLength={128}
+                minLength={MIN_PASSWORD_BYTES}
+                maxLength={MAX_PASSWORD_BYTES}
                 disabled={busy}
               />
             </div>
@@ -1113,7 +1142,7 @@ function InvitationLinkDialog() {
     return null;
   }
 
-  const path = `/invite/${encodeURIComponent(token)}`;
+  const path = invitationPath(token);
   const link = origin ? `${origin}${path}` : path;
 
   async function copyLink() {

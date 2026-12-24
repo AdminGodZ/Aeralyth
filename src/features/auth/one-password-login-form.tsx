@@ -30,11 +30,21 @@ import {
 import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { provePassword } from "@/features/auth/account-credentials";
 import {
+  type AccountAuthInfo,
   type AccountLoginResult,
   getAccountAuthInfo,
   INVALID_CREDENTIALS_MESSAGE,
 } from "@/features/auth/auth-api";
+import {
+  chooseFirstPassword,
+  FirstPasswordSavedError,
+  firstPasswordProblem,
+  needsFirstPassword,
+} from "@/features/auth/first-password";
+import { FirstPasswordDialog } from "@/features/auth/first-password-dialog";
+import { leaveDashboardDocument } from "@/features/auth/leave-session";
 import { OlderAccountDialog } from "@/features/auth/older-account-dialog";
 import {
   type SignedIn,
@@ -57,7 +67,10 @@ import {
   VaultCryptoClient,
   VaultWorkerError,
 } from "@/features/vault/vault-client";
-import { startVaultForDashboard } from "@/features/vault/vault-early-start";
+import {
+  type DashboardVaultStart,
+  startVaultForDashboard,
+} from "@/features/vault/vault-early-start";
 import { persistVaultResumeSession } from "@/features/vault/vault-resume-client";
 import { vaultSessionStorage } from "@/features/vault/vault-session";
 import { useCameWithDocument } from "@/lib/use-came-with-document";
@@ -70,6 +83,14 @@ type PendingMigration = {
   login: AccountLoginResult;
   material: VaultUnlockMaterial;
   password: string;
+  /** The salt the account's credential was made with, if the vault shares it. */
+  passwordSalt?: string;
+};
+
+/** A sign-in with a password that its owner still has to replace. */
+type PendingFirstPassword = {
+  attempt: SignInAttempt;
+  signedIn: SignedIn;
 };
 
 type PendingNavigation = {
@@ -104,6 +125,8 @@ export function OnePasswordLoginForm({
     null,
   );
   const [confirmingOlderAccount, setConfirmingOlderAccount] = useState(false);
+  const [pendingFirstPassword, setPendingFirstPassword] =
+    useState<PendingFirstPassword | null>(null);
   const [pendingMigration, setPendingMigration] =
     useState<PendingMigration | null>(null);
   const [migrationMode, setMigrationMode] = useState<"password" | "recovery">(
@@ -124,13 +147,13 @@ export function OnePasswordLoginForm({
     return clientRef.current;
   }, []);
 
-  const deriveCredential = useCallback(
-    (username: string, password: string, salt: string) =>
-      getClient().deriveAuthCredential(username, password, salt),
+  const prove = useCallback(
+    (username: string, password: string, info: AccountAuthInfo) =>
+      provePassword(getClient(), username, password, info),
     [getClient],
   );
   const [preparation] = useState(
-    () => new SignInPreparation(getAccountAuthInfo, deriveCredential),
+    () => new SignInPreparation(getAccountAuthInfo, prove),
   );
   const fieldsRef = useRef({
     username: initialUsername ?? "",
@@ -140,12 +163,12 @@ export function OnePasswordLoginForm({
   /** Starts what the submit will need once the form shows it is filled in. */
   function prepareSignIn(
     form: HTMLFormElement | null,
-    { credential }: { credential: boolean },
+    { proof }: { proof: boolean },
   ) {
     if (!form || busy) return;
     const { username, password } = readCredentials(form);
     preparation.prepareAccount(username);
-    if (credential) preparation.prepareCredential(username, password);
+    if (proof) preparation.prepareProof(username, password);
   }
 
   function fieldChanged(form: HTMLFormElement | null) {
@@ -157,10 +180,14 @@ export function OnePasswordLoginForm({
     const current = readCredentials(form);
     fieldsRef.current = current;
     if (arrivedWhole(previous.password, current.password))
-      prepareSignIn(form, { credential: true });
+      prepareSignIn(form, { proof: true });
+    else if (previous.password !== current.password)
+      preparation.prepareAfterPause(current.username, current.password);
     else if (arrivedWhole(previous.username, current.username))
-      prepareSignIn(form, { credential: false });
+      prepareSignIn(form, { proof: false });
   }
+
+  useEffect(() => leaveDashboardDocument(), []);
 
   useEffect(() => {
     // Boot the worker and its WASM while the user types. A worker that fails
@@ -197,7 +224,7 @@ export function OnePasswordLoginForm({
     // The upgrade changes what the dashboard says, so it gets a full load.
     openInPlaceRef.current = false;
     await enter(refusedAttempt, () =>
-      signInWithOlderAccount(refusedAttempt, deriveCredential),
+      signInWithOlderAccount(refusedAttempt, getClient()),
     );
   }
 
@@ -208,10 +235,21 @@ export function OnePasswordLoginForm({
     setBusy(true);
     setError(null);
     setConfirmingOlderAccount(false);
+    // The dashboard's worker compiles while the sign-in is on its way.
+    const dashboard =
+      openInPlaceRef.current &&
+      (attempt.next ?? DASHBOARD_HOME) === DASHBOARD_HOME
+        ? startVaultForDashboard()
+        : null;
+    let opensInPlace = false;
     try {
       const signedIn = await authenticate();
       setRefusedAttempt(null);
-      await openAccount(attempt.password, signedIn);
+      if (needsFirstPassword(signedIn.login.user)) {
+        setPendingFirstPassword({ attempt, signedIn });
+        return;
+      }
+      opensInPlace = await openAccount(attempt.password, signedIn, dashboard);
     } catch (failure) {
       preparation.clear();
       const message =
@@ -221,57 +259,105 @@ export function OnePasswordLoginForm({
         message === INVALID_CREDENTIALS_MESSAGE ? attempt : null,
       );
     } finally {
+      if (!opensInPlace) dashboard?.discard();
       setBusy(false);
     }
   }
 
-  /** Unlocks or creates the vault of a signed-in account and moves on. */
-  async function openAccount(
+  async function replaceTemporaryPassword(
     password: string,
-    { login, credential }: SignedIn,
+    confirmation: string,
   ) {
-    if (login.user.e2eeMode === "off") {
-      navigate(login.next);
+    if (!pendingFirstPassword || busy) return;
+    const { attempt, signedIn } = pendingFirstPassword;
+    const problem = firstPasswordProblem(
+      password,
+      confirmation,
+      attempt.password,
+    );
+    if (problem) {
+      setError(problem);
       return;
     }
+    setBusy(true);
+    setError(null);
+    try {
+      const renewed = await chooseFirstPassword(
+        attempt,
+        signedIn,
+        password,
+        getClient(),
+      );
+      // What is left is creating the vault, and signing in again does that too.
+      setPendingFirstPassword(null);
+      await openAccount(password, renewed);
+    } catch (failure) {
+      if (failure instanceof FirstPasswordSavedError)
+        setPendingFirstPassword(null);
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "The password could not be changed.",
+      );
+    } finally {
+      // The salt it was asked for belongs to the old password.
+      preparation.clear();
+      setBusy(false);
+    }
+  }
 
+  /**
+   * Unlocks or creates the vault of a signed-in account and moves on. Returns
+   * whether the dashboard opens in this document and takes over `dashboard`.
+   */
+  async function openAccount(
+    password: string,
+    { login, proof }: SignedIn,
+    dashboard: DashboardVaultStart | null = null,
+  ): Promise<boolean> {
     const client = getClient();
     if (!login.user.vaultConfigured) {
-      const setup = await client.setup(password);
-      const created = await setupVault(login.csrfToken, setup.payload, {
-        currentCredential: credential,
-      });
+      // With the salt of the account, one calculation serves both.
+      const setup = await client.setup(password, proof.passwordSalt);
+      const created = await setupVault(login.csrfToken, setup.payload, proof);
       await persistLoginVaultSession(client, login, created.vaultVersion);
       setPendingNavigation({
         next: login.next,
         recoveryCode: setup.recoveryCode,
       });
-      return;
+      return false;
     }
 
     const material = login.unlockMaterial ?? (await getUnlockMaterial());
-    let discardDashboard: (() => void) | undefined;
-    // The dashboard's page, scripts and worker load while Argon2id runs, and
-    // it then opens without a document load.
-    if (openInPlaceRef.current && login.next === DASHBOARD_HOME) {
+    const opensInPlace = dashboard !== null && login.next === DASHBOARD_HOME;
+    // The dashboard then shows without a document load.
+    if (opensInPlace) {
       openInPlaceRef.current = false;
-      discardDashboard = startVaultForDashboard(material);
-      router.prefetch(login.next, { kind: "full" });
+      dashboard.handOver(material);
+      // Its page loads while Argon2id runs, unless signing in did that already:
+      // the vault then opens at once, and the page would be asked for twice.
+      if (proof.passwordSalt !== material.kdf.salt)
+        router.prefetch(login.next, { kind: "full" });
     }
     try {
       const unlocked = await client.unlock(password, material);
       await persistLoginVaultSession(client, login, unlocked.vaultVersion);
-      if (discardDashboard) router.replace(login.next);
+      if (opensInPlace) router.replace(login.next);
       else navigate(login.next);
+      return opensInPlace;
     } catch (failure) {
-      discardDashboard?.();
       if (
         failure instanceof VaultWorkerError &&
         failure.code === "INVALID_PASSWORD"
       ) {
-        setPendingMigration({ login, material, password });
+        setPendingMigration({
+          login,
+          material,
+          password,
+          passwordSalt: proof.passwordSalt,
+        });
         setMigrationSecret("");
-        return;
+        return false;
       }
       throw failure;
     }
@@ -289,6 +375,7 @@ export function OnePasswordLoginForm({
           migrationSecret,
           pendingMigration.password,
           pendingMigration.material,
+          pendingMigration.passwordSalt,
         );
         const rewrapped = await rewrapVaultPassword(
           pendingMigration.login.csrfToken,
@@ -305,6 +392,7 @@ export function OnePasswordLoginForm({
           migrationSecret,
           pendingMigration.password,
           pendingMigration.material,
+          pendingMigration.passwordSalt,
         );
         const rewrapped = await rewrapVault(
           pendingMigration.login.csrfToken,
@@ -332,7 +420,7 @@ export function OnePasswordLoginForm({
     }
   }
 
-  const signInError = pendingMigration ? null : error;
+  const signInError = pendingMigration || pendingFirstPassword ? null : error;
 
   return (
     <>
@@ -380,7 +468,7 @@ export function OnePasswordLoginForm({
                 aria-describedby={signInError ? "login-error" : undefined}
                 onChange={(event) => fieldChanged(event.currentTarget.form)}
                 onBlur={(event) =>
-                  prepareSignIn(event.currentTarget.form, { credential: false })
+                  prepareSignIn(event.currentTarget.form, { proof: false })
                 }
                 placeholder="john.doe"
                 required
@@ -435,10 +523,10 @@ export function OnePasswordLoginForm({
             size="lg"
             disabled={busy || backendUnavailable}
             onPointerEnter={(event) =>
-              prepareSignIn(event.currentTarget.form, { credential: true })
+              prepareSignIn(event.currentTarget.form, { proof: true })
             }
             onFocus={(event) =>
-              prepareSignIn(event.currentTarget.form, { credential: true })
+              prepareSignIn(event.currentTarget.form, { proof: true })
             }
             className="login-submit h-12 w-full gap-2 rounded-2xl bg-zinc-100 text-base text-zinc-950 shadow-none hover:bg-zinc-200 focus-visible:border-transparent focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:ring-offset-2 focus-visible:ring-offset-login-panel active:not-aria-[haspopup]:translate-y-0 active:bg-zinc-300"
           >
@@ -480,6 +568,15 @@ export function OnePasswordLoginForm({
         username={refusedAttempt?.username ?? ""}
         onCancel={() => setConfirmingOlderAccount(false)}
         onConfirm={() => void continueWithOlderAccount()}
+      />
+
+      <FirstPasswordDialog
+        open={pendingFirstPassword !== null}
+        busy={busy}
+        error={error}
+        onChoose={(password, confirmation) =>
+          void replaceTemporaryPassword(password, confirmation)
+        }
       />
 
       <Dialog open={pendingMigration !== null}>

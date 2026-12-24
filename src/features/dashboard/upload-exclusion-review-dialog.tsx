@@ -74,7 +74,7 @@ export function UploadExclusionReviewDialog({
   const selectionError =
     effectiveFiles.length === 0
       ? "Choose at least one excluded file or folder to include."
-      : getUploadSelectionError(effectiveFiles, false);
+      : getUploadSelectionError(effectiveFiles);
   const reviewFileCount = items.reduce(
     (total, item) => total + item.files.length,
     0,

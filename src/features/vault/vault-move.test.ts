@@ -155,6 +155,23 @@ describe("moveVaultNode", () => {
     });
   });
 
+  it("reads the item again when the worker has seen a newer record", async () => {
+    client.moveNode
+      .mockRejectedValueOnce(new VaultWorkerError("older", "OUTDATED_RECORD"))
+      .mockResolvedValueOnce(moved());
+
+    await moveVaultNode(dependencies, "fol_node", "fol_target", undefined, {
+      plan: plan("ahead") as never,
+    });
+
+    expect(client.moveNode.mock.calls.map(([input]) => input.plan)).toEqual([
+      plan("ahead"),
+      plan("head"),
+    ]);
+    // Nothing was built, so there is no move to take back.
+    expect(client.forgetMove).not.toHaveBeenCalled();
+  });
+
   it("uses plans read ahead for the first attempt only", async () => {
     const ahead = {
       plan: plan("ahead") as never,

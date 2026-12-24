@@ -12,7 +12,7 @@ import { useVault } from "@/features/vault/vault-provider";
  */
 export function StoragePreconnect({ origin }: { origin: string | null }) {
   const { state } = useVault();
-  if (origin && (state === "unlocked" || state === "off")) {
+  if (origin && state === "unlocked") {
     preconnect(origin, { crossOrigin: "anonymous" });
   }
   return null;

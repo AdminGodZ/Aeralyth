@@ -56,6 +56,26 @@ describe("dashboard session bootstrap", () => {
     await expect(getDashboardSession()).rejects.toThrow("redirect:/login");
   });
 
+  it("sends someone with a temporary password back to choose their own", async () => {
+    const answer = (vaultConfigured: boolean) =>
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          Response.json({
+            ...bootstrap,
+            user: { ...user, passwordChangeRequired: true, vaultConfigured },
+          }),
+        ),
+      );
+    answer(false);
+    await expect(getDashboardSession()).rejects.toThrow("redirect:/login");
+    // With a vault, the password it was made with stays.
+    answer(true);
+    await expect(getDashboardSession()).resolves.toMatchObject({
+      csrfToken: bootstrap.csrfToken,
+    });
+  });
+
   it("preserves the backend-error redirect when the private lookup fails", async () => {
     vi.stubGlobal(
       "fetch",

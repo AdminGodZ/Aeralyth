@@ -1,14 +1,16 @@
-use actix_web::{HttpMessage, HttpRequest, Result, dev, error, web};
+use actix_web::{FromRequest, HttpMessage, HttpRequest, Result, dev, error, web};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use futures_util::future::LocalBoxFuture;
 use futures_util::{FutureExt, StreamExt};
 
+use crate::credentials::PasswordProof;
 use crate::pipeline::{Outcome, Statement, statement};
-use crate::state::{AppState, LoadShedError};
+use crate::state::{AppState, HeldBody, LoadShedError};
 use crate::timestamps;
 
 pub const SESSION_COOKIE: &str = "aeralyth_session";
@@ -25,7 +27,8 @@ const SESSION_PRINCIPAL_QUERY: &str = "
     SELECT sessions.id AS session_id, sessions.csrf_token,
            users.id, users.role, users.status,
            EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured,
-           COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint) AS realtime_cursor
+           COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint) AS realtime_cursor,
+           COALESCE(sessions.last_used_at, sessions.created_at) < now() - interval '1 hour' AS use_unrecorded
     FROM sessions
     INNER JOIN users ON users.id = sessions.user_id
     WHERE sessions.token_hash = $1
@@ -102,6 +105,35 @@ async fn decode_json_bytes<T: DeserializeOwned>(
         .map_err(Into::into)
 }
 
+/// Percent-encoding makes a form up to three times as long as its fields.
+pub const CONTROL_FORM_LIMIT: usize = 12 * 1024;
+
+/// A submitted form, read within the same time limits as a JSON body.
+pub struct ControlForm<T>(pub T);
+
+impl<T> std::ops::Deref for ControlForm<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: DeserializeOwned + 'static> FromRequest for ControlForm<T> {
+    type Error = actix_web::Error;
+    type Future = LocalBoxFuture<'static, Result<Self>>;
+
+    fn from_request(request: &HttpRequest, payload: &mut dev::Payload) -> Self::Future {
+        let request = request.clone();
+        let payload = payload.take();
+        Box::pin(async move {
+            let bytes = read_control_body(&request, payload, CONTROL_FORM_LIMIT).await?;
+            let form = web::Form::<T>::from_request(&request, &mut dev::Payload::from(bytes));
+            Ok(Self(form.await?.into_inner()))
+        })
+    }
+}
+
 // Control metadata is bounded separately from multi-gigabyte file streams. An idle
 // sender gets five seconds; even a continuously trickling publication gets 60 seconds.
 const CONTROL_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,18 +163,20 @@ async fn read_control_payload(
     if declared.is_some_and(|length| length > limit) {
         return Err(error::ErrorPayloadTooLarge("control body is too large"));
     }
+    let mut held = held_body(request)?;
     let mut bytes = BytesMut::new();
     while let Some(next) = payload.next().now_or_never() {
         let Some(chunk) = next else {
-            return Ok((bytes.freeze(), false));
+            return Ok((finished_body(bytes, held), false));
         };
-        append_control_chunk(&mut bytes, chunk, limit)?;
+        append_control_chunk(&mut bytes, chunk, limit, &mut held)?;
     }
     crate::db::release_request_connection().await;
     let bytes = read_control_chunks(
         payload,
         bytes,
         limit,
+        held,
         CONTROL_BODY_IDLE_TIMEOUT,
         CONTROL_BODY_TOTAL_TIMEOUT,
     )
@@ -150,14 +184,38 @@ async fn read_control_payload(
     Ok((bytes, true))
 }
 
+/// The share of the memory for bodies that a signed-in user's request takes.
+fn held_body(request: &HttpRequest) -> Result<Option<HeldBody>> {
+    let Some(state) = request.app_data::<web::Data<AppState>>() else {
+        return Ok(None);
+    };
+    let extensions = request.extensions();
+    let Some(principal) = extensions.get::<SessionPrincipal>() else {
+        return Ok(None);
+    };
+    Ok(Some(state.body_memory.admit(&principal.id)?))
+}
+
+fn finished_body(bytes: BytesMut, held: Option<HeldBody>) -> Bytes {
+    let bytes = bytes.freeze();
+    match held {
+        Some(held) => held.attach(bytes),
+        None => bytes,
+    }
+}
+
 fn append_control_chunk(
     bytes: &mut BytesMut,
     chunk: std::result::Result<Bytes, error::PayloadError>,
     limit: usize,
+    held: &mut Option<HeldBody>,
 ) -> Result<()> {
     let chunk = chunk.map_err(error::ErrorBadRequest)?;
     if bytes.len().saturating_add(chunk.len()) > limit {
         return Err(error::ErrorPayloadTooLarge("control body is too large"));
+    }
+    if let Some(held) = held {
+        held.grow(bytes.len() + chunk.len())?;
     }
     bytes.extend_from_slice(&chunk);
     Ok(())
@@ -167,6 +225,7 @@ async fn read_control_chunks(
     mut payload: dev::Payload,
     mut bytes: BytesMut,
     limit: usize,
+    mut held: Option<HeldBody>,
     idle: Duration,
     total: Duration,
 ) -> Result<Bytes> {
@@ -180,9 +239,9 @@ async fn read_control_chunks(
             .await
             .map_err(|_| error::ErrorRequestTimeout("control body deadline exceeded"))?;
         let Some(chunk) = next else {
-            return Ok(bytes.freeze());
+            return Ok(finished_body(bytes, held));
         };
-        append_control_chunk(&mut bytes, chunk, limit)?;
+        append_control_chunk(&mut bytes, chunk, limit, &mut held)?;
     }
 }
 
@@ -263,6 +322,8 @@ pub struct SessionPrincipal {
     csrf_token: Option<String>,
     pub vault_configured: bool,
     pub realtime_cursor: i64,
+    /// The stored last use of the session is over an hour old.
+    use_unrecorded: bool,
 }
 
 impl SessionPrincipal {
@@ -316,6 +377,9 @@ pub struct AuthUser {
     pub profile_image_url: Option<String>,
     pub e2ee_mode: String,
     pub vault_configured: bool,
+    /// Somebody else chose the password, so it has to be replaced before the
+    /// account can get a vault.
+    pub password_change_required: bool,
 }
 
 impl AuthUser {
@@ -362,12 +426,18 @@ impl LoginName {
     }
 }
 
+/// The account whose password was right, and the stored hash it was right for.
+pub struct AuthenticatedUser {
+    pub user: AuthUser,
+    pub auth_version: i16,
+    pub password_hash: String,
+}
+
 pub async fn authenticate_password(
     state: &AppState,
     username: &LoginName,
-    legacy_password: &str,
-    one_password_credential: Option<&str>,
-) -> Result<Option<AuthUser>> {
+    proof: &PasswordProof,
+) -> Result<Option<AuthenticatedUser>> {
     let user = state
         .db
         .query_opt_idempotent(
@@ -389,6 +459,7 @@ pub async fn authenticate_password(
                   profile_image_bytes IS NOT NULL AS has_profile_image,
                   COALESCE(profile_image_updated_at, updated_at)
                     AS profile_image_version_at,
+                  password_change_required,
                   EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured
                 FROM users
                 WHERE lower(username) = lower($1)
@@ -409,27 +480,33 @@ pub async fn authenticate_password(
         let user = auth_user_from_row(row, state.config.e2ee_mode.as_str());
         (user, password_hash, auth_version)
     });
-    let stored_hash = |version: i16| {
-        candidate
-            .as_ref()
-            .filter(|(_, _, auth_version)| *auth_version == version)
-            .map(|(_, password_hash, _)| password_hash.as_str())
-    };
+    // The account's hash and what was sent for it, if that is of the same kind.
+    let is_derived = proof.any_credential().is_some();
+    let checked = candidate
+        .as_ref()
+        .filter(|(_, _, auth_version)| (*auth_version != 0) == is_derived)
+        .and_then(|(_, password_hash, auth_version)| {
+            Some((proof.for_version(*auth_version)?, password_hash.as_str()))
+        });
 
     // Bcrypt is CPU-bound. Return the scarce PostgreSQL connection before
     // waiting for the bounded blocking worker, including for invalid users.
     state.db.release_request_connection().await;
-    let verified = match one_password_credential {
+    let stored_hash = checked.map(|(_, password_hash)| password_hash);
+    let verified = match proof.any_credential() {
         Some(credential) => {
+            // Without an account to check, this takes as long and fails.
+            let credential = checked.map_or(credential, |(credential, _)| credential);
             state
                 .passwords
-                .verify_candidate(credential, stored_hash(1))
+                .verify_candidate(credential, stored_hash)
                 .await
         }
         None => {
+            let password = proof.for_version(0).unwrap_or_default();
             state
                 .passwords
-                .verify_raw_password(username.as_str(), legacy_password, stored_hash(0))
+                .verify_raw_password(username.as_str(), password, stored_hash)
                 .await
         }
     }
@@ -440,7 +517,13 @@ pub async fn authenticate_password(
         _ => error::ErrorServiceUnavailable("authentication temporarily unavailable"),
     })?;
 
-    Ok(candidate.and_then(|(user, _, _)| verified.then_some(user)))
+    Ok(candidate
+        .filter(|_| verified)
+        .map(|(user, password_hash, auth_version)| AuthenticatedUser {
+            user,
+            auth_version,
+            password_hash,
+        }))
 }
 
 pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Option<AuthUser>> {
@@ -474,6 +557,7 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
                       users.profile_image_bytes IS NOT NULL AS has_profile_image,
                       COALESCE(users.profile_image_updated_at, users.updated_at)
                         AS profile_image_version_at,
+                      users.password_change_required,
                       EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured
                     FROM users
                     WHERE users.id = $1 AND users.status = 'active'
@@ -508,6 +592,9 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
                   users.profile_image_bytes IS NOT NULL AS has_profile_image,
                   COALESCE(users.profile_image_updated_at, users.updated_at)
                     AS profile_image_version_at,
+                  users.password_change_required,
+                  COALESCE(sessions.last_used_at, sessions.created_at)
+                    < now() - interval '1 hour' AS use_unrecorded,
                   EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured
                 FROM sessions
                 INNER JOIN users ON users.id = sessions.user_id
@@ -526,9 +613,7 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
         return Ok(None);
     };
     if request.extensions().get::<SessionPrincipal>().is_none() {
-        request
-            .extensions_mut()
-            .insert(session_principal_from_row(&row));
+        accept_principal(state, request, session_principal_from_row(&row));
     }
     let user = auth_user_from_row(row, state.config.e2ee_mode.as_str());
     request.extensions_mut().insert(user.clone());
@@ -550,9 +635,30 @@ pub async fn session_principal(
             .query_opt_idempotent(SESSION_PRINCIPAL_QUERY, &[&token_hash.as_slice()])
             .await
             .map_err(crate::db::http_error)?;
-        Ok(row.as_ref().map(session_principal_from_row))
+        let principal = row.as_ref().map(session_principal_from_row);
+        if let Some(principal) = principal.as_ref() {
+            record_use(state, principal);
+        }
+        Ok(principal)
     })
     .await
+}
+
+/// Keeps a session that a handler loaded with a query of its own for the rest
+/// of the request.
+pub(crate) fn accept_principal(
+    state: &AppState,
+    request: &HttpRequest,
+    principal: SessionPrincipal,
+) {
+    record_use(state, &principal);
+    request.extensions_mut().insert(principal);
+}
+
+fn record_use(state: &AppState, principal: &SessionPrincipal) {
+    if principal.use_unrecorded {
+        state.session_use.note(&state.db, &principal.session_id);
+    }
 }
 
 async fn cached_or_load_principal<Load, Loaded>(
@@ -648,7 +754,7 @@ pub fn is_valid_username(username: &str) -> bool {
         })
 }
 
-fn session_principal_from_row(row: &tokio_postgres::Row) -> SessionPrincipal {
+pub(crate) fn session_principal_from_row(row: &tokio_postgres::Row) -> SessionPrincipal {
     SessionPrincipal {
         session_id: row.get("session_id"),
         id: row.get("id"),
@@ -657,10 +763,11 @@ fn session_principal_from_row(row: &tokio_postgres::Row) -> SessionPrincipal {
         csrf_token: row.get("csrf_token"),
         vault_configured: row.get("vault_configured"),
         realtime_cursor: row.get("realtime_cursor"),
+        use_unrecorded: row.get("use_unrecorded"),
     }
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -690,10 +797,11 @@ pub(crate) fn auth_user_from_row(row: tokio_postgres::Row, e2ee_mode: &str) -> A
         vault_auto_lock_minutes: row.get("vault_auto_lock_minutes"),
         trash_retention_days: row.get("trash_retention_days"),
         trash_retention_minutes: row.get("trash_retention_minutes"),
-        one_password_enabled: row.get::<_, i16>("auth_version") == 1,
+        one_password_enabled: row.get::<_, i16>("auth_version") >= 1,
         profile_image_url,
         e2ee_mode: e2ee_mode.to_owned(),
         vault_configured: row.get("vault_configured"),
+        password_change_required: row.get("password_change_required"),
     }
 }
 
@@ -767,8 +875,10 @@ mod tests {
                 !source.contains(&untyped_fallback),
                 "{name} has an untyped auth-version fallback"
             );
-            assert!(
+            // The vault routes read it through the auth routes.
+            assert_eq!(
                 source.contains(&smallint_fallback),
+                name != "vault routes",
                 "{name} does not preserve the SMALLINT result type"
             );
         }
@@ -1057,6 +1167,7 @@ mod tests {
             csrf_token: Some("csrf-token".to_owned()),
             vault_configured: true,
             realtime_cursor: 0,
+            use_unrecorded: false,
         };
 
         let first = cached_or_load_principal(&request, || async {
@@ -1088,6 +1199,7 @@ mod tests {
             payload,
             BytesMut::new(),
             100,
+            None,
             Duration::from_millis(10),
             Duration::from_secs(1),
         )
@@ -1109,6 +1221,7 @@ mod tests {
             payload,
             BytesMut::new(),
             100,
+            None,
             Duration::from_millis(20),
             Duration::from_millis(15),
         )
@@ -1118,6 +1231,79 @@ mod tests {
             failure.as_response_error().status_code(),
             StatusCode::REQUEST_TIMEOUT
         );
+    }
+
+    #[actix_web::test]
+    async fn a_form_has_the_limits_of_any_other_control_body() {
+        use actix_web::FromRequest;
+        use futures_util::Stream;
+        use std::pin::Pin;
+
+        type Fields = std::collections::HashMap<String, String>;
+        async fn read(payload: dev::Payload) -> actix_web::Result<Fields> {
+            let request = actix_web::test::TestRequest::post()
+                .insert_header(("content-type", "application/x-www-form-urlencoded"))
+                .to_http_request();
+            let mut payload = payload;
+            Ok(
+                super::ControlForm::<Fields>::from_request(&request, &mut payload)
+                    .await?
+                    .0,
+            )
+        }
+        let status = |failure: actix_web::Error| failure.as_response_error().status_code();
+
+        let fields = read(Bytes::from_static(b"name=a+b&role=user").into())
+            .await
+            .unwrap();
+        assert_eq!((&*fields["name"], &*fields["role"]), ("a b", "user"));
+        let large = Bytes::from(vec![b'a'; super::CONTROL_FORM_LIMIT + 1]);
+        assert_eq!(
+            status(read(large.into()).await.unwrap_err()),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // A sender that stops, and one that never does.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let silent =
+            futures_util::stream::pending::<Result<Bytes, actix_web::error::PayloadError>>();
+        let silent = dev::Payload::from(Box::pin(silent) as Pin<Box<dyn Stream<Item = _>>>);
+        assert_eq!(
+            status(read(silent).await.unwrap_err()),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(started.elapsed() <= super::CONTROL_BODY_IDLE_TIMEOUT * 2);
+        let started = tokio::time::Instant::now();
+        let slow = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some((
+                Ok::<_, actix_web::error::PayloadError>(Bytes::from_static(b"a")),
+                (),
+            ))
+        });
+        let slow = dev::Payload::from(Box::pin(slow) as Pin<Box<dyn Stream<Item = _>>>);
+        assert_eq!(
+            status(read(slow).await.unwrap_err()),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(started.elapsed() <= super::CONTROL_BODY_TOTAL_TIMEOUT * 2);
+    }
+
+    #[test]
+    fn every_form_is_read_within_those_limits() {
+        for (name, source) in [
+            ("admin", include_str!("routes/admin.rs")),
+            ("auth", include_str!("routes/auth.rs")),
+            ("files", include_str!("routes/files.rs")),
+            ("invitations", include_str!("routes/invitations.rs")),
+            ("profile", include_str!("routes/profile.rs")),
+            ("share links", include_str!("routes/share_links.rs")),
+            ("vault", include_str!("routes/vault.rs")),
+        ] {
+            let unlimited = ["web::", "Form<"].concat();
+            assert!(!source.contains(&unlimited), "{name}");
+        }
     }
 
     #[actix_web::test]

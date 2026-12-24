@@ -50,6 +50,40 @@ const echo: ToolDefinition = {
 };
 
 describe("StdioMcpServer", () => {
+  it("says when every call that has begun is over", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { server, lines } = harness([
+      {
+        ...echo,
+        handler: async (_args, { signal }) => {
+          await gate.promise;
+          return {
+            content: [{ type: "text", text: String(signal.aborted) }],
+          };
+        },
+      },
+    ]);
+    await server.settled();
+    server.receive(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "echo", arguments: { text: "x" } },
+      })}\n`,
+    );
+    server.abortAll("The client went away.");
+    let isSettled = false;
+    const settled = server.settled().then(() => {
+      isSettled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(isSettled).toBe(false);
+    gate.resolve();
+    await settled;
+    expect(lines).toMatchObject([{ result: { content: [{ text: "true" }] } }]);
+  });
+
   it("negotiates a supported protocol version and falls back to the newest", async () => {
     const { server, lines } = harness([echo]);
     await server.handleLine(

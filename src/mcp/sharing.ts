@@ -28,7 +28,11 @@ import {
 import { VaultWorkerError } from "@/features/vault/vault-client";
 import type { ResolvedNode, Target, VaultOperations } from "@/mcp/operations";
 import { labelOf, printable } from "@/mcp/printable";
-import type { AeralythSession, Connection } from "@/mcp/session";
+import {
+  type AeralythSession,
+  type Connection,
+  messageOf,
+} from "@/mcp/session";
 
 export type ShareLinkView = {
   shareId: string;
@@ -128,7 +132,7 @@ export class VaultSharing {
         node,
         link: {
           shareId,
-          url: shareLinkUrl(this.session.origin, shareId, material.linkKey),
+          url: shareLinkUrl(this.session.origin, shareId, material),
           accessScope: summary.accessScope,
           expiresAt: summary.expiresAt,
           createdAt: summary.createdAt,
@@ -163,7 +167,8 @@ export class VaultSharing {
   ): Promise<ShareLinkView> {
     let url: string | null = null;
     try {
-      const key = await connection.client.revealShareLinkKey({
+      if (!link.ownerEpochKey) throw new Error("The link has ended.");
+      const secret = await connection.client.revealShareLinkKey({
         shareId: link.shareId,
         epoch: link.epoch,
         rootNodeId: nodeId,
@@ -171,9 +176,9 @@ export class VaultSharing {
         ciphertext: link.ownerEpochKey.ciphertext,
       });
       try {
-        url = shareLinkUrl(this.session.origin, link.shareId, key);
+        url = shareLinkUrl(this.session.origin, link.shareId, secret);
       } finally {
-        key.fill(0);
+        secret.linkKey.fill(0);
       }
     } catch {
       url = null;
@@ -374,7 +379,8 @@ export class VaultSharing {
 
   /**
    * Stops sharing an item with one person. Their access ends by moving the
-   * share to a new key that only the remaining recipients receive.
+   * share to a new key that only the remaining recipients receive. An item
+   * can have been shared with somebody twice, so every such share is changed.
    */
   async unshare(
     connection: Connection,
@@ -392,17 +398,46 @@ export class VaultSharing {
     const node = await this.ownedNode(connection, target, signal);
     const name = username.trim().toLowerCase();
     const shares = await this.ownedShares(node.id, signal);
-    const share = shares.find((candidate) =>
-      candidate.recipients.some(
-        (recipient) => recipient.username.toLowerCase() === name,
-      ),
-    );
-    const recipient = share?.recipients.find(
-      (candidate) => candidate.username.toLowerCase() === name,
-    );
-    if (!share || !recipient) {
+    const access = shares.flatMap((share) => {
+      const recipient = share.recipients.find(
+        (candidate) => candidate.username.toLowerCase() === name,
+      );
+      return recipient ? [{ share, recipient }] : [];
+    });
+    if (access.length === 0) {
       throw new Error(`${labelOf(node)} is not shared with ${username}.`);
     }
+    for (const [index, { share, recipient }] of access.entries()) {
+      try {
+        // Each change prepares new keys for the whole item.
+        // react-doctor-disable-next-line react-doctor/async-await-in-loop
+        await this.revokeAccess(connection, node.id, share, recipient, {
+          signal,
+          progress,
+        });
+      } catch (failure) {
+        if (index === 0) throw failure;
+        throw new Error(
+          `${labelOf(node)} was shared with ${printable(recipient.username)} more than once, and only ${index} of ${access.length} shares ended, so they still have access. Try again. ${messageOf(failure)}`,
+        );
+      }
+    }
+    return { node, recipient: access[0].recipient.username };
+  }
+
+  private async revokeAccess(
+    connection: Connection,
+    rootNodeId: string,
+    share: VaultOwnedShare,
+    recipient: VaultOwnedShare["recipients"][number],
+    {
+      signal,
+      progress,
+    }: {
+      signal?: AbortSignal;
+      progress(done: number, total?: number): void;
+    },
+  ): Promise<void> {
     let plan: VaultEpochRotationPlan;
     if (share.pendingEpoch !== null) {
       if (share.pendingRevokedRecipientId !== recipient.userId) {
@@ -428,7 +463,7 @@ export class VaultSharing {
       const material = await connection.client.rotateShareMaterial(
         {
           shareId: share.shareId,
-          rootNodeId: node.id,
+          rootNodeId,
           senderId: connection.user.id,
           epoch: plan.pendingEpoch,
           recordVersion: plan.recordVersion,
@@ -464,7 +499,6 @@ export class VaultSharing {
         `Nothing was changed. Removing ${printable(recipient.username)} gives everyone who keeps access a new key, and ${name}'s encryption key is not confirmed by this vault. ${HOW_TO_CONFIRM} Call share_with_user for this item with username ${name} and that fingerprint, then try again.`,
       );
     }
-    return { node, recipient: recipient.username };
   }
 }
 

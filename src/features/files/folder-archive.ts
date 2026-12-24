@@ -5,7 +5,7 @@ import {
   readLegacyArchiveFileStream,
 } from "@/features/archive/archive-file-streams";
 import {
-  claimArchivePath,
+  ArchivePaths,
   createStreamingZipDestination,
   normalizeArchiveSegment,
   parseArchiveTimestamp,
@@ -103,10 +103,6 @@ export async function downloadFolderArchive({
     throw new Error("The encrypted vault is not ready yet.");
   }
 
-  const entriesById = new Map(
-    archiveManifest.entries.map((entry) => [entry.id, entry]),
-  );
-  const namesById = new Map<string, string>();
   let rootName = folder.name;
   let decryptedNames = 0;
   let completedFiles = 0;
@@ -128,13 +124,9 @@ export async function downloadFolderArchive({
     reportNameProgress(reportProgress, decryptedNames, totalEncryptedNames);
   }
 
-  for (const entry of archiveManifest.entries) {
-    if (entry.e2eeState !== "encrypted") namesById.set(entry.id, entry.name);
-  }
-
-  const archiveRoot = normalizeArchiveSegment(rootName);
-  const claimedPaths = new Set<string>();
-  claimArchivePath(claimedPaths, archiveRoot);
+  const paths = new ArchivePaths();
+  const archiveRoot = paths.claim(null, rootName);
+  const folderPaths = new Map([[folder.id, archiveRoot]]);
   const destination =
     (await openDirectZip(`${archiveRoot}.zip`, handle, signal)) ??
     (await createStreamingZipDestination({
@@ -170,6 +162,7 @@ export async function downloadFolderArchive({
     for (const [index, entry] of archiveManifest.entries.entries()) {
       throwIfAborted(signal, ABORT_MESSAGE);
       let encrypted: OpenedEncryptedEntry | undefined;
+      let name = entry.name;
       const { opening, source } = archiveEntries.take(index);
       if (opening) {
         // react-doctor-disable-next-line react-doctor/async-await-in-loop
@@ -181,21 +174,19 @@ export async function downloadFolderArchive({
         ) {
           throw new Error("The encrypted folder tree is inconsistent.");
         }
-        namesById.set(entry.id, manifest.name);
+        name = manifest.name;
         decryptedNames += 1;
         reportNameProgress(reportProgress, decryptedNames, totalEncryptedNames);
         encrypted = { manifest, plan };
       }
 
-      const path = buildFolderArchivePath({
-        entry,
-        entriesById,
-        namesById,
-        rootFolderId: folder.id,
-        archiveRoot,
-      });
-      claimArchivePath(claimedPaths, path);
+      const parentPath = folderPaths.get(entry.parentId ?? "");
+      if (parentPath === undefined) {
+        throw new Error("A folder entry is outside the selected folder.");
+      }
+      const path = paths.claim(parentPath, name);
       if (entry.entryType === "folder") {
+        folderPaths.set(entry.id, path);
         // ZIP entries must be serialized into one output stream.
         // react-doctor-disable-next-line react-doctor/async-await-in-loop
         await destination.zipWriter.add(`${path}/`, undefined, {
@@ -206,9 +197,8 @@ export async function downloadFolderArchive({
         continue;
       }
 
-      const resolvedName = namesById.get(entry.id) ?? "folder file";
       reportProgress({
-        label: `Archiving ${resolvedName}…`,
+        label: `Archiving ${name}…`,
         percentage: archivePercentage(
           completedBytes,
           archiveManifest.totalBytes,
@@ -232,7 +222,7 @@ export async function downloadFolderArchive({
         signal,
         onprogress(processedBytes) {
           reportProgress({
-            label: `Archiving ${resolvedName}…`,
+            label: `Archiving ${name}…`,
             percentage: archivePercentage(
               completedBytes + processedBytes,
               archiveManifest.totalBytes,
@@ -308,41 +298,6 @@ export async function requestFolderArchiveManifest(
     throw new Error("The folder archive manifest is invalid.");
   }
   return value as FolderArchiveManifest;
-}
-
-export function buildFolderArchivePath({
-  entry,
-  entriesById,
-  namesById,
-  rootFolderId,
-  archiveRoot,
-}: {
-  entry: FolderArchiveEntry;
-  entriesById: Map<string, FolderArchiveEntry>;
-  namesById: Map<string, string>;
-  rootFolderId: string;
-  archiveRoot: string;
-}): string {
-  const segments: string[] = [];
-  const visited = new Set<string>();
-  let current: FolderArchiveEntry | undefined = entry;
-
-  while (current) {
-    if (visited.has(current.id)) {
-      throw new Error("The folder tree contains a cycle.");
-    }
-    visited.add(current.id);
-    segments.unshift(
-      normalizeArchiveSegment(namesById.get(current.id) ?? current.name),
-    );
-    if (current.parentId === rootFolderId) {
-      return [archiveRoot, ...segments].join("/");
-    }
-    if (!current.parentId) break;
-    current = entriesById.get(current.parentId);
-  }
-
-  throw new Error("A folder entry is outside the selected folder.");
 }
 
 function reportNameProgress(

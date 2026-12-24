@@ -14,6 +14,7 @@
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import {
   mkdir,
   mkdtemp,
@@ -22,13 +23,21 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer, request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import {
+  createCredential,
+  provePassword,
+} from "@/features/auth/account-credentials";
 import { getAccountAuthInfo, loginAccount } from "@/features/auth/auth-api";
+import { chooseFirstPassword } from "@/features/auth/first-password";
+import type { SignedIn } from "@/features/auth/sign-in";
 import { toBase64Url } from "@/features/vault/protocol";
 import {
   abortVaultUpload,
@@ -136,7 +145,7 @@ class McpClient {
 }
 
 /**
- * Signs in with the derived credential. The account the API seeds still has
+ * Signs in with what is derived from the password. The account the API seeds still has
  * the older sign-in, which the API does not say, so that one names it here.
  */
 async function signIn(
@@ -144,19 +153,15 @@ async function signIn(
   username: string,
   password: string,
   olderSignIn = false,
-) {
+): Promise<SignedIn> {
   const info = await getAccountAuthInfo(username);
-  const credential = await client.deriveAuthCredential(
-    username,
-    password,
-    info.salt,
-  );
+  const proof = await provePassword(client, username, password, info);
   const login = await loginAccount({
     username,
-    ...(olderSignIn ? { legacyPassword: password } : { credential }),
+    ...(olderSignIn ? { legacyPassword: password } : proof),
     remember: false,
   });
-  return { login, credential };
+  return { login, proof };
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -179,7 +184,12 @@ async function createAccount(
   const admin = await signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD).catch(() =>
     signIn(client, ADMIN_USERNAME, ADMIN_PASSWORD, true),
   );
-  const salt = toBase64Url(new Uint8Array(randomBytes(16)));
+  const temporaryPassword = `temporary-${randomBytes(18).toString("base64url")}`;
+  const temporaryCredential = await createCredential(
+    client,
+    account.username,
+    temporaryPassword,
+  );
   const created = await fetch("/api/admin/users/one-password", {
     method: "POST",
     headers: {
@@ -187,25 +197,31 @@ async function createAccount(
       "X-CSRF-Token": admin.login.csrfToken,
     },
     body: JSON.stringify({
+      ...temporaryCredential,
       username: account.username,
-      credential: await client.deriveAuthCredential(
-        account.username,
-        account.password,
-        salt,
-      ),
-      salt,
       role: account.role,
     }),
   });
   expect(created.status, await created.text()).toBe(201);
 
   api.clearCookies();
-  const user = await signIn(client, account.username, account.password);
-  expect(user.login.user.vaultConfigured).toBe(false);
-  const setup = await client.setup(account.password);
-  await setupVault(user.login.csrfToken, setup.payload, {
-    currentCredential: user.credential,
+  const temporary = await signIn(client, account.username, temporaryPassword);
+  expect(temporary.login.user).toMatchObject({
+    passwordChangeRequired: true,
+    vaultConfigured: false,
   });
+  const user = await chooseFirstPassword(
+    {
+      username: account.username,
+      password: temporaryPassword,
+      remember: false,
+    },
+    temporary,
+    account.password,
+    client,
+  );
+  const setup = await client.setup(account.password, user.proof.passwordSalt);
+  await setupVault(user.login.csrfToken, setup.payload, user.proof);
   await client.lock();
 }
 
@@ -241,6 +257,38 @@ async function startServer(
   return { child, mcp };
 }
 
+type Seen = { path: string; status: number; cookie: string };
+
+/** Passes requests on to the API and notes them, as the server sent them. */
+async function startRelay(): Promise<{
+  relay: Server;
+  url: string;
+  seen: Seen[];
+}> {
+  const seen: Seen[] = [];
+  const relay = createServer((incoming, outgoing) => {
+    const target = new URL(incoming.url ?? "/", ORIGIN);
+    const forwarded = httpRequest(
+      target,
+      { method: incoming.method, headers: incoming.headers },
+      (answer) => {
+        seen.push({
+          path: target.pathname,
+          status: answer.statusCode ?? 0,
+          cookie: incoming.headers.cookie ?? "",
+        });
+        outgoing.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(outgoing);
+      },
+    );
+    forwarded.on("error", () => outgoing.destroy());
+    incoming.pipe(forwarded);
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const { port } = relay.address() as AddressInfo;
+  return { relay, url: `http://127.0.0.1:${port}`, seen };
+}
+
 describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
   const suffix = randomBytes(4).toString("hex");
   const username = `mcp-e2e-${suffix}`;
@@ -251,15 +299,24 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
   let mcp: McpClient;
   let peerChild: ChildProcess | undefined;
   let scratch: string;
+  /** Folders of the servers' own, so that nothing of this user's is used. */
+  let ownFolders: { HOME: string; TMPDIR: string };
 
   beforeAll(async () => {
     execFileSync(process.execPath, ["scripts/build-mcp.mjs"], { cwd: ROOT });
     scratch = await mkdtemp(path.join(tmpdir(), "aeralyth-mcp-e2e-"));
+    ownFolders = {
+      HOME: path.join(scratch, "home"),
+      TMPDIR: path.join(scratch, "tmp"),
+    };
+    await mkdir(ownFolders.HOME);
+    await mkdir(ownFolders.TMPDIR);
 
     // Set up the accounts the way the admin page and first sign-in do.
     const api = createApiFetch({
       origin: ORIGIN as string,
       userAgent: "aeralyth-mcp-e2e",
+      storageFetch: fetch,
     });
     vi.stubGlobal("fetch", api.fetch);
     const client = new VaultCryptoClient(undefined, () =>
@@ -280,6 +337,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
     }
 
     ({ child, mcp } = await startServer(username, password, {
+      ...ownFolders,
       AERALYTH_PASSWORD_STORE_COMMAND: `cat > '${path.join(scratch, "stored-password")}'`,
     }));
   }, 300_000);
@@ -418,7 +476,21 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
           path: "/Projects/site",
           destination: downloads,
         }),
-      ).toMatch(/^Saved 3 file\(s\)/);
+      ).toMatch(/^Saved 3 file\(s\).*\.gitignore as _\.gitignore/);
+      expect((await readdir(path.join(downloads, "site"))).sort()).toEqual([
+        "_.gitignore",
+        "assets",
+        "index.html",
+      ]);
+      await mcp.text("download_file", {
+        path: "/Projects/site/.gitignore",
+        destination: path.join(scratch, "site"),
+        overwrite: true,
+        keep_names: [".gitignore"],
+      });
+      expect(await readdir(path.join(scratch, "site"))).not.toContain(
+        "_.gitignore",
+      );
       expect(
         sha256(
           await readFile(path.join(downloads, "site", "assets", "large.bin")),
@@ -577,9 +649,34 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         }),
       ).toContain("/Docs/plan.md:3: TODO: test it");
 
+      const slow = "^(\\w+\\s?)*$";
+      await mcp.text("write_file", {
+        path: "/Slow/words.txt",
+        content: `${"many words in one line ".repeat(20)}!`,
+      });
+      const [stopped, meanwhile] = await Promise.all([
+        mcp.failure("grep", { pattern: slow, regex: true, path: "/Slow" }),
+        mcp.text("list_folder", { path: "/Slow" }),
+      ]);
+      expect(stopped).toContain("The search was stopped");
+      expect(meanwhile).toContain("words.txt");
+      await mcp.text("delete_permanently", { path: "/Slow" });
+
       expect(
         await mcp.text("copy", { path: "/Docs", destination: "/Backup" }),
       ).toBe("Copied /Docs to /Backup/Docs (1 file(s), 42 B).");
+      // A copy keeps every name, also those a download would change.
+      await mcp.text("write_file", {
+        path: "/Dots/.env.example",
+        content: "KEY=\n",
+      });
+      await mcp.text("copy", { path: "/Dots", name: "Dots 2" });
+      expect(await mcp.text("list_folder", { path: "/Dots 2" })).toMatch(
+        /^\.env\.example /mu,
+      );
+      for (const path of ["/Dots", "/Dots 2"]) {
+        await mcp.text("delete_permanently", { path });
+      }
       expect(
         await mcp.text("read_file", { path: "/Backup/Docs/plan.md" }),
       ).toContain("DONE: shipped");
@@ -633,7 +730,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         "has no share links",
       );
 
-      const peer = await startServer(peerUsername, peerPassword);
+      const peer = await startServer(peerUsername, peerPassword, ownFolders);
       peerChild = peer.child;
       try {
         const fingerprint = (await peer.mcp.text("account_info")).match(
@@ -755,6 +852,13 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
 
       expect(await mcp.text("storage_usage")).toMatch(/^Used .* free\./);
       await mcp.text("update_profile", { display_name: "Agent Smith" });
+      const picture = path.join(scratch, "picture.png");
+      await writeFile(picture, "not a picture");
+      expect(
+        await mcp.failure("update_profile", { profile_image: picture }),
+      ).toContain("Nothing was sent.");
+      await writeFile(picture, Buffer.from(PIXEL_PNG, "base64"));
+      await mcp.text("update_profile", { profile_image: picture });
       expect(
         await mcp.failure("update_profile", { trash_retention_minutes: 60 }),
       ).toContain("set_trash_retention");
@@ -771,7 +875,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
   }, 600_000);
 
   it("stays right while another session changes the same vault", async () => {
-    const other = await startServer(username, password);
+    const other = await startServer(username, password, ownFolders);
     try {
       const file = "/Desk/Plans/notes.md";
       await mcp.text("write_file", { path: file, content: "one\n" });
@@ -862,10 +966,84 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
     }
   }, 300_000);
 
+  it("ends its own session and removes its files when it stops", async () => {
+    const { relay, url, seen } = await startRelay();
+    const env = { ...ownFolders, AERALYTH_URL: url };
+    try {
+      const [first, second] = await Promise.all([
+        startServer(username, password, env),
+        startServer(username, password, env),
+      ]);
+      await first.mcp.text("write_file", {
+        path: "/Stop/large.bin",
+        content: randomBytes(12 * 1024 * 1024).toString("base64"),
+        encoding: "base64",
+      });
+      await second.mcp.text("list_folder");
+      const sessions = [...new Set(seen.map((request) => request.cookie))];
+      const isSignedIn = async (cookie: string) => {
+        const answer = await fetch(`${ORIGIN}/api/auth/me`, {
+          headers: { Cookie: cookie },
+        });
+        return Boolean(((await answer.json()) as { user: unknown }).user);
+      };
+      const signedIn = async () => {
+        const states = await Promise.all(
+          sessions.filter(Boolean).map(isSignedIn),
+        );
+        return states.filter(Boolean).length;
+      };
+      expect(await signedIn()).toBe(2);
+
+      // A copy holds decrypted files for as long as it takes.
+      const partOfCopy = async () => {
+        const names = await readdir(ownFolders.TMPDIR, { recursive: true });
+        expect(names.some((name) => name.includes("large.bin"))).toBe(true);
+      };
+      const own = async (pid?: number) =>
+        (await readdir(ownFolders.TMPDIR)).filter((name) =>
+          name.startsWith(`aeralyth-mcp-${pid}-`),
+        );
+      void first.mcp.call("copy", { path: "/Stop", name: "Stop 2" });
+      await vi.waitFor(partOfCopy, { timeout: 30_000, interval: 5 });
+      first.child.kill("SIGTERM");
+      const [code] = await once(first.child, "exit");
+      expect(code).toBe(0);
+      expect(await own(first.child.pid)).toEqual([]);
+      expect(await signedIn()).toBe(1);
+
+      // The other one goes on; what is left when it is killed goes later.
+      void second.mcp.call("copy", { path: "/Stop", name: "Stop 3" });
+      await vi.waitFor(partOfCopy, { timeout: 30_000, interval: 5 });
+      second.child.kill("SIGKILL");
+      await once(second.child, "exit");
+      expect(await own(second.child.pid)).toHaveLength(1);
+      const third = await startServer(username, password, env);
+      await vi.waitFor(
+        async () => expect(await own(second.child.pid)).toEqual([]),
+        { timeout: 10_000 },
+      );
+      await third.mcp.text("list_folder");
+      third.child.stdin?.end();
+      await once(third.child, "exit");
+      expect(seen.filter(({ path }) => path === "/api/auth/logout")).toEqual([
+        expect.objectContaining({ status: 303 }),
+        expect.objectContaining({ status: 303 }),
+      ]);
+      for (const path of ["/Stop", "/Stop 2", "/Stop 3"]) {
+        await mcp.call("delete_permanently", { path });
+      }
+    } finally {
+      relay.closeAllConnections();
+      relay.close();
+    }
+  }, 300_000);
+
   it("replaces a file whose last replacement was never finished", async () => {
     const api = createApiFetch({
       origin: ORIGIN as string,
       userAgent: "aeralyth-mcp-e2e",
+      storageFetch: fetch,
     });
     vi.stubGlobal("fetch", api.fetch);
     const client = new VaultCryptoClient(undefined, () =>
@@ -932,13 +1110,13 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       const created = `mcp-new-${randomBytes(3).toString("hex")}`;
       expect(
         await mcp.text("admin_invite_user", { username: invited }),
-      ).toMatch(new RegExp(`${ORIGIN}/invite/[A-Za-z0-9_-]{32,}$`));
+      ).toMatch(new RegExp(`${ORIGIN}/invite#[A-Za-z0-9_-]{32,}$`));
       expect(
         await mcp.failure("admin_invite_user", { username: invited }),
       ).toMatch(/already exists/);
       expect(
         await mcp.text("admin_rotate_invitation", { username: invited }),
-      ).toMatch(new RegExp(`${ORIGIN}/invite/[A-Za-z0-9_-]{32,}$`));
+      ).toMatch(new RegExp(`${ORIGIN}/invite#[A-Za-z0-9_-]{32,}$`));
       await mcp.text("admin_revoke_invitation", { username: invited });
 
       await mcp.text("admin_create_user", {
@@ -957,6 +1135,31 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         /own account/,
       );
       await mcp.text("admin_delete_user", { username: created });
+
+      // Without a password the server makes one and says only where it is.
+      const generated = `${created}-2`;
+      const made = await mcp.text("admin_create_user", {
+        username: generated,
+      });
+      const passwordFile = path.join(
+        ownFolders.HOME,
+        ".aeralyth-mcp",
+        "passwords",
+        `${generated}.txt`,
+      );
+      expect(made).toContain(passwordFile);
+      const madePassword = (await readFile(passwordFile, "utf8")).trim();
+      expect(made).not.toContain(madePassword);
+      const newcomer = await startServer(generated, madePassword, ownFolders);
+      try {
+        expect(await newcomer.mcp.failure("list_folder")).toContain(
+          "An administrator set the password of this account.",
+        );
+      } finally {
+        newcomer.child.stdin?.end();
+        newcomer.child.kill();
+      }
+      await mcp.text("admin_delete_user", { username: generated });
       expect(
         await mcp.text("admin_list_users", { query: created }),
       ).not.toContain(`- ${created}`);
@@ -973,7 +1176,11 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       expect(await mcp.text("list_folder", { path: "/Docs" })).toContain(
         "plan.md",
       );
-      const refused = await startServer(peerUsername, `${peerPassword}x`);
+      const refused = await startServer(
+        peerUsername,
+        `${peerPassword}x`,
+        ownFolders,
+      );
       try {
         expect(await refused.mcp.failure("list_folder")).toMatch(
           /The username or password was not accepted\..*older sign-in/u,
@@ -982,7 +1189,7 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
         refused.child.stdin?.end();
         refused.child.kill();
       }
-      const restarted = await startServer(username, newPassword);
+      const restarted = await startServer(username, newPassword, ownFolders);
       try {
         expect(
           await restarted.mcp.text("read_file", { path: "/Docs/plan.md" }),
@@ -996,4 +1203,44 @@ describe.skipIf(!ORIGIN)("Aeralyth MCP server end to end", () => {
       throw failure;
     }
   }, 600_000);
+
+  it("makes a new password itself and keeps it where it reads it", async () => {
+    const file = path.join(scratch, "peer-password");
+    await writeFile(file, peerPassword);
+    const env = {
+      ...ownFolders,
+      AERALYTH_PASSWORD_COMMAND: `cat '${file}'`,
+      AERALYTH_PASSWORD_STORE_COMMAND: `cat > '${file}'`,
+    };
+    const peer = await startServer(peerUsername, "", env);
+    peerChild = peer.child;
+    await peer.mcp.text("write_file", { path: "/mine.txt", content: "mine" });
+    const output = await peer.mcp.text("change_password");
+    const saved = await readFile(file, "utf8");
+    expect(saved).not.toBe(peerPassword);
+    expect(output).not.toContain(saved);
+    expect(peer.mcp.stderr.join("")).not.toContain(saved);
+    expect(await readdir(path.join(ownFolders.HOME, ".aeralyth-mcp"))).toEqual([
+      "passwords",
+    ]);
+    expect(await peer.mcp.text("read_file", { path: "/mine.txt" })).toContain(
+      "mine",
+    );
+    peer.child.stdin?.end();
+    await once(peer.child, "exit");
+
+    const restarted = await startServer(peerUsername, "", env);
+    peerChild = restarted.child;
+    expect(
+      await restarted.mcp.text("read_file", { path: "/mine.txt" }),
+    ).toContain("mine");
+    const refused = await startServer(peerUsername, peerPassword, ownFolders);
+    expect(await refused.mcp.failure("list_folder")).toContain(
+      "was not accepted",
+    );
+    for (const { child } of [restarted, refused]) {
+      child.stdin?.end();
+      child.kill();
+    }
+  }, 300_000);
 });

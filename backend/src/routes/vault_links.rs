@@ -307,17 +307,21 @@ pub(super) const LINK_CHILDREN_QUERY: &str = "
     ORDER BY child.node_id
 ";
 
+/// A link that ended at its expiry has that moment as its `revoked_at`. It
+/// stays in its owner's list, without its keys, until they turn it off.
 pub(super) const OWNED_SHARE_LINKS_QUERY: &str = "
     SELECT shares.id, shares.root_node_id, shares.link_access_scope,
            shares.link_expires_at, shares.created_at, shares.active_epoch,
            COALESCE(shares.link_expires_at <= now(), FALSE) AS link_expired,
            owner_keys.wrapper_id, owner_keys.root_ciphertext
     FROM vault_shares AS shares
-    INNER JOIN vault_share_owner_keys AS owner_keys
+    LEFT JOIN vault_share_owner_keys AS owner_keys
       ON owner_keys.share_id = shares.id
      AND owner_keys.epoch = shares.active_epoch
     WHERE shares.owner_id = $1 AND shares.root_node_id = $2
-      AND shares.kind = 'link' AND shares.status <> 'revoked'
+      AND shares.kind = 'link'
+      AND (shares.status <> 'revoked' OR shares.revoked_at = shares.link_expires_at)
+      AND (owner_keys.share_id IS NOT NULL OR shares.link_expires_at <= now())
     ORDER BY shares.created_at DESC, shares.id DESC
     LIMIT $3
 ";
@@ -327,14 +331,29 @@ pub(super) const UPDATE_SHARE_LINK_QUERY: &str = "
     SET link_access_scope = $3, link_expires_at = $4, updated_at = now()
     WHERE id = $1 AND owner_id = $2
       AND kind = 'link' AND status <> 'revoked'
+      AND (link_expires_at IS NULL OR link_expires_at > now())
     RETURNING root_node_id, created_at, link_access_scope, link_expires_at
+";
+
+const OWNED_LINK_EXPIRED_QUERY: &str = "
+    SELECT 1 FROM vault_shares
+    WHERE id = $1 AND owner_id = $2 AND kind = 'link'
+      AND link_expires_at <= now()
+      AND (status <> 'revoked' OR revoked_at = link_expires_at)
 ";
 
 pub(super) const REVOKE_SHARE_LINK_QUERY: &str = "
     UPDATE vault_shares
     SET status = 'revoked', revoked_at = now(), updated_at = now()
-    WHERE id = $1 AND owner_id = $2
-      AND kind = 'link' AND status <> 'revoked'
+    WHERE id = $1 AND owner_id = $2 AND kind = 'link'
+      AND (status <> 'revoked' OR revoked_at = link_expires_at)
+";
+
+/// Tells a visitor whose link has ended whether that was its expiry.
+const EXPIRED_LINK_QUERY: &str = "
+    SELECT 1 FROM vault_shares
+    WHERE id = $1 AND kind = 'link' AND link_access_hash = $2
+      AND status = 'revoked' AND revoked_at = link_expires_at
 ";
 
 #[derive(Serialize)]
@@ -365,7 +384,8 @@ struct OwnedShareLink {
     created_at: String,
     status: &'static str,
     epoch: i64,
-    owner_epoch_key: OwnerEpochKeyResponse,
+    /// Null once the link has ended.
+    owner_epoch_key: Option<OwnerEpochKeyResponse>,
 }
 
 #[derive(Serialize)]
@@ -519,16 +539,13 @@ pub async fn create_share_link(
     require_header_csrf(&state, &request).await?;
     require_configured_vault(&user)?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     if !is_binary_publication(&request) {
         return Err(error::ErrorUnsupportedMediaType(
             "share link publication Content-Type must be application/vnd.aeralyth.vault-publication",
         ));
     }
     let bytes = read_publication_body(&request, body, VAULT_SHARE_PUBLICATION_LIMIT).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let mut body = run_publication_decode(&state, &user.id, move || {
         vault_wire::decode_create_share_link(bytes)
             .map_err(|failure| (400_u16, failure.to_string()))
@@ -695,10 +712,13 @@ pub async fn list_share_links(
                 "active"
             },
             epoch: row.get("active_epoch"),
-            owner_epoch_key: OwnerEpochKeyResponse {
-                wrapper_id: encode_bytes(row.get::<_, Vec<u8>>("wrapper_id")),
-                ciphertext: encode_bytes(row.get::<_, Vec<u8>>("root_ciphertext")),
-            },
+            owner_epoch_key: row
+                .get::<_, Option<Vec<u8>>>("wrapper_id")
+                .zip(row.get::<_, Option<Vec<u8>>>("root_ciphertext"))
+                .map(|(wrapper_id, ciphertext)| OwnerEpochKeyResponse {
+                    wrapper_id: encode_bytes(wrapper_id),
+                    ciphertext: encode_bytes(ciphertext),
+                }),
         })
         .collect();
 
@@ -732,14 +752,26 @@ pub async fn update_share_link(
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
+    let Some(updated) = updated else {
+        let expired = query_opt_cached(
+            &transaction,
+            OWNED_LINK_EXPIRED_QUERY,
+            &[&share_id, &user.id],
+        )
+        .await
+        .map_err(error::ErrorInternalServerError)?;
+        return Ok(if expired.is_some() {
+            no_store(HttpResponse::Conflict())
+                .body("This link has expired. Create a new link instead.")
+        } else {
+            no_store(HttpResponse::NotFound()).body("share link not found")
+        });
+    };
     transaction
         .commit()
         .await
         .map_err(error::ErrorInternalServerError)?;
     drop(client);
-    let Some(updated) = updated else {
-        return Ok(no_store(HttpResponse::NotFound()).body("share link not found"));
-    };
 
     Ok(no_store(HttpResponse::Ok()).json(ShareLinkSummary {
         share_id,
@@ -805,7 +837,7 @@ pub async fn link_root(
     )
     .await?;
     let Some(row) = rows.into_iter().next() else {
-        return Ok(link_not_found());
+        return ended_link(&state, &share_id, &access_hash).await;
     };
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
@@ -885,7 +917,7 @@ pub async fn link_children(
     )
     .await?;
     let Some(first) = rows.first() else {
-        return Ok(link_not_found());
+        return ended_link(&state, &share_id, &access_hash).await;
     };
     let share = link_share_from_row(first);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
@@ -932,7 +964,7 @@ pub async fn link_download_plan(
     )
     .await?;
     let Some(row) = rows.into_iter().next() else {
-        return Ok(link_not_found());
+        return ended_link(&state, &share_id, &access_hash).await;
     };
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
@@ -1035,9 +1067,7 @@ async fn deny_link_access(
     share: &LinkShareSnapshot,
 ) -> Result<Option<HttpResponse>> {
     if share.expired {
-        return Ok(Some(
-            no_store(HttpResponse::Gone()).body("share link has expired"),
-        ));
+        return Ok(Some(link_expired()));
     }
     if share.access_scope != "public"
         && crate::auth::session_principal(state, request)
@@ -1049,6 +1079,25 @@ async fn deny_link_access(
         ));
     }
     Ok(None)
+}
+
+/// Answers a visitor whose link opens nothing: 410 if it has expired, and 404
+/// if it was turned off or never existed.
+async fn ended_link(
+    state: &AppState,
+    share_id: &str,
+    access_hash: &[u8; 32],
+) -> Result<HttpResponse> {
+    let expired = state
+        .db
+        .query_opt(EXPIRED_LINK_QUERY, &[&share_id, &access_hash.as_slice()])
+        .await
+        .map_err(crate::db::http_error)?;
+    Ok(if expired.is_some() {
+        link_expired()
+    } else {
+        link_not_found()
+    })
 }
 
 fn link_share_from_row(row: &tokio_postgres::Row) -> LinkShareSnapshot {
@@ -1302,6 +1351,10 @@ fn link_not_found() -> HttpResponse {
     no_store(HttpResponse::NotFound()).body("share link not found")
 }
 
+fn link_expired() -> HttpResponse {
+    no_store(HttpResponse::Gone()).body("share link has expired")
+}
+
 fn link_item_not_found() -> HttpResponse {
     no_store(HttpResponse::NotFound()).body("shared item not found")
 }
@@ -1545,6 +1598,8 @@ mod tests {
             (LINK_CHILDREN_QUERY, "link children"),
             (OWNED_SHARE_LINKS_QUERY, "owned share links"),
             (UPDATE_SHARE_LINK_QUERY, "update share link"),
+            (OWNED_LINK_EXPIRED_QUERY, "owned expired link"),
+            (EXPIRED_LINK_QUERY, "expired link"),
             (REVOKE_SHARE_LINK_QUERY, "revoke share link"),
         ] {
             client

@@ -3,6 +3,7 @@ import "server-only";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 
+import { needsFirstPassword } from "@/features/auth/first-password";
 import { getSessionBootstrapState } from "@/lib/api";
 
 export const getDashboardSession = cache(async () => {
@@ -12,7 +13,8 @@ export const getDashboardSession = cache(async () => {
     redirect("/login?error=backend");
   }
 
-  if (session.status === "unauthorized") {
+  // The sign-in page is where a temporary password is replaced.
+  if (session.status === "unauthorized" || needsFirstPassword(session.user)) {
     redirect("/login");
   }
 

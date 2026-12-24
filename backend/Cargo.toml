@@ -26,10 +26,14 @@ futures-util = "0.3.34"
 getrandom = "0.4.3"
 hmac = "0.13.0"
 log = "0.4"
+# The versions and the crypto provider the S3 client already brings.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tokio-postgres = { version = "0.7.19", features = ["with-time-0_3"] }
 time = { version = "0.3.55", features = ["parsing"] }

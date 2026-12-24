@@ -229,7 +229,7 @@ export function createSharingTools(
       name: "update_share_link",
       title: "Change share link",
       description:
-        "Change who a share link works for or when it expires. Name the item (path or id) and the link (share_id). Settings you leave out stay as they are.",
+        "Change who a share link works for or when it expires. Name the item (path or id) and the link (share_id). Settings you leave out stay as they are. A link that has expired cannot be extended; create a new one.",
       inputSchema: {
         type: "object",
         properties: {

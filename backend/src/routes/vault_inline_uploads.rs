@@ -30,7 +30,7 @@ use super::{
 };
 use crate::auth::{SessionPrincipal, require_header_csrf, require_principal};
 use crate::e2ee::sha256;
-use crate::state::{AppState, LoadShedError};
+use crate::state::AppState;
 use crate::storage::ObjectMetadata;
 use crate::vault_wire::{self, InlineUpload, MAX_INLINE_UPLOAD_BYTES};
 
@@ -86,11 +86,8 @@ pub async fn publish_inline_uploads(
     state.storage.warm_connection();
     let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
-    let mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let bytes = read_publication_body(&request, body, INLINE_BATCH_BODY_LIMIT).await?;
+    let mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let verifying_identities = identities.clone();
     let candidates = run_publication_decode(&state, &user.id, move || {
         let batch = vault_wire::decode_inline_upload_batch(bytes)
@@ -561,6 +558,7 @@ fn item_failure(failure: actix_web::Error) -> (u16, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::LoadShedError;
 
     #[test]
     fn item_failures_keep_client_detail_and_hide_server_detail() {
@@ -649,17 +647,18 @@ mod tests {
             .unwrap();
         assert!(round.contains("buffer_unordered(concurrency)"));
         assert_eq!(round.matches("publish_inline_batch(").count(), 1);
-        // Authentication and admission precede the body, CPU work stays off
-        // the Actix workers, and each publication revalidates the session.
+        // Authentication precedes the body and the body precedes admission,
+        // CPU work stays off the Actix workers, and each publication
+        // revalidates the session.
         let handler = production
             .split_once("pub async fn publish_inline_uploads(")
             .and_then(|(_, tail)| tail.split_once("fn inline_candidate("))
             .map(|(handler, _)| handler)
             .unwrap();
         let position = |marker: &str| handler.find(marker).expect(marker);
-        assert!(position("require_header_csrf") < position("upload_control_limiter"));
-        assert!(position("upload_control_limiter") < position("read_publication_body"));
-        assert!(position("read_publication_body") < position("run_publication_decode"));
+        assert!(position("require_header_csrf") < position("read_publication_body"));
+        assert!(position("read_publication_body") < position("acquire_upload_control"));
+        assert!(position("acquire_upload_control") < position("run_publication_decode"));
         // A client that disconnects must not strand staged uploads in the
         // owner's pending slots: the batch finishes on its own task.
         assert!(position("run_publication_decode") < position("rt::spawn"));

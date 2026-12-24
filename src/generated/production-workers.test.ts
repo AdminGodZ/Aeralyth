@@ -16,7 +16,6 @@ import type {
 } from "@/features/vault/vault-messages";
 import {
   FOLDER_ZIP_WORKER_URL,
-  UPLOAD_CHECKSUM_WORKER_URL,
   VAULT_WORKER_URL,
 } from "@/generated/worker-assets";
 import { ZIP_WASM_URL } from "@/generated/zip-assets";
@@ -81,32 +80,6 @@ function base64Url(bytes: Uint8Array) {
 }
 
 describe("the exact production worker bundles", () => {
-  it("hashes empty, known, and multichunk inputs with the emitted checksum worker", async () => {
-    const worker = await emittedWorker(UPLOAD_CHECKSUM_WORKER_URL);
-    try {
-      const inputs = [
-        new Uint8Array(),
-        new TextEncoder().encode("abc"),
-        new Uint8Array(5 * 1024 * 1024 + 7).fill(0xa5),
-      ];
-      for (const [id, input] of inputs.entries()) {
-        const result = nextMessage<{
-          id: number;
-          type: string;
-          checksumSha256?: string;
-        }>(worker, (value) => value.id === id);
-        worker.postMessage({ id, type: "hash", blob: new Blob([input]) });
-        expect(await result).toEqual({
-          id,
-          type: "complete",
-          checksumSha256: createHash("sha256").update(input).digest("base64"),
-        });
-      }
-    } finally {
-      await worker.terminate();
-    }
-  });
-
   it("creates and reads a ZIP using the emitted worker and its real WASM fallback", async () => {
     const worker = await emittedWorker(FOLDER_ZIP_WORKER_URL, true);
     const requestedAssets: string[] = [];

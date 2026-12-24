@@ -200,7 +200,9 @@ export function previewKindOf(
   const lower = name.toLowerCase();
   const dot = lower.lastIndexOf(".");
   const extension = dot > 0 ? lower.slice(dot + 1) : "";
-  if (extension in EXTENSION_KINDS) return EXTENSION_KINDS[extension];
+  if (Object.hasOwn(EXTENSION_KINDS, extension)) {
+    return EXTENSION_KINDS[extension];
+  }
   if (TEXT_EXTENSIONS.has(extension) || TEXT_NAMES.has(lower)) return "text";
   return null;
 }

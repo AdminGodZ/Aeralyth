@@ -202,6 +202,45 @@ describe("removing a person", () => {
     expect(api.publishVaultEpochRotation).toHaveBeenCalledOnce();
   });
 
+  it("ends every share of the item that has the person", async () => {
+    client.rotateShareMaterial.mockResolvedValue({});
+    const second = { ...share, shareId: "shr_two" };
+    const without = {
+      ...share,
+      shareId: "shr_three",
+      recipients: [{ userId: "usr_other", username: "other" }],
+    };
+    api.getOwnedVaultShares.mockResolvedValue({
+      shares: [share, without, second],
+      hasMore: false,
+    });
+    api.beginVaultEpochRotation.mockResolvedValue({
+      pendingEpoch: 2,
+      nodes: [],
+      retainedRecipients: [other],
+    });
+    const remove = () =>
+      sharing.unshare(
+        connection,
+        { path: "/Docs" },
+        { username: "friend", progress: () => undefined },
+      );
+    await expect(remove()).resolves.toMatchObject({ recipient: "friend" });
+    expect(
+      api.publishVaultEpochRotation.mock.calls.map((call) => call[1]),
+    ).toEqual(["shr_one", "shr_two"]);
+
+    // One that fails is never passed over in silence.
+    api.beginVaultEpochRotation
+      .mockResolvedValueOnce({
+        pendingEpoch: 2,
+        nodes: [],
+        retainedRecipients: [other],
+      })
+      .mockRejectedValueOnce(new Error("The server is busy."));
+    expect(await messageOf(remove())).toContain("The server is busy.");
+  });
+
   it("gives the new key to no one the server adds", async () => {
     for (const added of [
       { ...other, userId: "usr_friend" },

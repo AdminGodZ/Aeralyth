@@ -1,4 +1,17 @@
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LocalAccess } from "@/mcp/local-access";
 
 import { printable, printableName } from "@/mcp/printable";
 import { AeralythSession } from "@/mcp/session";
@@ -538,6 +551,125 @@ describe("tools", () => {
     expect(listings()).toBe(1);
     await call("read_file", { id: "theirs" });
     expect(listings()).toBe(1);
+  });
+
+  describe("local files", () => {
+    let folder: string;
+    beforeEach(async () => {
+      folder = await mkdtemp(path.join(tmpdir(), "aeralyth-test-"));
+      server.add("box", "Box", { entryType: "folder" });
+      server.add("dot", ".envrc", { parentId: "box" });
+      server.add("ignore", ".gitignore", { parentId: "box" });
+      server.add("plain", "plain.txt", { parentId: "box" });
+      server.add("hooks", ".hooks", { parentId: "box", entryType: "folder" });
+      server.add("hook", "run.sh", { parentId: "hooks" });
+    });
+    afterEach(async () => {
+      await rm(folder, { recursive: true, force: true });
+    });
+
+    const files = async (name: string) =>
+      (await readdir(path.join(folder, name), { recursive: true })).sort();
+
+    it("saves hidden names only where the caller lists them", async () => {
+      const output = await call("download_file", {
+        path: "/Box",
+        destination: path.join(folder, "all"),
+      });
+      expect(await files("all")).toEqual([
+        "_.envrc",
+        "_.gitignore",
+        "_.hooks",
+        path.join("_.hooks", "run.sh"),
+        "plain.txt",
+      ]);
+      expect(output).toMatch(
+        /^Saved 4 file\(s\).* 3 item\(s\) got another name.*\.envrc as _\.envrc/u,
+      );
+
+      await call("download_file", {
+        path: "/Box",
+        destination: path.join(folder, "kept"),
+        keep_names: [".gitignore"],
+      });
+      expect(await files("kept")).toContain(".gitignore");
+      expect(await files("kept")).toContain("_.envrc");
+
+      await call("download_file", {
+        path: "/Box/.envrc",
+        destination: folder,
+      });
+      expect(await files("")).toContain("_.envrc");
+      // A destination that names the file is the caller's own choice.
+      await call("download_file", {
+        path: "/Box/.envrc",
+        destination: path.join(folder, ".chosen"),
+      });
+      expect(await files("")).toContain(".chosen");
+    });
+
+    it("uploads keys and sign-in data only after a confirmation", async () => {
+      await writeFile(path.join(folder, ".mcp.json"), "{}");
+      const source = path.join(folder, ".mcp.json");
+      expect(await call("upload", { source })).toMatch(
+        /^Error: Nothing was uploaded: 1 file\(s\) look like/u,
+      );
+      expect(server.requests).toEqual([]);
+      // Goes on to the vault, which this test does not have.
+      expect(
+        await call("upload", { source, include_private_files: true }),
+      ).not.toContain("Nothing was uploaded");
+      expect(server.requests).not.toEqual([]);
+    });
+
+    it("stays inside the configured folders", async () => {
+      const inside = path.join(folder, "inside");
+      const outside = path.join(folder, "outside");
+      await mkdir(inside);
+      await mkdir(outside);
+      await writeFile(path.join(outside, "a.txt"), "x");
+      await symlink(outside, path.join(inside, "Box"));
+      tools = createTools(session, {
+        localAccess: new LocalAccess({ folders: [inside] }),
+      });
+      stdio = new StdioMcpServer({
+        name: "test",
+        title: "Test",
+        version: "1",
+        tools,
+        write: (line) => lines.push(JSON.parse(line)),
+        log: () => undefined,
+      });
+      const refused = /^Error: .*outside the folders this server may use/u;
+      expect(
+        await call("upload", { source: path.join(outside, "a.txt") }),
+      ).toMatch(refused);
+      expect(
+        await call("upload", { source: path.join(inside, "Box", "a.txt") }),
+      ).toMatch(refused);
+      expect(
+        await call("update_profile", {
+          profile_image: path.join(outside, "a.txt"),
+        }),
+      ).toMatch(refused);
+      expect(server.requests).toEqual([]);
+      for (const args of [
+        { destination: outside },
+        { destination: inside, overwrite: true },
+        { destination: path.join(inside, "Box", "new") },
+      ]) {
+        expect(await call("download_file", { path: "/Box", ...args })).toMatch(
+          refused,
+        );
+      }
+      expect(await files("outside")).toEqual(["a.txt"]);
+      expect(
+        await call("download_file", {
+          path: "/Box",
+          destination: path.join(inside, "new"),
+        }),
+      ).toMatch(/^Saved 4/u);
+    });
   });
 
   describe("delete_permanently", () => {

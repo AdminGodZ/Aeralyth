@@ -15,6 +15,7 @@ import {
 
 import { AeralythLogo } from "@/components/aeralyth-logo";
 import { IntentLink } from "@/components/intent-link";
+import { leaveSession } from "@/features/auth/leave-session";
 import {
   type DashboardSection,
   getDashboardSection,
@@ -246,8 +247,9 @@ export function DashboardSidebar({
             onSubmit={(event) => {
               event.preventDefault();
               const form = event.currentTarget;
-              // Erase the persisted resume key before navigation closes its worker.
-              void vault.lock().finally(() => form.submit());
+              void leaveSession(vault, () => form.submit()).catch(
+                () => undefined,
+              );
             }}
           >
             <input type="hidden" name="csrf_token" value={csrfToken} />

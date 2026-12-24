@@ -1,19 +1,30 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { storageCors } from "../scripts/storage-cors.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
 
+/** The names and patterns of one variable list in the start scripts. */
+function variableList(script: string, name: string) {
+  const list = new RegExp(`^${name}="([^"]*)"`, "mu").exec(script)?.[1];
+  if (!list) throw new Error(`${name} is missing`);
+  const patterns = list.trim().split(/\s+/u);
+  return (variable: string) =>
+    patterns.some((pattern) =>
+      new RegExp(`^${pattern.replaceAll("*", ".*")}$`, "u").test(variable),
+    );
+}
+
 describe("Railway production deployment", () => {
-  it("builds a non-root standalone image with all three runtime processes", () => {
+  it("builds a standalone image with all three runtime processes", () => {
     const dockerfile = read("Dockerfile");
     expect(read("next.config.ts")).toContain('output: "standalone"');
     expect(dockerfile).toContain("/workspace/.next/standalone");
     expect(dockerfile).toContain("/workspace/.next/static");
     expect(dockerfile).toContain("/workspace/public");
     expect(dockerfile).toContain("postgresql-client");
-    expect(dockerfile).toContain("USER aeralyth");
 
     const cacheMounts = dockerfile.match(/--mount=type=cache,[^\s\\]+/g) ?? [];
     expect(cacheMounts).toHaveLength(2);
@@ -43,19 +54,132 @@ describe("Railway production deployment", () => {
 
     const startup = read("scripts/start-production.sh");
     expect(startup).toContain("/app/bin/aeralyth-api");
-    expect(startup).toContain("node /app/frontend/server.js");
+    expect(startup).toContain(
+      'exec_as aeralyth-web "' +
+        "$" +
+        '{frontend_variables}" node /app/frontend/server.js',
+    );
+    expect(startup).toContain(
+      'exec_as aeralyth-api "' + "$" + '{api_variables}" /app/bin/aeralyth-api',
+    );
+    expect(startup).toContain(
+      'exec_as aeralyth-proxy "' + "$" + '{proxy_variables}"',
+    );
     expect(startup).toContain("caddy run");
     expect(startup).toContain("wait -n");
 
-    const apiStart = startup.indexOf("/app/bin/aeralyth-api &");
-    const frontendStart = startup.indexOf("node /app/frontend/server.js &");
+    // The frontend takes longest, so it starts while the database is checked.
+    const frontendStart = startup.indexOf("node /app/frontend/server.js");
+    const preflight = startup.indexOf("production/preflight.sql");
+    const apiStart = startup.indexOf("/app/bin/aeralyth-api");
     const apiReady = startup.indexOf('wait_for_service "API"');
     const frontendReady = startup.indexOf('wait_for_service "frontend"');
     const proxyStart = startup.indexOf("/usr/bin/caddy run");
-    expect(frontendStart).toBeGreaterThan(apiStart);
-    expect(apiReady).toBeGreaterThan(frontendStart);
+    expect(frontendStart).toBeGreaterThan(-1);
+    expect(preflight).toBeGreaterThan(frontendStart);
+    expect(apiStart).toBeGreaterThan(preflight);
+    expect(apiReady).toBeGreaterThan(apiStart);
     expect(frontendReady).toBeGreaterThan(apiReady);
     expect(proxyStart).toBeGreaterThan(frontendReady);
+  });
+
+  it("gives each part a user of its own and only the variables it reads", () => {
+    const dockerfile = read("Dockerfile");
+    expect(dockerfile).toContain(
+      "for user in aeralyth aeralyth-api aeralyth-web aeralyth-proxy; do",
+    );
+    // Files of the image belong to root, so no part can change them.
+    expect(dockerfile).not.toMatch(/--chown|chown /u);
+    const common = read("scripts/production-common.sh");
+    expect(common).toContain("--no-new-privs");
+    expect(common).toContain("--bounding-set=-all");
+
+    const startup = read("scripts/start-production.sh");
+    const shared = variableList(common, "common_variables");
+    const api = variableList(startup, "api_variables");
+    const frontend = variableList(startup, "frontend_variables");
+    const proxy = variableList(startup, "proxy_variables");
+
+    const config = read("backend/src/config.rs").split("#[cfg(test)]")[0];
+    const apiReads = [
+      ...config.matchAll(
+        /"((?:AERALYTH|AWS|RAILWAY)_[A-Z0-9_]+|DATABASE_URL|BUCKET|ENDPOINT|REGION|ACCESS_KEY_ID|SECRET_ACCESS_KEY)"/gu,
+      ),
+    ].map(([, name]) => name);
+    expect(apiReads.length).toBeGreaterThan(40);
+    // The API refuses to start with this one, so it is not passed on.
+    const refused = ["AERALYTH_STORAGE_PATH"];
+    expect(
+      apiReads.filter((name) => !api(name) && !refused.includes(name)),
+    ).toEqual([]);
+
+    const frontendReads = readdirSync(resolve(root, "src"), {
+      recursive: true,
+      encoding: "utf8",
+    })
+      .filter(
+        (path) => /(?<!\.test)\.tsx?$/u.test(path) && !/^mcp\b/u.test(path),
+      )
+      .flatMap((path) => [
+        ...read(`src/${path}`).matchAll(/process\.env\.([A-Z0-9_]+)/gu),
+      ])
+      .map(([, name]) => name);
+    expect(frontendReads).toContain("AERALYTH_API_ORIGIN");
+    expect(frontendReads.filter((name) => !frontend(name))).toEqual([]);
+
+    const proxyReads = [
+      ...read("deployment/Caddyfile").matchAll(
+        /\{(?:\$|env\.)([A-Z][A-Z0-9_]+)/gu,
+      ),
+    ].map(([, name]) => name);
+    expect(proxyReads).toContain("AERALYTH_EDGE_SECRET");
+    expect(proxyReads.filter((name) => !proxy(name))).toEqual([]);
+
+    for (const secret of [
+      "DATABASE_URL",
+      "PGPASSWORD",
+      "AWS_SECRET_ACCESS_KEY",
+      "AERALYTH_SHARE_LINK_SECRET",
+      "AERALYTH_METRICS_TOKEN",
+      "AERALYTH_BOOTSTRAP_ADMIN_PASSWORD",
+    ]) {
+      expect([secret, shared(secret), frontend(secret), proxy(secret)]).toEqual(
+        [secret, false, false, false],
+      );
+    }
+    for (const secret of [
+      "AERALYTH_EDGE_SECRET",
+      "AERALYTH_API_DATABASE_URL",
+      "AERALYTH_BOOTSTRAP_ADMIN_PASSWORD",
+      "PGPASSWORD",
+    ]) {
+      expect([secret, api(secret), frontend(secret)]).toEqual([
+        secret,
+        false,
+        false,
+      ]);
+    }
+  });
+
+  it("keeps the database address out of every argument list", () => {
+    for (const script of [
+      "scripts/start-production.sh",
+      "scripts/migrate-production.sh",
+      "scripts/production-common.sh",
+      "database/migrate-local.sh",
+    ]) {
+      const commands = read(script)
+        .replaceAll(/^\s*#.*$/gmu, "")
+        .replaceAll("\\\n", " ")
+        .split("\n");
+      expect(
+        commands.filter((line) =>
+          /\b(?:psql|node|bash|env)\b.*\$\{?(?:\w*DATABASE_URL|api_url|PGPASSWORD|\w*password)/u.test(
+            line,
+          ),
+        ),
+      ).toEqual([]);
+    }
   });
 
   it("routes API traffic directly to Actix and everything else to Next", () => {
@@ -95,6 +219,7 @@ describe("Railway production deployment", () => {
       "trusted_proxies static {$AERALYTH_TRUSTED_PROXY_RANGES:100.64.0.0/10}",
     );
     expect(globalOptions).toContain("client_ip_headers X-Forwarded-For");
+    expect(globalOptions).toContain("trusted_proxies_strict");
     expect(globalOptions).not.toContain("0.0.0.0/0");
     const apiProxy = caddyfile
       .split("reverse_proxy 127.0.0.1:{$AERALYTH_API_PORT:8081} {")[1]
@@ -183,11 +308,61 @@ describe("Railway production deployment", () => {
       "not client_ip {$AERALYTH_ALLOWED_EDGE_RANGES:0.0.0.0/0 ::/0}",
     );
     // Railway probes health from inside its own network.
-    expect(lock).toContain("not path /health /health/*");
+    const health =
+      "not vars {http.request.uri} /health /health/live /health/ready";
+    expect(lock).toContain(health);
+    // Set only where the edge network adds the header.
+    const secret = caddyfile
+      .split("@withoutEdgeSecret {")[1]
+      ?.split("\n\t}")[0];
+    expect(secret).toContain('{env.AERALYTH_EDGE_SECRET} != ""');
+    expect(secret).toContain(health);
+    expect(caddyfile).toContain("rewrite @withoutEdgeSecret /forbidden-origin");
+    expect(caddyfile).toContain("request_header -X-Aeralyth-Edge-Secret");
     // `respond` alone would sort after every `handle` and never run.
     expect(lock).toContain("rewrite @outsideEdge /forbidden-origin");
     expect(lock).toContain("handle /forbidden-origin {");
     expect(lock).toContain(" 403");
+  });
+
+  it("passes on only addresses that read the same at every step", () => {
+    const pattern =
+      /@ambiguousPath vars_regexp \{http\.request\.uri\} \(\?i\)(\S+)/u.exec(
+        read("deployment/Caddyfile"),
+      )?.[1];
+    const ambiguous = new RegExp(pattern ?? "missing", "iu");
+    for (const address of [
+      "/api%2Fhealth",
+      "/api%5chealth",
+      "/a/../b",
+      "/a/%2e%2E",
+      "/a/.?b",
+      "/..",
+    ]) {
+      expect(address).toMatch(ambiguous);
+    }
+    for (const address of [
+      "/",
+      "/_next/static/chunks/app/share/%5Btoken%5D/page.js",
+      "/login?next=%2Fdashboard%2F..",
+      "/a%252fb",
+      "/a..b/.well-known/c.",
+      "/api/files/fil_1?path=/../",
+    ]) {
+      expect(address).not.toMatch(ambiguous);
+    }
+  });
+
+  it("declares types and origins on every response without repeating them", () => {
+    const caddyfile = read("deployment/Caddyfile");
+    expect(caddyfile).toContain("header ?X-Content-Type-Options nosniff");
+    expect(caddyfile).toContain(
+      "header ?Cross-Origin-Resource-Policy same-origin",
+    );
+    // Next serves the same workers without the proxy, under the same policy.
+    const policy = /Content-Security-Policy "([^"]+)"/u.exec(caddyfile)?.[1];
+    expect(policy).toContain("default-src 'none'");
+    expect(policy).not.toMatch(/https?:|unsafe-inline|'unsafe-eval'|\*/u);
   });
 
   it("serves built scripts and styles compressed ahead of time", () => {
@@ -319,7 +494,17 @@ describe("Railway production deployment", () => {
     expect(workflow).toContain("smoke_port 8081 18080");
     expect(workflow).toMatch(/verify_worker "\$\{vault_worker_path\}"/u);
     expect(workflow).toMatch(/verify_worker "\$\{zip_worker_path\}"/u);
-    expect(workflow).toMatch(/verify_worker "\$\{checksum_worker_path\}"/u);
+    expect(workflow).toContain(
+      "node scripts/test-edge-http.mjs http://127.0.0.1:18081",
+    );
+    expect(workflow).toContain(
+      "bash scripts/test-image-isolation.sh aeralyth-production-smoke",
+    );
+    // Released worker files are compared with the commit before this one.
+    expect(workflow).toContain("fetch-depth: 2");
+    expect(workflow).toContain(
+      "node scripts/verify-worker-release.mjs --base HEAD^1",
+    );
     expect(workflow).toContain(
       "cache-control: public, max-age=31536000, immutable",
     );
@@ -365,15 +550,61 @@ describe("Railway production deployment", () => {
     );
   });
 
-  it("allows direct S3 requests only from the production frontend", () => {
-    const cors = JSON.parse(
-      read("deployment/railway-s3-cors.production.json"),
-    ) as {
-      CORSRules: Array<{ AllowedOrigins: string[] }>;
-    };
-    expect(cors.CORSRules).toHaveLength(1);
-    expect(cors.CORSRules[0]?.AllowedOrigins).toEqual([
-      "https://cloud.admingod.ch",
-    ]);
+  it("names every image and action by its content", () => {
+    const workflows = [
+      ".github/workflows/performance.yml",
+      ".github/workflows/dependency-audit.yml",
+      ".github/actions/ci-services/action.yml",
+    ].map(read);
+    const actions = workflows.flatMap((workflow) =>
+      [...workflow.matchAll(/uses: (?!\.\/)(.+)/gu)].map(
+        ([, action]) => action,
+      ),
+    );
+    expect(actions.length).toBeGreaterThan(20);
+    for (const action of actions) {
+      expect(action).toMatch(/^[\w./-]+@[0-9a-f]{40} # \S+$/u);
+    }
+
+    const images = ["Dockerfile", ".github/fixtures/minio.Dockerfile"].flatMap(
+      (path) =>
+        [...read(path).matchAll(/^(?:FROM|# syntax=)\s*(\S+)/gmu)].map(
+          ([, image]) => image,
+        ),
+    );
+    for (const path of [
+      "docker-compose.yml",
+      "database/tests/audit-compose.yml",
+    ]) {
+      images.push(
+        ...[...read(path).matchAll(/^\s+image: (\S+)/gmu)].map(
+          ([, image]) => image,
+        ),
+      );
+    }
+    expect(images).toHaveLength(10);
+    for (const image of images) {
+      expect(image).toMatch(/^[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}$/u);
+    }
+  });
+
+  it("publishes development databases on this machine only", () => {
+    for (const path of [
+      "docker-compose.yml",
+      "database/tests/audit-compose.yml",
+    ]) {
+      const ports = read(path).match(/"[\d.:]+:\d+"/gu) ?? [];
+      expect(ports).toHaveLength(1);
+      expect(ports[0]).toMatch(/^"127\.0\.0\.1:/u);
+    }
+  });
+
+  it("allows direct S3 requests only from the site it is given", () => {
+    const { CORSRules } = storageCors("https://cloud.example.com/login?next=/");
+    expect(CORSRules).toHaveLength(1);
+    expect(CORSRules[0]?.AllowedOrigins).toEqual(["https://cloud.example.com"]);
+    expect(CORSRules[0]?.AllowedMethods).toEqual(["GET", "HEAD", "PUT"]);
+    expect(() => storageCors("*")).toThrow();
+    expect(() => storageCors("cloud.example.com")).toThrow();
   });
 });

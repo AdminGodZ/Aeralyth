@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   FOLDER_ZIP_WORKER_URL,
-  UPLOAD_CHECKSUM_WORKER_URL,
   VAULT_WORKER_URL,
 } from "@/generated/worker-assets";
 import { ZIP_CODEC_WORKER_URL, ZIP_WASM_URL } from "@/generated/zip-assets";
@@ -25,7 +24,6 @@ describe("worker asset fingerprints", () => {
   it.each([
     ["vault", VAULT_WORKER_URL],
     ["folder-zip", FOLDER_ZIP_WORKER_URL],
-    ["upload-checksum", UPLOAD_CHECKSUM_WORKER_URL],
     ["zip-codec", ZIP_CODEC_WORKER_URL],
   ])("matches the emitted content hash for %s", async (name, url) => {
     expect(url).toMatch(
@@ -75,7 +73,6 @@ describe("worker asset fingerprints", () => {
         [
           VAULT_WORKER_URL,
           FOLDER_ZIP_WORKER_URL,
-          UPLOAD_CHECKSUM_WORKER_URL,
           ZIP_CODEC_WORKER_URL,
           ZIP_WASM_URL,
         ].map((url) => url.slice("/workers/".length)),
@@ -96,17 +93,10 @@ describe("worker asset fingerprints", () => {
       resolve(root, "src/features/archive/browser-archive.ts"),
       "utf8",
     );
-    const uploadChecksumClient = readFileSync(
-      resolve(root, "src/features/dashboard/upload-checksum-client.ts"),
-      "utf8",
-    );
 
     expect(vaultClient).toContain("new Worker(VAULT_WORKER_URL");
     expect(uploadPanel).toContain("new Worker(FOLDER_ZIP_WORKER_URL");
     expect(browserArchive).toContain("new Worker(FOLDER_ZIP_WORKER_URL");
-    expect(uploadChecksumClient).toContain(
-      "new Worker(UPLOAD_CHECKSUM_WORKER_URL",
-    );
     const allSource = sourceFiles(resolve(root, "src"))
       .map((path) => readFileSync(path, "utf8"))
       .join("\n");

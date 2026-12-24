@@ -7,6 +7,8 @@ const nextConfig: NextConfig = {
   devIndicators: false,
   poweredByHeader: false,
   output: "standalone",
+  // Every picture is served as it is. This also turns off the resizing address.
+  images: { unoptimized: true },
   experimental: {
     // Run PostCSS without the socket-based child-process pool.
     turbopackPluginRuntimeStrategy: "workerThreads",
@@ -43,6 +45,16 @@ const nextConfig: NextConfig = {
             value: "public, max-age=31536000, immutable",
           },
         ],
+      },
+    ];
+  },
+  async redirects() {
+    return [
+      {
+        // Invitations sent before the token moved behind the `#`.
+        source: "/invite/:token([A-Za-z0-9_-]+)",
+        destination: "/invite#:token",
+        permanent: false,
       },
     ];
   },

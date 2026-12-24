@@ -9,10 +9,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use crate::db::{query_dedicated_cached, query_one_dedicated_cached};
+use crate::db_tls::{DatabaseAddress, DatabaseTls};
 use crate::observability::Metrics;
 use crate::routes::events::ReplayCache;
 use deadpool_postgres::ClientWrapper;
-use tokio_postgres::{AsyncMessage, NoTls};
+use tokio_postgres::AsyncMessage;
 
 const MAX_CONNECTIONS: usize = 2048;
 const MAX_CONNECTIONS_PER_USER: usize = 16;
@@ -251,12 +252,12 @@ async fn authorize_sessions(
             continue;
         }
         if connected.is_none() {
-            let Ok(mut config) = database_url.parse::<tokio_postgres::Config>() else {
+            let Ok(mut address) = DatabaseAddress::parse(&database_url) else {
                 return;
             };
-            config.connect_timeout(AUTHORIZATION_TIMEOUT);
-            config.options("-c statement_timeout=1000");
-            match tokio::time::timeout(AUTHORIZATION_TIMEOUT, config.connect(NoTls)).await {
+            address.config.connect_timeout(AUTHORIZATION_TIMEOUT);
+            address.config.options("-c statement_timeout=1000");
+            match tokio::time::timeout(AUTHORIZATION_TIMEOUT, address.connect()).await {
                 Ok(Ok((client, connection))) => {
                     connected = Some(ClientWrapper::new(
                         client,
@@ -333,19 +334,18 @@ impl Drop for ConnectionTask {
 /// Collection maintenance has independent connections, so it never blocks
 /// event dispatch or auth checks. `None` means shut down.
 async fn connect_maintenance(
-    database_url: &str,
+    address: &mut DatabaseAddress,
     application_name: &str,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Option<Result<ClientWrapper, tokio_postgres::Error>> {
-    let mut config = database_url.parse::<tokio_postgres::Config>().ok()?;
-    config.application_name(application_name);
-    config.connect_timeout(Duration::from_secs(5));
-    config.options(
+    address.config.application_name(application_name);
+    address.config.connect_timeout(Duration::from_secs(5));
+    address.config.options(
         "-c statement_timeout=10000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=15000",
     );
     let connection = tokio::select! {
         _ = shutdown.changed() => return None,
-        connection = config.connect(NoTls) => connection,
+        connection = address.connect() => connection,
     };
     Some(connection.map(|(client, connection)| {
         ClientWrapper::new(
@@ -361,6 +361,9 @@ async fn connect_maintenance(
 
 /// Folder timestamp propagation, in bounded passes.
 async fn maintain_collections(database_url: String, mut shutdown: watch::Receiver<bool>) {
+    let Ok(mut address) = DatabaseAddress::parse(&database_url) else {
+        return;
+    };
     let mut connected: Option<ClientWrapper> = None;
     let mut backoff = Duration::from_secs(1);
     let mut delay = Duration::ZERO;
@@ -374,7 +377,7 @@ async fn maintain_collections(database_url: String, mut shutdown: watch::Receive
         }
         if connected.is_none() {
             match connect_maintenance(
-                &database_url,
+                &mut address,
                 "aeralyth-collection-maintenance",
                 &mut shutdown,
             )
@@ -393,6 +396,7 @@ async fn maintain_collections(database_url: String, mut shutdown: watch::Receive
         let client = connected.as_ref().expect("connected");
         match collection_batch(
             client,
+            &address.tls,
             &mut shutdown,
             "SELECT collection_changes_dispatch()",
             &[],
@@ -421,13 +425,14 @@ async fn maintain_collections(database_url: String, mut shutdown: watch::Receive
 
 async fn collection_batch(
     client: &ClientWrapper,
+    tls: &DatabaseTls,
     shutdown: &mut watch::Receiver<bool>,
     query: &str,
     params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
 ) -> Result<Option<tokio_postgres::Row>, tokio_postgres::Error> {
     tokio::select! {
         _ = shutdown.changed() => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), client.cancel_token().cancel_query(NoTls)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), client.cancel_token().cancel_query(tls.clone())).await;
             Ok(None)
         }
         result = query_one_dedicated_cached(client, query, params) => result.map(Some),
@@ -440,10 +445,12 @@ async fn listen(
     mut shutdown: watch::Receiver<bool>,
     metrics: &Metrics,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut config: tokio_postgres::Config = database_url.parse()?;
-    config.connect_timeout(Duration::from_secs(5));
-    config.options("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=15000");
-    let (client, connection) = config.connect(NoTls).await?;
+    let mut address = DatabaseAddress::parse(database_url)?;
+    address.config.connect_timeout(Duration::from_secs(5));
+    address
+        .config
+        .options("-c statement_timeout=10000 -c idle_in_transaction_session_timeout=15000");
+    let (client, connection) = address.connect().await?;
     let (pending, mut pending_wake) = watch::channel(0_u64);
     let listener_hub = hub.clone();
     let connection = tokio::spawn(async move {
@@ -572,6 +579,7 @@ async fn wait_for_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_postgres::NoTls;
 
     #[tokio::test]
     async fn slow_collection_work_does_not_block_dispatch_and_cancels_on_shutdown() {
@@ -579,7 +587,8 @@ mod tests {
             return;
         }
         let url = std::env::var("DATABASE_URL").unwrap();
-        let (collection, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        let address = DatabaseAddress::parse(&url).unwrap();
+        let (collection, connection) = address.connect().await.unwrap();
         let collection = ClientWrapper::new(
             collection,
             tokio::spawn(async move {
@@ -599,6 +608,7 @@ mod tests {
         let slow = tokio::spawn(async move {
             let result = collection_batch(
                 &collection,
+                &address.tls,
                 &mut shutdown,
                 "SELECT 1::integer FROM pg_sleep(30)",
                 &[],

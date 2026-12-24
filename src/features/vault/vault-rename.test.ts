@@ -153,6 +153,27 @@ describe("renameVaultNode", () => {
     expect(api.publishVaultRecord).toHaveBeenCalledTimes(2);
   });
 
+  it("reads the item again when the worker has seen a newer record", async () => {
+    const outdated = new VaultWorkerError("older", "OUTDATED_RECORD");
+    api.getVaultDownloadPlan.mockResolvedValue(plan("fresh"));
+    api.publishVaultRecord.mockResolvedValue(published());
+    client.renameNode
+      .mockRejectedValueOnce(outdated)
+      .mockResolvedValueOnce(renamed());
+    const warm = Promise.resolve(plan("warm") as never);
+
+    await renameVaultNode(dependencies, "fil_node", "a", undefined, warm);
+    expect(client.renameNode.mock.calls.map(([input]) => input.plan)).toEqual([
+      plan("warm"),
+      plan("fresh"),
+    ]);
+
+    client.renameNode.mockRejectedValue(outdated);
+    await expect(renameVaultNode(dependencies, "fil_node", "a")).rejects.toBe(
+      outdated,
+    );
+  });
+
   it("opens a locked parent folder and retries", async () => {
     api.getVaultDownloadPlan.mockResolvedValue(plan("head"));
     api.publishVaultRecord.mockResolvedValue(published());

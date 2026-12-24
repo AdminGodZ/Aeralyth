@@ -19,6 +19,7 @@ use crate::auth::{
 };
 use crate::collection_timestamps::ancestor_collections_touch;
 use crate::config::E2eeMode;
+use crate::credentials::{NewCredential, PasswordProof};
 use crate::db::{execute_cached, query_cached, query_one_cached, query_opt_cached};
 use crate::e2ee::{
     ARGON2ID_ALGORITHM, ARGON2ID_MEMORY_BYTES, ARGON2ID_OPERATIONS, ARGON2ID_OUTPUT_BYTES,
@@ -31,18 +32,20 @@ use crate::e2ee::{
 };
 use crate::passwords::PasswordError;
 use crate::pipeline::{Outcome, Statement, pipeline, pipeline_all, statement};
+use crate::routes::auth::{confirm_password, session_account};
 use crate::routes::pagination::{decode_cursor, encode_cursor, row_limit};
 use crate::routes::tree_walk::{TREE_MUTATION_BATCH_SIZE, TreeWalkScope, walk_subtree};
 use crate::routes::upload_reservations::{
-    reservation_amount, reservation_refusal, reservation_write,
+    reservation_amount, reservation_refusal, reservation_write, usage_lock, waits_for_deletion,
 };
 use crate::state::{AppState, LoadShedError, VaultValidationError};
-use crate::storage::{ObjectMetadata, UploadedPart};
+use crate::storage::{ObjectMetadata, UploadedPart, stored_object_key};
 use crate::timestamps;
 use crate::vault_wire::{
     self, CreateSharePublication, NodePublication, OwnerEpochKey, PublishEpochPublication,
     ShareDirectoryPublication, SignedEnvelope,
 };
+use crate::visitors::too_many_requests;
 
 const MAX_IDENTITY_PRIVATE_CIPHERTEXT: usize = 8_192;
 const VAULT_SHARE_PAGE_SIZE: usize = 100;
@@ -455,9 +458,10 @@ pub(crate) struct VaultSetupRequest {
     identity: IdentitySetupRequest,
     account_state_record_id: Option<String>,
     encrypted_account_state: Option<String>,
-    /// Proof of the account password: the one-password credential, or the raw
-    /// password of an account that has not been enrolled yet.
+    /// Proof of the account password: a derived credential, or the raw password
+    /// of an account that has not been enrolled yet.
     current_credential: Option<String>,
+    current_password_credential: Option<String>,
     legacy_password: Option<String>,
 }
 
@@ -486,9 +490,11 @@ pub(crate) struct VaultPasswordRewrapRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OnePasswordChangeRequest {
-    current_credential: String,
+    current_credential: Option<String>,
+    current_password_credential: Option<String>,
     new_credential: String,
     new_salt: String,
+    new_auth_version: Option<i16>,
     vault: Option<VaultPasswordRewrapRequest>,
 }
 
@@ -1230,7 +1236,7 @@ pub async fn claim_migration(
     let stale_upload = query_opt_cached(
         &transaction,
         "
-                SELECT id, object_key, multipart_upload_id
+                SELECT id
                 FROM vault_uploads
                 WHERE owner_id = $1 AND node_id = $2
                   AND status IN ('initializing', 'pending', 'completing', 'aborting')
@@ -1243,38 +1249,13 @@ pub async fn claim_migration(
     .map_err(error::ErrorInternalServerError)?;
     if let Some(stale_upload) = stale_upload {
         let upload_id: String = stale_upload.get("id");
-        let object_key: Option<String> = stale_upload.get("object_key");
-        let multipart_upload_id: Option<String> = stale_upload.get("multipart_upload_id");
-        if let Some(object_key) = object_key {
-            execute_cached(
-                &transaction,
-                "
-                        INSERT INTO storage_deletion_jobs (object_key, multipart_upload_id)
-                        VALUES ($1, $2)
-                        ON CONFLICT (object_key) DO UPDATE
-                        SET multipart_upload_id = EXCLUDED.multipart_upload_id,
-                            available_at = now(), locked_until = NULL
-                    ",
-                &[&object_key, &multipart_upload_id],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-            execute_cached(
-                &transaction,
-                "UPDATE vault_uploads SET status = 'aborting', expires_at = now() WHERE id = $1",
-                &[&upload_id],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-        } else {
-            execute_cached(
-                &transaction,
-                "UPDATE vault_uploads SET status = 'aborted' WHERE id = $1",
-                &[&upload_id],
-            )
-            .await
-            .map_err(error::ErrorInternalServerError)?;
-        }
+        execute_cached(
+            &transaction,
+            ABORT_VAULT_UPLOADS_QUERY,
+            &[&[upload_id].as_slice(), &user.id],
+        )
+        .await
+        .map_err(error::ErrorInternalServerError)?;
         transaction
             .commit()
             .await
@@ -1291,7 +1272,7 @@ pub async fn claim_migration(
     .map_err(error::ErrorInternalServerError)?;
     let entry_type: String = candidate.get("entry_type");
     let legacy_object_key =
-        (entry_type == "file").then(|| candidate.get::<_, String>("storage_name"));
+        (entry_type == "file").then(|| stored_object_key(&user.id, candidate.get("storage_name")));
     // Match publication/file mutation lock order: file revision shard, then progress counter.
     execute_cached(&transaction, "UPDATE files SET e2ee_state = 'staged', updated_at = now() WHERE id = $1 AND owner_id = $2",
             &[&node_id, &user.id],
@@ -1353,10 +1334,6 @@ pub async fn setup(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let material = parse_account_material(
         &state,
         &user.id,
@@ -1365,7 +1342,8 @@ pub async fn setup(
         |body: VaultSetupRequest| validate_setup_material(&body),
     )
     .await?;
-    require_account_password(&state, &user, &material).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
+    let password_hash = require_account_password(&state, &request, &user, &material).await?;
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
@@ -1373,6 +1351,22 @@ pub async fn setup(
         .await
         .map_err(error::ErrorInternalServerError)?;
     lock_account_for_mutation(&transaction, &user).await?;
+    // The vault is encrypted with the password that was just checked, so that
+    // one still has to be the account's.
+    let password_is_current = query_opt_cached(
+        &transaction,
+        "
+                SELECT 1
+                FROM users
+                WHERE id = $1 AND password_hash = $2 AND NOT password_change_required
+            ",
+        &[&user.id, &password_hash],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    if password_is_current.is_none() {
+        return Ok(HttpResponse::Conflict().body("the password was changed; sign in again"));
+    }
     let inserted = execute_cached(
         &transaction,
         "
@@ -1457,47 +1451,27 @@ pub async fn setup(
 /// The first vault decides who can ever read the account's files, and nothing
 /// replaces it afterwards. A session alone must not be enough to create it:
 /// whoever holds a stolen cookie would lock the owner out with their own keys.
+///
+/// Returns the stored hash the password was right for.
 async fn require_account_password(
     state: &AppState,
+    request: &HttpRequest,
     user: &SessionPrincipal,
     material: &SetupMaterial,
-) -> Result<()> {
-    let account = state
-        .db
-        .query_opt(
-            "
-                SELECT password_hash, COALESCE(auth_version, 0::smallint) AS auth_version
-                FROM users
-                WHERE id = $1 AND status = 'active'
-                LIMIT 1
-            ",
-            &[&user.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?
-        .ok_or_else(|| error::ErrorUnauthorized("authentication required"))?;
-    let password_hash: String = account.get("password_hash");
-    let candidate = if account.get::<_, i16>("auth_version") == 1 {
-        material.current_credential.as_deref()
-    } else {
-        material.legacy_password.as_deref()
-    };
-    state.db.release_request_connection().await;
-    let Some(candidate) = candidate else {
+) -> Result<String> {
+    let account = session_account(state, user).await?;
+    if account.password_change_required && !account.vault_configured {
+        return Err(error::ErrorConflict(
+            "choose a new password first; reload the page and sign in again",
+        ));
+    }
+    let Some(candidate) = material.password.for_version(account.auth_version) else {
         return Err(error::ErrorForbidden("sign in again to set up the vault"));
     };
-    let verified = state
-        .passwords
-        .verify_candidate(candidate, Some(&password_hash))
-        .await
-        .map_err(|password_error| match password_error {
-            PasswordError::Busy => error::ErrorTooManyRequests("too many password requests"),
-            _ => error::ErrorServiceUnavailable("password check temporarily unavailable"),
-        })?;
-    if !verified {
+    if !confirm_password(state, request, user, &account, candidate).await? {
         return Err(error::ErrorForbidden("account password is incorrect"));
     }
-    Ok(())
+    Ok(account.password_hash)
 }
 
 pub async fn unlock_material(
@@ -1639,10 +1613,6 @@ pub async fn rewrap(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let material = parse_account_material(
         &state,
         &user.id,
@@ -1651,6 +1621,7 @@ pub async fn rewrap(
         |body: VaultRewrapRequest| validate_rewrap_material(&body),
     )
     .await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let signer = active_identity(&state, &user.id).await?;
     verify_ed25519_signature(
         &material.proof,
@@ -1710,10 +1681,6 @@ pub async fn rewrap_password(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let material = parse_account_material(
         &state,
         &user.id,
@@ -1722,6 +1689,7 @@ pub async fn rewrap_password(
         |body: VaultPasswordRewrapRequest| validate_password_rewrap(&body),
     )
     .await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let signer = active_identity(&state, &user.id).await?;
     verify_ed25519_signature(
         &material.proof,
@@ -1767,10 +1735,6 @@ pub async fn change_one_password(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("account mutation capacity is full"))?;
     let body = parse_account_material(
         &state,
         &user.id,
@@ -1779,51 +1743,29 @@ pub async fn change_one_password(
         validate_one_password_change,
     )
     .await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
 
-    let account = state
-        .db
-        .query_opt(
-            "
-                SELECT users.password_hash, COALESCE(users.auth_version, 0::smallint) AS auth_version,
-                       EXISTS (
-                         SELECT 1 FROM user_vaults WHERE user_id = users.id
-                       ) AS vault_configured
-                FROM users
-                WHERE users.id = $1 AND users.status = 'active'
-                LIMIT 1
-            ",
-            &[&user.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    let Some(account) = account else {
-        return Ok(HttpResponse::Unauthorized().finish());
-    };
-    let current_hash: String = account.get("password_hash");
-    let auth_version: i16 = account.get("auth_version");
-    let vault_configured: bool = account.get("vault_configured");
-    state.db.release_request_connection().await;
-    if auth_version != 1 {
+    let account = session_account(&state, &user).await?;
+    if account.auth_version == 0 {
         return Ok(
             HttpResponse::Conflict().body("account must be migrated before changing password")
         );
     }
-    let current_valid = state
-        .passwords
-        .verify_candidate(&body.current_credential, Some(&current_hash))
-        .await
-        .map_err(map_account_password_error)?;
-    if !current_valid {
+    let Some(current) = body.current.for_version(account.auth_version) else {
+        return Ok(HttpResponse::Conflict()
+            .body("this page is out of date; reload it to change the password"));
+    };
+    if !confirm_password(&state, &request, &user, &account, current).await? {
         return Ok(HttpResponse::BadRequest().body("current password is incorrect"));
     }
-    if vault_configured != body.vault.is_some() {
+    if account.vault_configured != body.vault.is_some() {
         return Ok(HttpResponse::Conflict()
             .body("vault password material must be changed together with the account password"));
     }
 
     let new_hash = state
         .passwords
-        .hash(&body.new_credential)
+        .hash(&body.new.credential)
         .await
         .map_err(map_account_password_error)?;
     crate::auth::revalidate_principal(&state, &request).await?;
@@ -1847,15 +1789,20 @@ pub async fn change_one_password(
         &transaction,
         "
                 UPDATE users
-                SET password_hash = $1, auth_kdf_salt = $2, updated_at = now()
-                WHERE id = $3 AND password_hash = $4
-                  AND auth_version = 1 AND status = 'active'
+                SET password_hash = $1, auth_version = $2,
+                    auth_kdf_salt = COALESCE($3, auth_kdf_salt), password_salt = $4,
+                    password_change_required = FALSE, updated_at = now()
+                WHERE id = $5 AND password_hash = $6
+                  AND auth_version = $7 AND status = 'active'
             ",
         &[
             &new_hash,
-            &body.new_salt.as_slice(),
+            &body.new.version,
+            &body.new.first_salt(),
+            &body.new.second_salt(),
             &user.id,
-            &current_hash,
+            &account.password_hash,
+            &account.auth_version,
         ],
     )
     .await
@@ -1900,11 +1847,7 @@ pub async fn change_one_password(
         .await
         .map_err(error::ErrorInternalServerError)?;
 
-    Ok(HttpResponse::NoContent()
-        .cookie(super::auth::expired_session_cookie(
-            state.config.cookie_secure,
-        ))
-        .finish())
+    Ok(super::auth::signed_out(HttpResponse::NoContent(), state.config.cookie_secure).finish())
 }
 
 fn map_account_password_error(password_error: PasswordError) -> actix_web::Error {
@@ -1920,6 +1863,9 @@ pub async fn identity(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
+    if let Err(wait) = state.accounts.look_up(&user.id) {
+        return Ok(too_many_requests(wait));
+    }
     let username = path.into_inner();
     let row = state
         .db
@@ -2051,10 +1997,6 @@ pub async fn init_upload(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     // Staging checks the session again in the transaction that reserves.
     let body = decode_json_body::<VaultUploadInitRequest>(
         &request,
@@ -2062,6 +2004,7 @@ pub async fn init_upload(
         VAULT_CONTROL_JSON_LIMIT,
     )
     .await?;
+    let _upload_permit = state.acquire_upload_control(&request, &user.id).await?;
     require_configured_vault(&user)?;
     if body.entry_type == "file" {
         state.storage.warm_connection();
@@ -2191,7 +2134,7 @@ async fn stage_vault_upload(
 
     let upload_id = format!("vup_{}", random_id()?);
     let object_key = if body.entry_type == "file" {
-        Some(vault_object_key(&user.id, &body.node_id)?)
+        Some(vault_object_key()?)
     } else {
         None
     };
@@ -2358,10 +2301,14 @@ async fn stage_vault_upload(
         .collect::<Vec<_>>();
     if !superseded.is_empty() {
         // This also returns their reservation before the new one is made.
-        execute_cached(
+        pipeline(
             &transaction,
-            ABORT_VAULT_UPLOADS_QUERY,
-            &[&superseded, &user.id],
+            [
+                statement(ABORT_VAULT_UPLOADS_QUERY)
+                    .bind(&superseded)
+                    .bind(&user.id),
+                statement("SAVEPOINT superseded"),
+            ],
         )
         .await
         .map_err(error::ErrorInternalServerError)?;
@@ -2371,9 +2318,11 @@ async fn stage_vault_upload(
         .map_or(0, |node| node.get::<_, i64>("size_bytes"));
     let reservation = reservation_amount(ciphertext_length, replacement_credit)?;
     let quota_bytes = state.config.storage_quota_bytes;
-    let [reserved, _] = pipeline(
+    let upload_lease_seconds = state.storage.upload_lease_seconds();
+    let [_, reserved, _] = pipeline(
         &transaction,
         [
+            usage_lock(&user.id),
             reservation_write(&user.id, reservation, quota_bytes)?,
             statement(
                 "
@@ -2388,7 +2337,8 @@ async fn stage_vault_upload(
                       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                       CASE WHEN $11 = 'multipart' THEN 'initializing' ELSE 'pending' END,
                       $14::text,
-                      CASE WHEN $14::text IS NOT NULL THEN now() + interval '1 hour' END,
+                      CASE WHEN $14::text IS NOT NULL
+                        THEN now() + ($15::bigint * interval '1 second') END,
                       now() + interval '1 hour'
                     )
                 ",
@@ -2406,13 +2356,27 @@ async fn stage_vault_upload(
             .bind(mode)
             .bind(part_size_bytes)
             .bind(reservation.ledger_bytes)
-            .bind(checksum),
+            .bind(checksum)
+            .bind(upload_lease_seconds),
         ],
     )
     .await
     .map_err(upload_insert_error)?;
     if reserved.affected != 1 {
-        return Err(reservation_refusal(&transaction, &user.id, reservation, quota_bytes).await);
+        let refusal = reservation_refusal(&transaction, &user.id, reservation, quota_bytes).await;
+        if !superseded.is_empty() && waits_for_deletion(&refusal) {
+            // The space this upload waits for is that of the ones it replaces,
+            // so they end even though it has to be started again.
+            transaction
+                .batch_execute("ROLLBACK TO SAVEPOINT superseded")
+                .await
+                .map_err(error::ErrorInternalServerError)?;
+            transaction
+                .commit()
+                .await
+                .map_err(error::ErrorInternalServerError)?;
+        }
+        return Err(refusal);
     }
     transaction
         .commit()
@@ -2555,9 +2519,10 @@ async fn stage_vault_upload(
     })
 }
 
-/// A fresh bucket key for one generation of an owner's encrypted file.
-fn vault_object_key(owner_id: &str, node_id: &str) -> Result<String> {
-    Ok(format!("users/{owner_id}/vault/{node_id}/{}", random_id()?))
+/// A fresh bucket key for one generation of an encrypted file. Everyone who
+/// downloads the file sees it, so it says nothing about the file or its owner.
+fn vault_object_key() -> Result<String> {
+    Ok(format!("users/vault/{}", random_id()?))
 }
 
 pub async fn presign_content(
@@ -2568,10 +2533,6 @@ pub async fn presign_content(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let upload = get_upload(&state, &user.id, &path.into_inner())
         .await?
         .ok_or_else(|| error::ErrorNotFound("upload not found"))?;
@@ -2579,6 +2540,7 @@ pub async fn presign_content(
         return Ok(HttpResponse::Conflict().finish());
     }
     let body = parse_json_body::<ChecksumRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state.acquire_upload_control(&request, &user.id).await?;
     let checksum = validate_sha256_checksum(&body.checksum_sha256)?;
     match sign_single_upload_content(&state, &request, &user, &upload, &checksum).await? {
         Some(signed) => Ok(HttpResponse::Ok().json(signed)),
@@ -2643,13 +2605,18 @@ async fn bind_single_upload_checksum(
             "
                 UPDATE vault_uploads
                 SET checksum_sha256 = $1,
-                    write_expires_at = now() + interval '1 hour',
+                    write_expires_at = now() + ($4::bigint * interval '1 second'),
                     expires_at = now() + interval '1 hour'
                 WHERE id = $2 AND owner_id = $3 AND status = 'pending'
                   AND expires_at > now()
                   AND (checksum_sha256 IS NULL OR checksum_sha256 = $1)
             ",
-            &[&checksum, &upload_id, &owner_id],
+            &[
+                &checksum,
+                &upload_id,
+                &owner_id,
+                &state.storage.upload_lease_seconds(),
+            ],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -2684,10 +2651,6 @@ pub async fn presign_part(
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let (upload_id, part_number) = path.into_inner();
     let upload = get_upload(&state, &user.id, &upload_id)
         .await?
@@ -2696,6 +2659,7 @@ pub async fn presign_part(
         return Ok(HttpResponse::Conflict().finish());
     }
     let body = parse_json_body::<ChecksumRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state.acquire_upload_control(&request, &user.id).await?;
     let total = u64::try_from(upload.ciphertext_length)
         .map_err(|_| error::ErrorInternalServerError("ciphertext length is invalid"))?;
     let part_number_u64 = u64::try_from(part_number)
@@ -2756,10 +2720,6 @@ pub async fn presign_parts(
 ) -> Result<HttpResponse> {
     let principal = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&principal.id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let upload_id = path.into_inner();
     // Signing checks the session and the upload once the batch is admitted.
     let body = decode_json_body::<PartChecksumsRequest>(
@@ -2768,6 +2728,9 @@ pub async fn presign_parts(
         VAULT_CONTROL_JSON_LIMIT,
     )
     .await?;
+    let _upload_permit = state
+        .acquire_upload_control(&request, &principal.id)
+        .await?;
     if body.parts.is_empty() || body.parts.len() > MAX_PRESIGN_PARTS {
         return Err(error::ErrorBadRequest(
             "multipart presign batch must contain 1 to 32 parts",
@@ -2902,11 +2865,8 @@ pub async fn publish_upload(
     }
     let identities = identities?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let mut body = parse_node_publication(&state, &user.id, &request, body, true).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let requested_parts = std::mem::take(&mut body.parts);
     let upload_mode = upload.mode.clone();
     let ciphertext_length = upload.ciphertext_length;
@@ -2974,11 +2934,8 @@ pub async fn publish_folders_batch(
     }
     let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let bytes = read_publication_body(&request, body, VAULT_PUBLISH_JSON_LIMIT).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let publication = run_publication_decode(&state, &user.id, move || {
         vault_wire::decode_folder_batch(bytes).map_err(|failure| (400_u16, failure.to_string()))
     })
@@ -3002,11 +2959,8 @@ pub async fn publish_record(
     require_header_csrf(&state, &request).await?;
     let identities = active_signing_identities(&state, &user).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body = parse_node_publication(&state, &user.id, &request, body, false).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let decoded = decode_and_verify_node_record(&state, &user, body, &identities).await?;
     let node_id = path.into_inner();
     if decoded.verified.bootstrap.node_id != node_id {
@@ -3037,7 +2991,7 @@ pub async fn publish_record(
             )
             .bind(&node_id)
             .bind(&user.id),
-            locked_node_head(&node_id),
+            locked_node_head(&node_id, &user.id),
             node_shares(&decoded, &node_id, None, &user.id),
             metadata_usage(&user.id),
         ],
@@ -3832,11 +3786,10 @@ pub async fn publish_share_directory(
     let principal = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&principal.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body = parse_share_directory_publication(&state, &principal.id, &request, body).await?;
+    let _mutation_permit = state
+        .acquire_upload_control(&request, &principal.id)
+        .await?;
     let node_id = path.into_inner();
     validate_node_id(&node_id)?;
     let _recursive_permit = state.acquire_recursive_operation(&principal.id).await?;
@@ -4163,11 +4116,8 @@ pub async fn create_share(
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let mut body = parse_create_share_publication(&state, &user.id, &request, body).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     validate_prefixed_id(&body.share_id, "shr_", "share id")?;
     validate_node_id(&body.root_node_id)?;
     if body.recipient_id == user.id {
@@ -4271,14 +4221,36 @@ pub async fn create_share(
     // time, such as its timestamp, refused the share.
     let transaction = client.transaction().await.map_err(share_write_error)?;
     lock_share_topology(&transaction, &user.id).await?;
-    let root = query_opt_cached(&transaction, "SELECT entry_type FROM visible_files AS files WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted' AND state = 'active' FOR UPDATE",
-            &[&body.root_node_id, &user.id],
-        )
-        .await
-        .map_err(share_write_error)?;
+    let root = query_opt_cached(
+        &transaction,
+        "
+                SELECT entry_type,
+                       EXISTS (
+                         SELECT 1
+                         FROM vault_shares AS shares
+                         INNER JOIN vault_share_recipients AS recipients
+                           ON recipients.share_id = shares.id
+                          AND recipients.recipient_id = $3
+                          AND recipients.status = 'active'
+                         WHERE shares.owner_id = $2 AND shares.root_node_id = $1
+                           AND shares.kind = 'recipient'
+                           AND shares.status IN ('active', 'rotating')
+                       ) AS already_shared
+                FROM visible_files AS files
+                WHERE id = $1 AND owner_id = $2
+                  AND e2ee_state = 'encrypted' AND state = 'active'
+                FOR UPDATE
+            ",
+        &[&body.root_node_id, &user.id, &body.recipient_id],
+    )
+    .await
+    .map_err(share_write_error)?;
     let Some(root) = root else {
         return Ok(HttpResponse::NotFound().body("encrypted share root not found"));
     };
+    if root.get::<_, bool>("already_shared") {
+        return Ok(HttpResponse::Conflict().body("This item is already shared with that person."));
+    }
     let counts_toward_shared = root.get::<_, String>("entry_type") == "file";
     let current_snapshot = subtree_snapshot(&transaction, &body.root_node_id, &user.id).await?;
     if current_snapshot != snapshot {
@@ -4581,13 +4553,10 @@ pub async fn begin_epoch_rotation(
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let body =
         parse_json_body::<BeginEpochRotationRequest>(&request, body, VAULT_CONTROL_JSON_LIMIT)
             .await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     crate::auth::revalidate_principal(&state, &request).await?;
     let share_id = path.into_inner();
@@ -4748,6 +4717,14 @@ pub async fn begin_epoch_rotation(
     )
     .await
     .map_err(share_write_error)?;
+    end_other_shares(
+        &transaction,
+        &user.id,
+        &root_node_id,
+        &share_id,
+        &body.revoked_recipient_id,
+    )
+    .await?;
     let retained_recipients =
         load_epoch_rotation_recipients(&transaction, &share_id, &body.revoked_recipient_id).await?;
     transaction.commit().await.map_err(share_write_error)?;
@@ -4815,6 +4792,62 @@ async fn load_epoch_rotation_recipients(
         .collect())
 }
 
+/// Ends every other share that gives this person the same item. Earlier
+/// releases allowed several of them, and an owner who removes a person means
+/// all of them.
+async fn end_other_shares(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    owner_id: &str,
+    root_node_id: &str,
+    share_id: &str,
+    recipient_id: &str,
+) -> Result<()> {
+    execute_cached(
+        transaction,
+        "
+                WITH ended AS (
+                  UPDATE vault_share_recipients AS recipients
+                  SET status = 'revoked', revoked_at = now()
+                  FROM vault_shares AS shares
+                  WHERE shares.id = recipients.share_id
+                    AND shares.owner_id = $1 AND shares.root_node_id = $2
+                    AND shares.kind = 'recipient' AND shares.id <> $3
+                    AND recipients.recipient_id = $4
+                    AND recipients.status = 'active'
+                  RETURNING recipients.share_id
+                )
+                UPDATE vault_shares AS shares
+                SET status = 'revoked', revoked_at = now(), updated_at = now(),
+                    pending_epoch = NULL, publication_fenced = FALSE,
+                    fence_snapshot_hash = NULL
+                WHERE shares.id IN (SELECT share_id FROM ended)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM vault_share_recipients AS others
+                    WHERE others.share_id = shares.id
+                      AND others.status = 'active'
+                      AND others.recipient_id <> $4
+                  )
+            ",
+        &[&owner_id, &root_node_id, &share_id, &recipient_id],
+    )
+    .await
+    .map_err(share_write_error)?;
+    execute_cached(
+        transaction,
+        "
+                DELETE FROM vault_share_pending_revocations AS pending
+                USING vault_shares AS shares
+                WHERE shares.id = pending.share_id AND shares.status = 'revoked'
+                  AND shares.owner_id = $1 AND shares.root_node_id = $2
+                  AND shares.id <> $3 AND pending.recipient_id = $4
+            ",
+        &[&owner_id, &root_node_id, &share_id, &recipient_id],
+    )
+    .await
+    .map_err(share_write_error)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_epoch_rotation_plan(
     share_id: String,
@@ -4855,11 +4888,8 @@ pub async fn publish_epoch_rotation(
     let user = require_principal(&state, &request).await?;
     require_header_csrf(&state, &request).await?;
     state.db.release_request_connection().await;
-    let _mutation_permit = state
-        .upload_control_limiter
-        .try_acquire(&user.id)
-        .map_err(|()| LoadShedError::too_many_requests("vault mutation capacity is full"))?;
     let mut body = parse_publish_epoch_publication(&state, &user.id, &request, body).await?;
+    let _mutation_permit = state.acquire_upload_control(&request, &user.id).await?;
     let (share_id, pending_epoch) = path.into_inner();
     let requested_snapshot_hash: [u8; 32] = body
         .fence_snapshot_hash
@@ -5028,6 +5058,7 @@ pub async fn publish_epoch_rotation(
     )
     .await
     .map_err(share_write_error)?;
+    end_other_shares(&transaction, &user.id, &root_node_id, &share_id, &revoked).await?;
     execute_cached(
         &transaction,
         "
@@ -6504,14 +6535,17 @@ fn publication_reads<'a>(
         .bind(owner_id),
         statement(
             "
-                SELECT owner_id, parent_id, entry_type, e2ee_state,
+                SELECT parent_id, entry_type, e2ee_state,
                        current_generation_number, current_generation_id,
                        storage_name
-                FROM visible_files AS files WHERE id = $1 FOR NO KEY UPDATE
+                FROM visible_files AS files
+                WHERE id = $1 AND owner_id = $2
+                FOR NO KEY UPDATE
             ",
         )
-        .bind(&upload.node_id),
-        locked_node_head(&upload.node_id),
+        .bind(&upload.node_id)
+        .bind(owner_id),
+        locked_node_head(&upload.node_id, owner_id),
         node_shares(
             decoded,
             &upload.node_id,
@@ -6522,11 +6556,29 @@ fn publication_reads<'a>(
     ]
 }
 
-fn locked_node_head(node_id: &str) -> Statement<'_> {
+fn locked_node_head<'a>(node_id: &'a str, owner_id: &'a str) -> Statement<'a> {
     statement(
-        "SELECT record_version, record_hash FROM vault_node_heads WHERE node_id = $1 FOR UPDATE",
+        "
+            SELECT record_version, record_hash FROM vault_node_heads
+            WHERE node_id = $1 AND owner_id = $2
+            FOR UPDATE
+        ",
     )
     .bind(node_id)
+    .bind(owner_id)
+}
+
+/// A new node can have an id that is already taken.
+fn node_insert_error(failure: tokio_postgres::Error, message: &'static str) -> actix_web::Error {
+    let taken = failure.as_db_error().is_some_and(|failure| {
+        *failure.code() == tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+            && failure.constraint() == Some("files_pkey")
+    });
+    if taken {
+        error::ErrorConflict(message)
+    } else {
+        error::ErrorInternalServerError(failure)
+    }
 }
 
 /// Publishes one staged upload inside a transaction that already holds the
@@ -6551,8 +6603,7 @@ async fn publish_record_in_transaction(
 
     let mut is_migration = false;
     if let Some(existing) = existing {
-        if existing.get::<_, String>("owner_id") != user.id
-            || existing.get::<_, String>("entry_type") != upload.entry_type
+        if existing.get::<_, String>("entry_type") != upload.entry_type
             || existing.get::<_, Option<String>>("parent_id") != upload.parent_id
         {
             return Err(error::ErrorConflict("node identity changed"));
@@ -6666,7 +6717,7 @@ async fn publish_record_in_transaction(
             );
             writes.push(
                 statement("INSERT INTO storage_deletion_jobs (object_key) VALUES ($1) ON CONFLICT (object_key) DO NOTHING")
-                    .bind(old_storage_name),
+                    .bind(stored_object_key(&user.id, &old_storage_name)),
             );
         }
         if is_migration {
@@ -6760,7 +6811,7 @@ async fn publish_record_in_transaction(
     writes.push(metadata_usage(&user.id));
     let written = pipeline_all(transaction, &writes)
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(|failure| node_insert_error(failure, "node identity changed"))?;
     if written[published].affected != 1 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }
@@ -6995,7 +7046,7 @@ async fn publish_folder_batch_transaction(
             signing_identities(&user.id),
             statement(
                 "
-                SELECT files.id, files.owner_id, files.parent_id, files.entry_type,
+                SELECT files.id, files.parent_id, files.entry_type,
                        files.state, files.e2ee_state, files.size_bytes,
                        files.current_generation_number, files.current_generation_id,
                        heads.record_version, heads.record_hash,
@@ -7006,20 +7057,22 @@ async fn publish_folder_batch_transaction(
                        ) AS share_sync_required
                 FROM visible_files AS files
                 LEFT JOIN vault_node_heads AS heads ON heads.node_id = files.id
-                WHERE files.id = ANY($1::text[])
+                WHERE files.id = ANY($1::text[]) AND files.owner_id = $2
                 FOR UPDATE OF files
             ",
             )
-            .bind(&node_ids),
+            .bind(&node_ids)
+            .bind(&user.id),
             statement(
                 "
-                    SELECT id, owner_id, entry_type, state, e2ee_state
+                    SELECT id, entry_type, state, e2ee_state
                     FROM visible_files AS files
-                    WHERE id = ANY($1::text[])
+                    WHERE id = ANY($1::text[]) AND owner_id = $2
                     FOR SHARE
                 ",
             )
-            .bind(&external_parent_ids),
+            .bind(&external_parent_ids)
+            .bind(&user.id),
             metadata_usage(&user.id),
         ],
     )
@@ -7043,8 +7096,7 @@ async fn publish_folder_batch_transaction(
             let row = rows
                 .get(&node_ids[index])
                 .ok_or_else(|| error::ErrorConflict("folder batch identity changed"))?;
-            let matches = row.get::<_, String>("owner_id") == user.id
-                && row.get::<_, Option<String>>("parent_id") == parent_ids[index]
+            let matches = row.get::<_, Option<String>>("parent_id") == parent_ids[index]
                 && row.get::<_, String>("entry_type") == "folder"
                 && row.get::<_, String>("state") == "active"
                 && row.get::<_, Option<String>>("e2ee_state").as_deref() == Some("encrypted")
@@ -7079,8 +7131,7 @@ async fn publish_folder_batch_transaction(
     let parents = parents.rows;
     if parents.len() != external_parent_ids.len()
         || parents.iter().any(|row| {
-            row.get::<_, String>("owner_id") != user.id
-                || row.get::<_, String>("entry_type") != "folder"
+            row.get::<_, String>("entry_type") != "folder"
                 || row.get::<_, String>("state") != "active"
                 || row.get::<_, Option<String>>("e2ee_state").as_deref() != Some("encrypted")
         })
@@ -7220,7 +7271,7 @@ async fn publish_folder_batch_transaction(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(|failure| node_insert_error(failure, "folder batch identity changed"))?;
     confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, Some(&grown))?;
     let share_sync_required = share_states
         .rows
@@ -8541,41 +8592,30 @@ fn validate_rewrap_material(body: &VaultRewrapRequest) -> Result<RewrapMaterial>
 }
 
 struct OnePasswordChangeMaterial {
-    current_credential: String,
-    new_credential: String,
-    new_salt: [u8; 16],
+    current: PasswordProof,
+    new: NewCredential,
     vault: Option<PasswordRewrapMaterial>,
 }
 
 fn validate_one_password_change(
     body: OnePasswordChangeRequest,
 ) -> Result<OnePasswordChangeMaterial> {
-    if body.current_credential.len() != 43
-        || body.new_credential.len() != 43
-        || !super::auth::valid_credential(&body.current_credential)
-        || !super::auth::valid_credential(&body.new_credential)
-    {
-        return Err(error::ErrorBadRequest(
-            "authentication credential is invalid",
-        ));
-    }
-    if body.new_salt.len() != 22 {
-        return Err(error::ErrorBadRequest(
-            "authentication salt has an invalid length",
-        ));
+    let current = PasswordProof::new(
+        None,
+        body.current_credential,
+        body.current_password_credential,
+    )?;
+    if current.is_empty() {
+        return Err(error::ErrorBadRequest("the current password is not proven"));
     }
     Ok(OnePasswordChangeMaterial {
-        new_salt: super::auth::decode_fixed_auth_value::<16>(
-            &body.new_salt,
-            "authentication salt",
-        )?,
+        current,
+        new: NewCredential::new(body.new_credential, &body.new_salt, body.new_auth_version)?,
         vault: body
             .vault
             .as_ref()
             .map(validate_password_rewrap)
             .transpose()?,
-        current_credential: body.current_credential,
-        new_credential: body.new_credential,
     })
 }
 
@@ -8594,8 +8634,7 @@ struct SetupMaterial {
     identity_private_ciphertext: Vec<u8>,
     account_state_record_id: Option<Vec<u8>>,
     encrypted_account_state: Vec<u8>,
-    current_credential: Option<String>,
-    legacy_password: Option<String>,
+    password: PasswordProof,
 }
 
 fn validate_setup_material(body: &VaultSetupRequest) -> Result<SetupMaterial> {
@@ -8608,15 +8647,6 @@ fn validate_setup_material(body: &VaultSetupRequest) -> Result<SetupMaterial> {
     if body.identity.key_version != 1 {
         return Err(error::ErrorBadRequest(
             "the first identity key version must be one",
-        ));
-    }
-    if body
-        .current_credential
-        .as_deref()
-        .is_some_and(|credential| !super::auth::valid_credential(credential))
-    {
-        return Err(error::ErrorBadRequest(
-            "authentication credential is invalid",
         ));
     }
     let material = SetupMaterial {
@@ -8672,11 +8702,11 @@ fn validate_setup_material(body: &VaultSetupRequest) -> Result<SetupMaterial> {
             MAX_ACCOUNT_STATE_CIPHERTEXT,
             "encrypted account state",
         )?,
-        current_credential: body.current_credential.clone(),
-        legacy_password: body
-            .legacy_password
-            .clone()
-            .filter(|password| !password.is_empty()),
+        password: PasswordProof::new(
+            body.legacy_password.clone(),
+            body.current_credential.clone(),
+            body.current_password_credential.clone(),
+        )?,
     };
     if identity_fingerprint(&material.x25519_public_key, &material.ed25519_public_key)
         != material.fingerprint_sha256
@@ -10991,8 +11021,12 @@ mod tests {
             "pub async fn create_share(",
             "pub async fn list_shares(",
         );
-        assert!(create_share.contains("SELECT entry_type FROM visible_files AS files"));
-        assert!(create_share.contains("let counts_toward_shared ="));
+        let root = source_between(create_share, "SELECT entry_type,", ".await");
+        assert!(root.contains("FROM visible_files AS files"));
+        assert!(root.contains("FOR UPDATE"));
+        assert!(create_share.contains(
+            "let counts_toward_shared = root.get::<_, String>(\"entry_type\") == \"file\";"
+        ));
         assert!(create_share.contains("recipient_id, counts_toward_shared"));
         assert!(create_share.contains("&counts_toward_shared"));
     }
@@ -11200,13 +11234,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod account_cpu_tests {
+pub(super) mod account_cpu_tests {
     use super::*;
     use crate::state::VaultValidationService;
     use actix_web::{App, http::StatusCode, test as actix_test};
     use std::time::Duration;
 
-    fn maximum_setup_json() -> serde_json::Value {
+    pub(in crate::routes) fn maximum_setup_json() -> serde_json::Value {
         let x25519 = [7_u8; 32];
         let ed25519 = [9_u8; 32];
         serde_json::json!({
@@ -11246,28 +11280,26 @@ mod account_cpu_tests {
             validate_setup_material(&serde_json::from_value::<VaultSetupRequest>(body).unwrap())
         };
 
-        let enrolled = with("currentCredential", &credential).unwrap();
-        assert_eq!(
-            enrolled.current_credential.as_deref(),
-            Some(credential.as_str())
-        );
-        assert!(enrolled.legacy_password.is_none());
-        let legacy = with("legacyPassword", "correct horse").unwrap();
-        assert_eq!(legacy.legacy_password.as_deref(), Some("correct horse"));
-        assert!(legacy.current_credential.is_none());
+        for (field, value, version) in [
+            ("legacyPassword", "correct horse", 0),
+            ("currentCredential", credential.as_str(), 1),
+            ("currentPasswordCredential", credential.as_str(), 2),
+        ] {
+            let proof = with(field, value).unwrap().password;
+            for other in 0..=2 {
+                let expected = (other == version).then_some(value);
+                assert_eq!(proof.for_version(other), expected, "{field}");
+            }
+        }
 
         assert!(with("currentCredential", "not-a-credential").is_err());
-        assert!(
-            with("legacyPassword", "")
-                .unwrap()
-                .legacy_password
-                .is_none()
-        );
+        assert!(with("currentPasswordCredential", "not-a-credential").is_err());
+        assert!(with("legacyPassword", "").unwrap().password.is_empty());
         let unproven = validate_setup_material(
             &serde_json::from_value::<VaultSetupRequest>(maximum_setup_json()).unwrap(),
         )
         .unwrap();
-        assert!(unproven.current_credential.is_none() && unproven.legacy_password.is_none());
+        assert!(unproven.password.is_empty());
     }
 
     #[test]
@@ -11279,7 +11311,7 @@ mod account_cpu_tests {
             .map(|(handler, _)| handler)
             .expect("vault setup should remain inspectable");
         let proof = setup
-            .find("require_account_password(&state, &user, &material).await?;")
+            .find("require_account_password(&state, &request, &user, &material).await?;")
             .expect("setup must check the account password");
         assert!(proof < setup.find("INSERT INTO user_vaults").unwrap());
     }
@@ -11390,7 +11422,8 @@ mod account_cpu_tests {
         )
         .await
         .unwrap();
-        assert_eq!(material.new_salt, [16_u8; 16]);
+        assert_eq!(material.new.first_salt(), Some([16_u8; 16].as_slice()));
+        assert_eq!(material.current.for_version(2), None);
         assert_eq!(material.vault.unwrap().expected_vault_version, 7);
     }
 
@@ -11484,7 +11517,7 @@ mod account_cpu_tests {
                     .unwrap_err()
                     .as_response_error()
                     .status_code(),
-                StatusCode::BAD_REQUEST
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
             );
         }
     }
@@ -11609,12 +11642,13 @@ mod account_cpu_tests {
                     let row = state
                         .db
                         .query_one(
-                            "SELECT owner_id FROM vault_migrations WHERE node_id=$1",
+                            "SELECT owner_id, legacy_object_key FROM vault_migrations WHERE node_id=$1",
                             &[&node],
                         )
                         .await
                         .unwrap();
                     assert_eq!(row.get::<_, String>(0), user);
+                    assert_eq!(row.get::<_, String>(1), format!("{user}/{node}"));
                 }
             });
             tokio::time::timeout(

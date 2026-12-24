@@ -10,7 +10,6 @@ import {
   FolderPlus,
   FolderUp,
   Plus,
-  UploadCloud,
   X,
 } from "lucide-react";
 import dynamic from "next/dynamic";
@@ -44,14 +43,6 @@ import {
 } from "@/features/dashboard/folder-upload-conflicts";
 import type { FolderZipWorkerResponse } from "@/features/dashboard/folder-zip-messages";
 import {
-  type LegacyFolderManifest,
-  legacyUploadTarget,
-  needsLegacyFolderManifest,
-  resolveLegacyFolderManifest,
-} from "@/features/dashboard/legacy-folder-manifest";
-import { scheduleLegacyUploads } from "@/features/dashboard/legacy-upload-scheduler";
-import { sha256BlobBase64 } from "@/features/dashboard/upload-checksum-client";
-import {
   UploadProgressPanel,
   type UploadProgressSession,
 } from "@/features/dashboard/upload-progress-panel";
@@ -69,16 +60,7 @@ import {
   useRealtimeRefresh,
 } from "@/features/realtime/realtime-provider";
 import { createAnimationFrameProgressCoalescer } from "@/features/uploads/progress-coalescer";
-import {
-  getUploadFailureMessage,
-  runUploadWithRetry,
-  UploadRequestError,
-  waitForUploadRetry,
-} from "@/features/uploads/upload-retry";
-import {
-  mapWithConcurrency,
-  WeightedSemaphore,
-} from "@/features/vault/bounded-async";
+import { getUploadFailureMessage } from "@/features/uploads/upload-retry";
 import {
   createEncryptedFolder,
   uploadEncryptedSelections,
@@ -143,62 +125,12 @@ type CompressionProgress = {
 
 type UploadActivity = "idle" | "preparing" | "uploading" | "compressing";
 
-type UploadPlan = {
-  uploadId: string;
-  rootFolderId: string | null;
-  mode: "local" | "single" | "multipart";
-  uploadUrl: string | null;
-  existingParts: Array<{
-    partNumber: number;
-    etag: string;
-    checksumSha256: string | null;
-  }>;
-  partSizeBytes: number | null;
-  contentType: string;
-};
-
-type UploadedPart = {
-  partNumber: number;
-  etag: string;
-  checksumSha256: string;
-};
-
-type UploadUrl = {
-  url: string;
-  contentLength: number;
-};
-
-type UploadPartUrl = UploadUrl & {
-  partNumber: number;
-};
-
-type UploadCompletion = {
-  status:
-    | "initializing"
-    | "pending"
-    | "completing"
-    | "aborting"
-    | "completed"
-    | "aborted";
-  fileId: string;
-  location: string;
-  pollUrl: string;
-  retryAfterSeconds: number;
-};
-
 type UploadPanelProps = {
-  csrfToken?: string;
-  shareToken?: string;
-  replacementFileId?: string;
-  e2eeMode: "off" | "migrate" | "required";
+  csrfToken: string;
   folderZipPromptEnabled: boolean;
   parentFolderId?: string | null;
 };
 
-const MULTIPART_CONCURRENCY = 4;
-const MULTIPART_PRESIGN_BATCH_SIZE = 8;
-const LOCAL_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
-const UPLOAD_FINALIZATION_TIMEOUT_MS = 45_000;
 const UPLOAD_LIST_REFRESH_WAIT_MS = 10_000;
 const UPLOAD_REPLACEMENT_PLAN_BATCH_SIZE = 100;
 
@@ -209,9 +141,6 @@ export function UploadPanel(props: UploadPanelProps) {
 
 function useUploadPanelController({
   csrfToken,
-  shareToken,
-  replacementFileId,
-  e2eeMode,
   folderZipPromptEnabled,
   parentFolderId,
 }: UploadPanelProps) {
@@ -222,7 +151,6 @@ function useUploadPanelController({
   const zipWorkerRef = useRef<Worker | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const preparationAbortRef = useRef<AbortController | null>(null);
-  const activeUploadRequests = useStableSet<XMLHttpRequest>();
   const queuedVaultActionRef = useRef<QueuedVaultAction | null>(null);
   const [isPreparingSelection, setIsPreparingSelection] = useState(false);
   const [preparingMessage, setPreparingMessage] = useState(
@@ -254,10 +182,6 @@ function useUploadPanelController({
       return siblings;
     },
   );
-  // Only an owner's own encrypted folders take new items; a share link's
-  // editor upload and a file replacement keep their single purpose.
-  const canCreateItems =
-    !replacementFileId && !shareToken && e2eeMode !== "off";
   const [isCompressing, setIsCompressing] = useState(false);
   const [compressionError, setCompressionError] = useState<string | null>(null);
   const [compressionProgress, setCompressionProgress] =
@@ -280,23 +204,13 @@ function useUploadPanelController({
       pendingFolderUpload !== null ||
       pendingReplacementUpload !== null,
   );
-  const requestAuthHeaders: Record<string, string> = shareToken
-    ? { "X-Aeralyth-Share-Token": shareToken }
-    : csrfToken
-      ? { "X-CSRF-Token": csrfToken }
-      : {};
-
   useEffect(() => {
     return () => {
       zipWorkerRef.current?.terminate();
       uploadAbortRef.current?.abort();
       preparationAbortRef.current?.abort();
-      for (const request of activeUploadRequests) {
-        request.abort();
-      }
-      activeUploadRequests.clear();
     };
-  }, [activeUploadRequests]);
+  }, []);
 
   const resumeQueuedVaultAction = useEffectEvent(
     (queued: QueuedVaultAction) => {
@@ -319,12 +233,12 @@ function useUploadPanelController({
 
   useEffect(() => {
     const queued = queuedVaultActionRef.current;
-    if (e2eeMode === "off" || vault.state !== "unlocked" || !queued) {
+    if (vault.state !== "unlocked" || !queued) {
       return;
     }
     queuedVaultActionRef.current = null;
     resumeQueuedVaultAction(queued);
-  }, [e2eeMode, vault.state]);
+  }, [vault.state]);
 
   function submitFiles(
     files: UploadSelection[],
@@ -336,16 +250,13 @@ function useUploadPanelController({
       return;
     }
 
-    const selectionError = getUploadSelectionError(
-      files,
-      Boolean(replacementFileId),
-    );
+    const selectionError = getUploadSelectionError(files);
     if (selectionError) {
       setUploadError(selectionError);
       return;
     }
 
-    if (e2eeMode !== "off" && vault.state !== "unlocked") {
+    if (vault.state !== "unlocked") {
       queuedVaultActionRef.current = {
         kind: resolution ? "prepare-folder" : "upload",
         upload: {
@@ -371,7 +282,6 @@ function useUploadPanelController({
   ) {
     const controller = new AbortController();
     uploadAbortRef.current = controller;
-    const uploadedByPart = new Map<string, number>();
     const uploadedByFile = new Map<number, number>();
     const completedFileIndexes = new Set<number>();
     const activeFileIndexes = new Set<number>();
@@ -450,17 +360,6 @@ function useUploadPanelController({
       activeFileIndex = fileIndex;
       publishProgress();
     };
-    const reportProgress = (fileIndex: number, key: string, loaded: number) => {
-      activeFileIndex = fileIndex;
-      const previousPartBytes = uploadedByPart.get(key) ?? 0;
-      const nextPartBytes = Math.max(previousPartBytes, loaded);
-      const delta = nextPartBytes - previousPartBytes;
-      uploadedByPart.set(key, nextPartBytes);
-      uploadedBytes += delta;
-      const fileBytes = (uploadedByFile.get(fileIndex) ?? 0) + delta;
-      uploadedByFile.set(fileIndex, fileBytes);
-      publishProgress();
-    };
     const completeFile = (fileIndex: number) => {
       const fileSize = files[fileIndex]?.file.size ?? 0;
       const recordedBytes = uploadedByFile.get(fileIndex) ?? 0;
@@ -475,88 +374,34 @@ function useUploadPanelController({
     };
 
     try {
-      if (e2eeMode !== "off") {
-        if (!csrfToken) {
-          throw new Error("The encrypted upload session is unavailable.");
-        }
-        if (!vault.client) {
-          throw new Error("The encrypted vault worker is not available.");
-        }
-        await uploadEncryptedSelections({
-          selections: files,
-          parentFolderId: parentFolderId ?? null,
-          resolution,
-          csrfToken,
-          client: vault.client,
-          openNode: vault.openNode,
-          signal: controller.signal,
-          onFileStart: startFile,
-          onFileComplete: completeFile,
-          onFileError: (fileIndex) => {
-            failedFileIndex = fileIndex;
-          },
-          onProgress: (
-            processedBytes,
-            encryptedTotalBytes,
-            fileIndex,
-            fileProcessedBytes,
-          ) => {
-            activeFileIndex = fileIndex;
-            uploadedBytes = processedBytes;
-            uploadedByFile.set(fileIndex, fileProcessedBytes);
-            publishProgress(false, encryptedTotalBytes);
-          },
-        });
-        progressPublisher.flush();
-        await finishSuccessfulUpload(controller.signal);
-        return;
+      if (!vault.client) {
+        throw new Error("The encrypted vault worker is not available.");
       }
-
-      const relativePaths = files.map(({ relativePath }) => relativePath);
-      const folderManifest = needsLegacyFolderManifest(relativePaths)
-        ? await resolveLegacyFolderManifest(
-            relativePaths,
-            (batchRelativePaths) =>
-              requestJson<LegacyFolderManifest>("/api/files/folder-manifests", {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...requestAuthHeaders,
-                },
-                body: JSON.stringify({
-                  relativePaths: batchRelativePaths,
-                  parentId: parentFolderId ?? null,
-                }),
-                signal: controller.signal,
-              }),
-          )
-        : null;
-      const multipartSlots = new WeightedSemaphore(MULTIPART_CONCURRENCY);
-      await scheduleLegacyUploads(
-        Array.from(files.entries()),
-        controller.signal,
-        ([, selection]) => selection.file.size,
-        async ([fileIndex, selection], signal) => {
-          startFile(fileIndex);
-          let uploadedRootFolderId: string | null;
-          try {
-            uploadedRootFolderId = await uploadSelection(
-              selection,
-              fileIndex,
-              resolution,
-              folderManifest?.parentIds[fileIndex],
-              signal,
-              multipartSlots,
-              (key, loaded) => reportProgress(fileIndex, key, loaded),
-            );
-          } catch (error) {
-            if (!signal.aborted) failedFileIndex ??= fileIndex;
-            throw error;
-          }
-          completeFile(fileIndex);
-          return uploadedRootFolderId;
+      await uploadEncryptedSelections({
+        selections: files,
+        parentFolderId: parentFolderId ?? null,
+        resolution,
+        csrfToken,
+        client: vault.client,
+        openNode: vault.openNode,
+        signal: controller.signal,
+        onFileStart: startFile,
+        onFileComplete: completeFile,
+        onFileError: (fileIndex) => {
+          failedFileIndex = fileIndex;
         },
-      );
+        onProgress: (
+          processedBytes,
+          encryptedTotalBytes,
+          fileIndex,
+          fileProcessedBytes,
+        ) => {
+          activeFileIndex = fileIndex;
+          uploadedBytes = processedBytes;
+          uploadedByFile.set(fileIndex, fileProcessedBytes);
+          publishProgress(false, encryptedTotalBytes);
+        },
+      });
       progressPublisher.flush();
       await finishSuccessfulUpload(controller.signal);
     } catch (uploadFailure) {
@@ -591,273 +436,6 @@ function useUploadPanelController({
     uploadAbortRef.current = null;
   }
 
-  async function uploadSelection(
-    selection: UploadSelection,
-    fileIndex: number,
-    resolution: FolderUploadResolution | undefined,
-    resolvedParentId: string | null | undefined,
-    signal: AbortSignal,
-    multipartSlots: WeightedSemaphore,
-    reportProgress: (key: string, loaded: number) => void,
-  ) {
-    if (selection.file.size > MAX_UPLOAD_BYTES) {
-      throw new Error(`${selection.file.name} exceeds the 2 GB upload limit.`);
-    }
-
-    const target = legacyUploadTarget({
-      relativePath: selection.relativePath,
-      fileName: selection.file.name,
-      baseParentId: parentFolderId ?? null,
-      resolvedParentId,
-    });
-    const plan = await requestJson<UploadPlan>("/api/files/uploads", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...requestAuthHeaders,
-      },
-      body: JSON.stringify({
-        name: selection.file.name,
-        relativePath: target.relativePath,
-        sizeBytes: selection.file.size,
-        mimeType: selection.file.type || null,
-        parentId: target.parentId,
-        replacementFileId:
-          replacementFileId ??
-          resolution?.replacementFiles.get(
-            normalizeUploadPath(selection.relativePath),
-          )?.id ??
-          null,
-      }),
-      signal,
-    });
-    let completionStarted = false;
-
-    try {
-      const parts: UploadedPart[] = [];
-
-      if (plan.mode === "multipart") {
-        const partSizeBytes = plan.partSizeBytes;
-        if (!partSizeBytes) {
-          throw new Error(
-            "The storage service returned an invalid multipart plan.",
-          );
-        }
-
-        const partCount = Math.ceil(selection.file.size / partSizeBytes);
-        const uploadParts = Array.from({ length: partCount }, (_, index) => ({
-          partNumber: index + 1,
-        }));
-        const existingParts = new Map(
-          plan.existingParts.map((part) => [part.partNumber, part]),
-        );
-        for (
-          let batchStart = 0;
-          batchStart < uploadParts.length;
-          batchStart += MULTIPART_PRESIGN_BATCH_SIZE
-        ) {
-          if (signal.aborted) {
-            throw new DOMException("Upload canceled", "AbortError");
-          }
-          const batch = uploadParts.slice(
-            batchStart,
-            batchStart + MULTIPART_PRESIGN_BATCH_SIZE,
-          );
-          // Batches stay sequential to cap hashing blobs, signed URLs, and uploads in memory.
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop
-          const prepared = await mapWithConcurrency(
-            batch,
-            MULTIPART_CONCURRENCY,
-            async (part) => {
-              const start = (part.partNumber - 1) * partSizeBytes;
-              const end = Math.min(start + partSizeBytes, selection.file.size);
-              const blob = selection.file.slice(start, end, "");
-              const checksumSha256 = await sha256BlobBase64(blob, signal);
-              const existingPart = existingParts.get(part.partNumber);
-              const completed =
-                existingPart?.checksumSha256 === checksumSha256 &&
-                existingPart.etag
-                  ? {
-                      partNumber: part.partNumber,
-                      etag: existingPart.etag,
-                      checksumSha256,
-                    }
-                  : null;
-              if (completed) {
-                reportProgress(`${fileIndex}:${part.partNumber}`, blob.size);
-              }
-              return { ...part, blob, checksumSha256, completed };
-            },
-          );
-          const pending = prepared.filter((part) => !part.completed);
-          const signedParts =
-            pending.length === 0
-              ? []
-              : await requestJson<{ parts: UploadPartUrl[] }>(
-                  `/api/files/uploads/${encodeURIComponent(plan.uploadId)}/parts`,
-                  {
-                    method: "POST",
-                    headers: {
-                      "Content-Type": "application/json",
-                      ...requestAuthHeaders,
-                    },
-                    body: JSON.stringify({
-                      parts: pending.map((part) => ({
-                        partNumber: part.partNumber,
-                        checksumSha256: part.checksumSha256,
-                      })),
-                    }),
-                    signal,
-                  },
-                ).then((response) => response.parts);
-          const signedByPart = new Map(
-            signedParts.map((part) => [part.partNumber, part]),
-          );
-          if (signedByPart.size !== pending.length) {
-            throw new Error(
-              "The storage service returned an incomplete multipart batch.",
-            );
-          }
-          const uploaded = await mapWithConcurrency(
-            prepared,
-            MULTIPART_CONCURRENCY,
-            async (part): Promise<UploadedPart> => {
-              if (part.completed) return part.completed;
-              const signedPart = signedByPart.get(part.partNumber);
-              if (!signedPart || signedPart.contentLength !== part.blob.size) {
-                throw new Error(
-                  "The storage service returned an invalid signed part length.",
-                );
-              }
-              const progressKey = `${fileIndex}:${part.partNumber}`;
-              const releasePartSlot = await multipartSlots.acquire(1, signal);
-              let response: XMLHttpRequest;
-              try {
-                response = await putBlobWithRetry(
-                  signedPart.url,
-                  part.blob,
-                  { "x-amz-checksum-sha256": part.checksumSha256 },
-                  signal,
-                  activeUploadRequests,
-                  (loaded) => reportProgress(progressKey, loaded),
-                  async () => {
-                    const refreshed = await requestLegacySignedUploadUrl(
-                      `/api/files/uploads/${encodeURIComponent(plan.uploadId)}/parts/${part.partNumber}`,
-                      part.checksumSha256,
-                      requestAuthHeaders,
-                      signal,
-                    );
-                    assertSignedUploadLength(refreshed, part.blob.size);
-                    return refreshed.url;
-                  },
-                );
-              } finally {
-                releasePartSlot();
-              }
-              const etag = response.getResponseHeader("ETag")?.trim();
-              if (!etag) {
-                throw new Error(
-                  "The storage service did not expose the multipart ETag header.",
-                );
-              }
-              return {
-                partNumber: part.partNumber,
-                etag,
-                checksumSha256: part.checksumSha256,
-              };
-            },
-          );
-          parts.push(...uploaded);
-        }
-        parts.sort((left, right) => left.partNumber - right.partNumber);
-      } else {
-        const checksumSha256 =
-          plan.mode === "single"
-            ? await sha256BlobBase64(selection.file, signal)
-            : null;
-        const signedUpload =
-          plan.mode === "single"
-            ? await requestLegacySignedUploadUrl(
-                `/api/files/uploads/${encodeURIComponent(plan.uploadId)}/content-url`,
-                checksumSha256 as string,
-                requestAuthHeaders,
-                signal,
-              )
-            : null;
-        const uploadUrl = signedUpload?.url ?? plan.uploadUrl;
-
-        if (!uploadUrl) {
-          throw new Error("The storage service did not return an upload URL.");
-        }
-        if (
-          signedUpload &&
-          signedUpload.contentLength !== selection.file.size
-        ) {
-          throw new Error(
-            "The storage service returned an invalid signed upload length.",
-          );
-        }
-
-        if (plan.mode === "local") {
-          await putLocalBlobWithRetry(
-            uploadUrl,
-            selection.file,
-            {
-              "Content-Type": plan.contentType,
-              ...requestAuthHeaders,
-            },
-            signal,
-            activeUploadRequests,
-            (chunkIndex, loaded) =>
-              reportProgress(`${fileIndex}:local:${chunkIndex}`, loaded),
-          );
-        } else {
-          await putBlobWithRetry(
-            uploadUrl,
-            selection.file,
-            {
-              "Content-Type": plan.contentType,
-              ...(checksumSha256
-                ? { "x-amz-checksum-sha256": checksumSha256 }
-                : {}),
-            },
-            signal,
-            activeUploadRequests,
-            (loaded) => reportProgress(`${fileIndex}:single`, loaded),
-            async () => {
-              const refreshed = await requestLegacySignedUploadUrl(
-                `/api/files/uploads/${encodeURIComponent(plan.uploadId)}/content-url`,
-                checksumSha256 as string,
-                requestAuthHeaders,
-                signal,
-              );
-              assertSignedUploadLength(refreshed, selection.file.size);
-              return refreshed.url;
-            },
-          );
-        }
-      }
-
-      completionStarted = true;
-      await completeUploadWithPolling(
-        `/api/files/uploads/${encodeURIComponent(plan.uploadId)}/complete`,
-        { parts },
-        requestAuthHeaders,
-        signal,
-      );
-    } catch (error) {
-      if (signal.aborted || !completionStarted) {
-        await fetch(`/api/files/uploads/${encodeURIComponent(plan.uploadId)}`, {
-          method: "DELETE",
-          headers: requestAuthHeaders,
-        }).catch(() => undefined);
-      }
-      throw error;
-    }
-
-    return plan.rootFolderId;
-  }
-
   function finishUploadWithError(
     message: string,
     activeFileIndex: number | null,
@@ -886,11 +464,6 @@ function useUploadPanelController({
     setUploadError(null);
 
     const folderSelection = isFolderSelection(files);
-    if (replacementFileId && folderSelection) {
-      setUploadError("Choose one file, not a folder, for this replacement.");
-      return;
-    }
-
     if (folderSelection) {
       setPreparingMessage("Checking upload exclusions");
       setIsPreparingSelection(true);
@@ -968,7 +541,7 @@ function useUploadPanelController({
       return;
     }
 
-    if (isFolderSelection(files) && !shareToken) {
+    if (isFolderSelection(files)) {
       void prepareFolderUpload(files, ignoredFiles);
       return;
     }
@@ -981,7 +554,7 @@ function useUploadPanelController({
     ignoredFiles: number,
     replacementConfirmed = false,
   ) {
-    if (e2eeMode !== "off" && vault.state !== "unlocked") {
+    if (vault.state !== "unlocked") {
       queuedVaultActionRef.current = {
         kind: "prepare-folder",
         upload: {
@@ -1009,9 +582,7 @@ function useUploadPanelController({
           listUploadTreeChildren(folderId, controller.signal),
       });
       assertEncryptedResolutionReady(resolution);
-      if (e2eeMode !== "off") {
-        await loadReplacementGenerations(resolution, controller.signal);
-      }
+      await loadReplacementGenerations(resolution, controller.signal);
 
       if (resolution.conflictPaths.length > 0 && !replacementConfirmed) {
         setPendingReplacementUpload({
@@ -1065,9 +636,6 @@ function useUploadPanelController({
         file.e2eeState === "encrypted" && file.generationNumber === undefined,
     );
     if (pending.length === 0) return;
-    if (!csrfToken) {
-      throw new Error("The encrypted upload session is unavailable.");
-    }
     const byId = new Map(pending.map((file) => [file.id, file]));
     for (
       let offset = 0;
@@ -1114,7 +682,6 @@ function useUploadPanelController({
   }
 
   function assertEncryptedResolutionReady(resolution: FolderUploadResolution) {
-    if (e2eeMode === "off") return;
     const matched = [
       ...resolution.existingFolders.values(),
       ...resolution.replacementFiles.values(),
@@ -1156,12 +723,10 @@ function useUploadPanelController({
   });
 
   useEffect(() => {
-    // A replacement takes one deliberately chosen file, never a paste.
-    if (replacementFileId) return;
     const listener = (event: ClipboardEvent) => handlePaste(event);
     document.addEventListener("paste", listener);
     return () => document.removeEventListener("paste", listener);
-  }, [replacementFileId]);
+  }, []);
 
   function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.currentTarget.files ?? []).map((file) => ({
@@ -1366,10 +931,6 @@ function useUploadPanelController({
 
   function cancelUpload() {
     uploadAbortRef.current?.abort();
-    for (const request of activeUploadRequests) {
-      request.abort();
-    }
-    activeUploadRequests.clear();
   }
 
   return {
@@ -1396,8 +957,6 @@ function useUploadPanelController({
     cancelCompression,
     cancelUpload,
     dismissUploadSession: () => setUploadSession(null),
-    replacementFileId,
-    canCreateItems,
     newItemKind,
     openNewItem: setNewItemKind,
     closeNewItem: () => setNewItemKind(null),
@@ -1428,8 +987,6 @@ function UploadPanelView({
   cancelCompression,
   cancelUpload,
   dismissUploadSession,
-  replacementFileId,
-  canCreateItems,
   newItemKind,
   openNewItem,
   closeNewItem,
@@ -1455,42 +1012,25 @@ function UploadPanelView({
 
       {activity === "preparing" ? (
         <GhostLoader label={preparingMessage} />
-      ) : replacementFileId ? (
-        <Button
-          type="button"
-          disabled={isBusy}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <FileUp className="size-4" aria-hidden="true" />
-          Replace file
-        </Button>
       ) : (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button type="button" disabled={isBusy}>
-              {canCreateItems ? (
-                <Plus className="size-4" aria-hidden="true" />
-              ) : (
-                <UploadCloud className="size-4" aria-hidden="true" />
-              )}
-              {canCreateItems ? "New" : "Upload"}
+              <Plus className="size-4" aria-hidden="true" />
+              New
               <ChevronDown className="size-4 opacity-70" aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-44">
-            {canCreateItems ? (
-              <>
-                <DropdownMenuItem onSelect={() => openNewItem("folder")}>
-                  <FolderPlus className="size-4" aria-hidden="true" />
-                  New folder
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => openNewItem("text")}>
-                  <FilePlus className="size-4" aria-hidden="true" />
-                  New text file
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-              </>
-            ) : null}
+            <DropdownMenuItem onSelect={() => openNewItem("folder")}>
+              <FolderPlus className="size-4" aria-hidden="true" />
+              New folder
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => openNewItem("text")}>
+              <FilePlus className="size-4" aria-hidden="true" />
+              New text file
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
               <FileUp className="size-4" aria-hidden="true" />
               Upload files
@@ -1506,33 +1046,27 @@ function UploadPanelView({
       <input
         ref={fileInputRef}
         type="file"
-        aria-label={
-          replacementFileId
-            ? "Choose replacement file"
-            : "Choose files to upload"
-        }
-        multiple={!replacementFileId}
+        aria-label="Choose files to upload"
+        multiple
         disabled={isBusy}
         className="sr-only"
         tabIndex={-1}
         onChange={handleFileChange}
       />
-      {replacementFileId ? null : (
-        <input
-          ref={folderInputRef}
-          type="file"
-          aria-label="Choose a folder to upload"
-          multiple
-          disabled={isBusy}
-          className="sr-only"
-          tabIndex={-1}
-          onChange={handleFileChange}
-          {...({
-            webkitdirectory: "",
-            directory: "",
-          } as React.InputHTMLAttributes<HTMLInputElement>)}
-        />
-      )}
+      <input
+        ref={folderInputRef}
+        type="file"
+        aria-label="Choose a folder to upload"
+        multiple
+        disabled={isBusy}
+        className="sr-only"
+        tabIndex={-1}
+        onChange={handleFileChange}
+        {...({
+          webkitdirectory: "",
+          directory: "",
+        } as React.InputHTMLAttributes<HTMLInputElement>)}
+      />
 
       {uploadSession ? (
         <div className="pointer-events-none fixed inset-x-4 bottom-4 z-40 flex justify-end sm:right-6 sm:left-auto sm:bottom-6">
@@ -1811,114 +1345,6 @@ function getBrowserRelativePath(file: File) {
   return relativePath || file.name;
 }
 
-async function requestJson<T = unknown>(
-  input: string,
-  init: RequestInit,
-): Promise<T> {
-  const response = await fetch(input, init);
-
-  if (!response.ok) {
-    const message = (await response.text()).trim();
-    throw new Error(message || `Upload request failed (${response.status}).`);
-  }
-
-  const contentType = response.headers.get("content-type") ?? "";
-
-  if (!contentType.includes("application/json")) {
-    return undefined as T;
-  }
-
-  return (await response.json()) as T;
-}
-
-async function completeUploadWithPolling(
-  completeUrl: string,
-  body: { parts: UploadedPart[] },
-  authHeaders: Record<string, string>,
-  signal: AbortSignal,
-) {
-  const deadline = Date.now() + UPLOAD_FINALIZATION_TIMEOUT_MS;
-  let completion = await requestUploadCompletion(completeUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
-  let delayMs = completionRetryDelay(completion.retryAfterSeconds);
-
-  while (completion.status !== "completed") {
-    if (completion.status !== "completing") {
-      throw new Error(`Upload finalization stopped (${completion.status}).`);
-    }
-    if (Date.now() + delayMs > deadline) {
-      throw new Error(
-        "The file is still being finalized. Its upload state was preserved; try refreshing shortly.",
-      );
-    }
-
-    await waitForUploadRetry(delayMs, signal);
-    completion = await requestUploadCompletion(completion.pollUrl, {
-      method: "GET",
-      headers: authHeaders,
-      signal,
-    });
-    delayMs = Math.min(
-      5_000,
-      Math.max(
-        delayMs * 1.5,
-        completionRetryDelay(completion.retryAfterSeconds),
-      ),
-    );
-  }
-}
-
-async function requestUploadCompletion(
-  input: string,
-  init: RequestInit,
-): Promise<UploadCompletion> {
-  const response = await fetch(input, init);
-  const contentType = response.headers.get("content-type") ?? "";
-
-  if (!response.ok) {
-    if (contentType.includes("application/json")) {
-      const failure = (await response.json()) as Partial<UploadCompletion>;
-      throw new Error(
-        failure.status === "aborting" || failure.status === "aborted"
-          ? "Upload finalization failed and the stored data is being cleaned up."
-          : `Upload finalization failed (${response.status}).`,
-      );
-    }
-    const message = (await response.text()).trim();
-    throw new Error(
-      message || `Upload finalization failed (${response.status}).`,
-    );
-  }
-  if (!contentType.includes("application/json")) {
-    throw new Error(`Upload finalization failed (${response.status}).`);
-  }
-
-  const completion = (await response.json()) as Partial<UploadCompletion>;
-
-  if (
-    typeof completion.status !== "string" ||
-    typeof completion.pollUrl !== "string" ||
-    typeof completion.retryAfterSeconds !== "number"
-  ) {
-    throw new Error(
-      "The storage service returned an invalid completion status.",
-    );
-  }
-
-  return completion as UploadCompletion;
-}
-
-function completionRetryDelay(retryAfterSeconds: number) {
-  return Math.min(5_000, Math.max(500, retryAfterSeconds * 1_000));
-}
-
 /** A hidden tab or slow route must not hold the finished upload panel open. */
 function waitForListRefresh(
   refresh: Promise<void>,
@@ -1942,190 +1368,6 @@ function waitForListRefresh(
     signal.addEventListener("abort", abort, { once: true });
     void refresh.then(finish);
   });
-}
-
-async function putBlobWithRetry(
-  url: string,
-  blob: Blob,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  activeRequests: Set<XMLHttpRequest>,
-  onProgress: (loaded: number) => void,
-  refreshUrl?: () => Promise<string>,
-) {
-  return runUploadWithRetry({
-    initialUrl: url,
-    onAttemptStart: () => onProgress(0),
-    refreshUrl,
-    request: (candidateUrl) =>
-      putBlobOnce(
-        candidateUrl,
-        blob,
-        headers,
-        signal,
-        activeRequests,
-        onProgress,
-      ),
-    signal,
-  });
-}
-
-async function putLocalBlobWithRetry(
-  url: string,
-  file: File,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  activeRequests: Set<XMLHttpRequest>,
-  onProgress: (chunkIndex: number, loaded: number) => void,
-) {
-  const chunkCount = Math.max(
-    1,
-    Math.ceil(file.size / LOCAL_UPLOAD_CHUNK_BYTES),
-  );
-
-  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
-    const start = chunkIndex * LOCAL_UPLOAD_CHUNK_BYTES;
-    const end = Math.min(file.size, start + LOCAL_UPLOAD_CHUNK_BYTES);
-    const chunk = file.slice(start, end, file.type);
-
-    // Local chunks are serialized so the backend can append and retry them
-    // without buffering the complete object in Next.js.
-    // react-doctor-disable-next-line react-doctor/async-await-in-loop
-    await putBlobWithRetry(
-      url,
-      chunk,
-      {
-        ...headers,
-        "X-Aeralyth-Upload-Length": String(chunk.size),
-        "X-Aeralyth-Upload-Offset": String(start),
-      },
-      signal,
-      activeRequests,
-      (loaded) => onProgress(chunkIndex, loaded),
-    );
-  }
-}
-
-function putBlobOnce(
-  url: string,
-  blob: Blob,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  activeRequests: Set<XMLHttpRequest>,
-  onProgress: (loaded: number) => void,
-) {
-  return new Promise<XMLHttpRequest>((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    const abortRequest = () => request.abort();
-    activeRequests.add(request);
-    request.open("PUT", url);
-
-    for (const [name, value] of Object.entries(headers)) {
-      request.setRequestHeader(name, value);
-    }
-
-    const cleanup = () => {
-      activeRequests.delete(request);
-      signal.removeEventListener("abort", abortRequest);
-    };
-
-    request.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable) {
-        onProgress(Math.min(blob.size, event.loaded));
-      }
-    });
-    request.addEventListener("load", () => {
-      cleanup();
-
-      if (request.status >= 200 && request.status < 300) {
-        onProgress(blob.size);
-        resolve(request);
-        return;
-      }
-
-      const responseMessage = getObjectUploadFailureMessage(
-        request.responseText,
-      );
-      reject(
-        new UploadRequestError({
-          message: responseMessage
-            ? `Object upload failed (${request.status}): ${responseMessage}`
-            : `Object upload failed (${request.status}).`,
-          networkFailure: request.status === 0,
-          responseBody: request.responseText,
-          retryAfter: request.getResponseHeader("Retry-After"),
-          status: request.status || null,
-        }),
-      );
-    });
-    request.addEventListener("error", () => {
-      cleanup();
-      reject(
-        new UploadRequestError({
-          message: "The storage service could not be reached.",
-          networkFailure: true,
-        }),
-      );
-    });
-    request.addEventListener("abort", () => {
-      cleanup();
-      reject(new DOMException("Upload canceled", "AbortError"));
-    });
-    signal.addEventListener("abort", abortRequest, { once: true });
-    request.send(blob);
-  });
-}
-
-function requestLegacySignedUploadUrl(
-  path: string,
-  checksumSha256: string,
-  authHeaders: Record<string, string>,
-  signal: AbortSignal,
-) {
-  return requestJson<UploadUrl>(path, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-    },
-    body: JSON.stringify({ checksumSha256 }),
-    signal,
-  });
-}
-
-function assertSignedUploadLength(upload: UploadUrl, expectedBytes: number) {
-  if (upload.contentLength !== expectedBytes) {
-    throw new Error(
-      "The storage service returned an invalid signed upload length.",
-    );
-  }
-}
-
-function getObjectUploadFailureMessage(responseText: string) {
-  const trimmed = responseText.trim();
-  if (!trimmed) {
-    return "";
-  }
-
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      error?: unknown;
-      message?: unknown;
-    };
-    const message =
-      typeof parsed.message === "string"
-        ? parsed.message
-        : typeof parsed.error === "string"
-          ? parsed.error
-          : "";
-    if (message) {
-      return message.slice(0, 300);
-    }
-  } catch {
-    // Plain-text proxy and storage errors are already suitable for display.
-  }
-
-  return trimmed.replace(/\s+/g, " ").slice(0, 300);
 }
 
 function isFolderSelection(files: UploadSelection[]) {
@@ -2157,14 +1399,6 @@ function getFolderArchiveName(files: UploadSelection[]) {
   const archiveBaseName = (safeName || fallbackName).replace(/\.zip$/i, "");
 
   return `${archiveBaseName}.zip`;
-}
-
-function useStableSet<T>(): Set<T> {
-  const ref = useRef<Set<T> | null>(null);
-  if (ref.current === null) {
-    ref.current = new Set<T>();
-  }
-  return ref.current;
 }
 
 function createUploadProgressSession(

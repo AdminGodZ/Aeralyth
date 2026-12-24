@@ -13,8 +13,8 @@ use tokio::io::AsyncWriteExt;
 use tokio_postgres::IsolationLevel;
 
 use crate::auth::{
-    SessionPrincipal, is_valid_username, normalize_username, parse_json_body, require_csrf,
-    require_header_csrf, require_principal,
+    ControlForm, SessionPrincipal, is_valid_username, normalize_username, parse_json_body,
+    require_csrf, require_header_csrf, require_principal,
 };
 use crate::db::{execute_cached, query_cached, query_one_cached, query_opt_cached};
 use crate::routes::local_file_stream::local_download_response;
@@ -586,13 +586,13 @@ pub async fn create_folder_manifest(
             .body("plaintext folder manifests are disabled; use the encrypted vault upload API"));
     }
     state.db.release_request_connection().await;
+    let body = parse_json_body::<FolderManifestRequest>(&request, body, FOLDER_MANIFEST_JSON_LIMIT)
+        .await?;
     let _upload_permit = state
         .upload_control_limiter
         .try_acquire(&actor.owner_id)
         .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let _recursive_permit = state.acquire_recursive_operation(&actor.owner_id).await?;
-    let body = parse_json_body::<FolderManifestRequest>(&request, body, FOLDER_MANIFEST_JSON_LIMIT)
-        .await?;
     if body.relative_paths.is_empty() || body.relative_paths.len() > MAX_FOLDER_MANIFEST_PATHS {
         return Err(error::ErrorBadRequest("invalid folder manifest size"));
     }
@@ -722,10 +722,6 @@ pub async fn init_upload(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let actor = require_upload_actor(&state, &request, true).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&actor.owner_id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
 
     if !state.config.e2ee_mode.accepts_plaintext_writes() {
         return Ok(HttpResponse::Conflict()
@@ -733,6 +729,10 @@ pub async fn init_upload(
     }
     let body =
         parse_json_body::<UploadInitRequest>(&request, body, UPLOAD_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state
+        .upload_control_limiter
+        .try_acquire(&actor.owner_id)
+        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let mut _recursive_permit = if actor.editor_grant.is_some() {
         Some(state.acquire_recursive_operation(&actor.owner_id).await?)
     } else {
@@ -854,12 +854,7 @@ pub async fn init_upload(
 
     let upload_id = format!("upl_{}", create_storage_name()?);
     let file_id = format!("fil_{}", create_storage_name()?);
-    let object_key = format!(
-        "users/{}/files/{}/{}",
-        actor.owner_id,
-        file_id,
-        create_storage_name()?
-    );
+    let object_key = format!("users/files/{}", create_storage_name()?);
     let upload_mode = state.storage.upload_mode(body.size_bytes).to_owned();
     let part_size_bytes = if upload_mode == "multipart" {
         Some(
@@ -1372,10 +1367,6 @@ pub async fn presign_upload_content(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let actor = require_upload_actor(&state, &request, true).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&actor.owner_id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let Some(upload) = get_upload(&state, &actor, &path.into_inner()).await? else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -1386,6 +1377,10 @@ pub async fn presign_upload_content(
     extend_written_share_link_upload(&state, &actor, &upload.id).await?;
     let body =
         parse_json_body::<UploadChecksumRequest>(&request, body, UPLOAD_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state
+        .upload_control_limiter
+        .try_acquire(&actor.owner_id)
+        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
 
     let checksum = validate_sha256_checksum(&body.checksum_sha256)?;
     let content_length = u64::try_from(upload.size_bytes)
@@ -1442,10 +1437,6 @@ pub async fn presign_upload_part(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let actor = require_upload_actor(&state, &request, true).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&actor.owner_id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let (upload_id, part_number) = path.into_inner();
     let Some(upload) = get_upload(&state, &actor, &upload_id).await? else {
         return Ok(HttpResponse::NotFound().finish());
@@ -1457,6 +1448,10 @@ pub async fn presign_upload_part(
     extend_written_share_link_upload(&state, &actor, &upload.id).await?;
     let body =
         parse_json_body::<UploadChecksumRequest>(&request, body, UPLOAD_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state
+        .upload_control_limiter
+        .try_acquire(&actor.owner_id)
+        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
 
     let size_bytes = u64::try_from(upload.size_bytes)
         .map_err(|_| error::ErrorInternalServerError("invalid upload size"))?;
@@ -1510,10 +1505,6 @@ pub async fn presign_upload_parts(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let actor = require_upload_actor(&state, &request, true).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&actor.owner_id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let Some(upload) = get_upload(&state, &actor, &path.into_inner()).await? else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -1523,6 +1514,10 @@ pub async fn presign_upload_parts(
     extend_written_share_link_upload(&state, &actor, &upload.id).await?;
     let body =
         parse_json_body::<UploadPartUrlsRequest>(&request, body, UPLOAD_CONTROL_JSON_LIMIT).await?;
+    let _upload_permit = state
+        .upload_control_limiter
+        .try_acquire(&actor.owner_id)
+        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     if body.parts.is_empty() || body.parts.len() > MAX_PRESIGN_PARTS {
         return Err(error::ErrorBadRequest(
             "multipart presign batch must contain 1 to 32 parts",
@@ -1603,10 +1598,6 @@ pub async fn complete_upload(
     body: web::Payload,
 ) -> Result<HttpResponse> {
     let actor = require_upload_actor(&state, &request, true).await?;
-    let _upload_permit = state
-        .upload_control_limiter
-        .try_acquire(&actor.owner_id)
-        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
     let Some(mut upload) = get_upload(&state, &actor, &path.into_inner()).await? else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -1624,6 +1615,10 @@ pub async fn complete_upload(
     let body =
         parse_json_body::<UploadCompleteRequest>(&request, body, UPLOAD_COMPLETION_JSON_LIMIT)
             .await?;
+    let _upload_permit = state
+        .upload_control_limiter
+        .try_acquire(&actor.owner_id)
+        .map_err(|()| LoadShedError::too_many_requests("upload control capacity is full"))?;
 
     let expected_size = u64::try_from(upload.size_bytes)
         .map_err(|_| error::ErrorInternalServerError("invalid upload size"))?;
@@ -2172,7 +2167,7 @@ pub async fn share(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<ShareForm>,
+    form: ControlForm<ShareForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -2191,6 +2186,9 @@ pub async fn share(
             return Err(error::ErrorBadRequest("enter a valid username"));
         }
         return Ok(redirect("/files?file=share-invalid"));
+    }
+    if let Err(wait) = state.accounts.look_up(&user.id) {
+        return Ok(crate::visitors::too_many_requests(wait));
     }
 
     let Some(recipient_row) = state
@@ -2277,7 +2275,7 @@ pub async fn unshare(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<UnshareForm>,
+    form: ControlForm<UnshareForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -2326,14 +2324,14 @@ pub async fn trash(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let wants_json = request_wants_json(&request);
     let file_id = path.into_inner();
-    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Trash, None, None).await? {
+    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Trash).await? {
         MutationResult::Queued(job_id) => {
             return Ok(if wants_json {
                 tree_jobs::queued_response(job_id, &file_id)
@@ -2359,14 +2357,14 @@ pub async fn restore(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let wants_json = request_wants_json(&request);
     let file_id = path.into_inner();
-    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Restore, None, None).await? {
+    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Restore).await? {
         MutationResult::Queued(job_id) => {
             return Ok(if wants_json {
                 tree_jobs::queued_response(job_id, &file_id)
@@ -2392,7 +2390,7 @@ pub async fn toggle_favorite(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -2432,14 +2430,14 @@ pub async fn delete(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let user = require_principal(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let wants_json = request_wants_json(&request);
     let file_id = path.into_inner();
-    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Delete, None, None).await? {
+    match tree_jobs::mutate(&state.db, &user.id, &file_id, Action::Delete).await? {
         MutationResult::Queued(job_id) => {
             return Ok(if wants_json {
                 tree_jobs::queued_response(job_id, &file_id)

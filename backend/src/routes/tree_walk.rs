@@ -272,7 +272,10 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap();
-        assert!(share_links.contains("tree_jobs::mutate("));
+        assert!(
+            !share_links.contains("tree_jobs::mutate("),
+            "visitors of a link only view and download"
+        );
         let jobs = include_str!("tree_jobs.rs");
         assert!(jobs.contains("FOR UPDATE SKIP LOCKED"));
         assert!(jobs.contains("OPERATION_DEADLINE"));

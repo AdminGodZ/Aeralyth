@@ -235,6 +235,95 @@ describe("encrypted folder ZIP", () => {
     expect(mocks.triggerBlobDownload).toHaveBeenCalledOnce();
   });
 
+  it("keeps equal folder names apart and refuses entries from elsewhere", async () => {
+    const folderEntry = (id: string, parentId: string) => ({
+      ...encryptedFile,
+      id,
+      parentId,
+      entryType: "folder" as const,
+      sizeBytes: 0,
+    });
+    const fileEntry = (id: string, parentId: string) => ({
+      ...encryptedFile,
+      id,
+      parentId,
+    });
+    const names: Record<string, string> = {
+      first: "Photos",
+      second: "photos",
+      inFirst: "NUL.txt",
+      inSecond: "photo\u202Egnp.exe",
+      stray: "stray.txt",
+    };
+    const archive = (entries: FolderArchiveEntry[]) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({
+            rootId: "root",
+            entries,
+            totalBytes: entries.reduce(
+              (sum, { sizeBytes }) => sum + sizeBytes,
+              0,
+            ),
+          }),
+        ),
+      );
+      const byId = new Map(entries.map((entry) => [entry.id, entry]));
+      const entryType = (id: string) => byId.get(id)?.entryType ?? "folder";
+      mocks.getVaultDownloadPlan.mockImplementation(async (nodeId: string) =>
+        plan(
+          nodeId,
+          entryType(nodeId),
+          nodeId === "root" ? rootGeneration : fileGeneration,
+        ),
+      );
+      return downloadFolderArchive({
+        folder: {
+          id: "root",
+          name: "Encrypted folder",
+          entryType: "folder",
+          e2eeState: "encrypted",
+          updatedAt: "2026-08-17T00:00:00Z",
+        },
+        vault: {
+          state: "unlocked",
+          client: {} as VaultCryptoClient,
+          requestUnlock: vi.fn(),
+          openNode: async (nodeId) =>
+            nodeId === "root"
+              ? rootManifest
+              : {
+                  ...fileManifest,
+                  entryType: entryType(nodeId),
+                  name: names[nodeId],
+                  parentId: byId.get(nodeId)?.parentId ?? null,
+                },
+          getDownloadPlans,
+          isUnlocked: () => true,
+        },
+      });
+    };
+
+    await archive([
+      folderEntry("first", "root"),
+      folderEntry("second", "root"),
+      fileEntry("inFirst", "first"),
+      fileEntry("inSecond", "second"),
+    ]);
+    expect(mocks.zipAdd.mock.calls.map(([path]) => path)).toEqual([
+      "Private project/",
+      "Private project/Photos/",
+      "Private project/photos (2)/",
+      "Private project/Photos/_NUL.txt",
+      "Private project/photos (2)/photognp.exe",
+    ]);
+
+    await expect(archive([fileEntry("stray", "elsewhere")])).rejects.toThrow(
+      "outside the selected folder",
+    );
+  });
+
   it("rejects a plan that no longer matches the manifest snapshot", async () => {
     vi.stubGlobal(
       "fetch",

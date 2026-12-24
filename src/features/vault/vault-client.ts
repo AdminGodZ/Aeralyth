@@ -6,6 +6,10 @@ import type {
   VaultShareRecipient,
   VaultUnlockMaterial,
 } from "@/features/vault/protocol";
+import {
+  isShareLinkOwner,
+  SHARE_LINK_KEY_BYTES,
+} from "@/features/vault/share-link-key";
 import { takeEarlyVaultWorker } from "@/features/vault/vault-early-start";
 import type {
   VaultCachedMetadataResult,
@@ -30,6 +34,7 @@ import type {
   VaultShareLinkMaterialInput,
   VaultShareLinkMaterialResult,
   VaultShareLinkRevealInput,
+  VaultShareLinkSecret,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
@@ -176,9 +181,33 @@ export class VaultCryptoClient {
     ).credential;
   }
 
-  async setup(password: string): Promise<VaultSetupResult> {
-    return expectResult(await this.send({ type: "setup", password }), "setup")
-      .result;
+  /**
+   * What proves the password to the server for an account with the current
+   * sign-in. With `keep`, the vault step that follows with the same password
+   * and salt does not calculate it again.
+   */
+  async derivePasswordCredential(
+    password: string,
+    salt: string,
+    { keep = false }: { keep?: boolean } = {},
+  ): Promise<string> {
+    return expectResult(
+      await this.send({
+        type: "derivePasswordCredential",
+        password,
+        salt,
+        keep,
+      }),
+      "derivePasswordCredential",
+    ).credential;
+  }
+
+  /** `salt` is the account's own, so signing in later calculates only once. */
+  async setup(password: string, salt?: string): Promise<VaultSetupResult> {
+    return expectResult(
+      await this.send({ type: "setup", password, salt }),
+      "setup",
+    ).result;
   }
 
   async unlock(
@@ -236,6 +265,7 @@ export class VaultCryptoClient {
     recoveryCode: string,
     newPassword: string,
     material: VaultUnlockMaterial,
+    newSalt?: string,
   ): Promise<VaultRecoveryResult> {
     return expectResult(
       await this.send({
@@ -243,6 +273,7 @@ export class VaultCryptoClient {
         recoveryCode,
         newPassword,
         material,
+        newSalt,
       }),
       "recover",
     ).result;
@@ -252,6 +283,7 @@ export class VaultCryptoClient {
     currentPassword: string,
     newPassword: string,
     material: VaultUnlockMaterial,
+    newSalt?: string,
   ): Promise<VaultPasswordRewrapPayload> {
     return expectResult(
       await this.send({
@@ -259,6 +291,7 @@ export class VaultCryptoClient {
         currentPassword,
         newPassword,
         material,
+        newSalt,
       }),
       "rewrapPassword",
     ).result.payload;
@@ -385,6 +418,22 @@ export class VaultCryptoClient {
     ).result;
   }
 
+  /** The items whose record is older than one this browser opened before. */
+  async findOutdated(references: VaultMetadataReference[]): Promise<string[]> {
+    return expectResult(
+      await this.send({ type: "findOutdated", references }),
+      "findOutdated",
+    ).nodeIds;
+  }
+
+  /** Stops reporting these items; what the server lists now is current. */
+  async acceptOutdated(nodeIds: string[]): Promise<void> {
+    expectResult(
+      await this.send({ type: "acceptOutdated", nodeIds }),
+      "acceptOutdated",
+    );
+  }
+
   /** Tells the worker that a record from `moveNode` was not published. */
   async forgetMove(nodeId: string, recordVersion: number): Promise<void> {
     expectResult(
@@ -492,11 +541,11 @@ export class VaultCryptoClient {
 
   async revealShareLinkKey(
     input: VaultShareLinkRevealInput,
-  ): Promise<Uint8Array> {
+  ): Promise<VaultShareLinkSecret> {
     return expectResult(
       await this.send({ type: "revealShareLinkKey", input }),
       "revealShareLinkKey",
-    ).result.linkKey;
+    ).result;
   }
 
   /** Rewrites an earlier owner key so that it names the shared item. */
@@ -645,6 +694,7 @@ function workerWatchdogMs(command: WorkerCommand): number {
     // Password derivation can take minutes on a low-memory device. It has no
     // progress channel, so it must not share the transfer-chunk deadline.
     case "deriveAuthCredential":
+    case "derivePasswordCredential":
     case "setup":
     case "unlock":
     case "recover":
@@ -718,6 +768,14 @@ function isExpectedProgress(
   return false;
 }
 
+function isLinkSecret(value: Record<string, unknown>): boolean {
+  return (
+    value.linkKey instanceof Uint8Array &&
+    value.linkKey.length === SHARE_LINK_KEY_BYTES &&
+    isShareLinkOwner(value.owner)
+  );
+}
+
 function isMetadataResult(value: unknown): boolean {
   return (
     isObject(value) &&
@@ -738,7 +796,13 @@ function isExpectedResult(
     case "preflight":
       return value.supported === true;
     case "deriveAuthCredential":
+    case "derivePasswordCredential":
       return typeof value.credential === "string";
+    case "findOutdated":
+      return (
+        Array.isArray(value.nodeIds) &&
+        value.nodeIds.every((nodeId) => typeof nodeId === "string")
+      );
     case "getCachedMetadata":
     case "openMetadataPlans":
       return (
@@ -836,17 +900,12 @@ function isExpectedResult(
         Array.isArray(result.envelopes) &&
         result.envelopes.length === 0 &&
         isObject(result.ownerEpochKey) &&
-        result.linkKey instanceof Uint8Array &&
-        result.linkKey.length === 32 &&
+        isLinkSecret(result) &&
         result.accessHash instanceof Uint8Array &&
         result.accessHash.length === 32
       );
     case "revealShareLinkKey":
-      return (
-        isObject(result) &&
-        result.linkKey instanceof Uint8Array &&
-        result.linkKey.length === 32
-      );
+      return isObject(result) && isLinkSecret(result);
     case "bindShareKey":
       return (
         isObject(result) &&
@@ -869,11 +928,14 @@ function isExpectedResult(
   }
 }
 
-function linkSecrets(material: VaultShareLinkMaterialResult): {
-  linkKey: Uint8Array;
+function linkSecrets({
+  linkKey,
+  owner,
+  accessHash,
+}: VaultShareLinkMaterialResult): VaultShareLinkSecret & {
   accessHash: Uint8Array;
 } {
-  return { linkKey: material.linkKey, accessHash: material.accessHash };
+  return { linkKey, owner, accessHash };
 }
 
 function createShareMaterialCollector(

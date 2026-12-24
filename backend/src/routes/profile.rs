@@ -12,10 +12,11 @@ use crate::auth::{
     CSRF_FIELD, parse_json_body, require_csrf, require_header_csrf, require_principal,
 };
 use crate::passwords::PasswordError;
-use crate::state::AppState;
+use crate::pipeline::{pipeline, statement};
+use crate::state::{AppState, LoadShedError};
 use crate::timestamps;
 
-use super::auth::expired_session_cookie;
+use super::auth::{confirm_password, session_account, signed_out};
 use super::avatar;
 
 const MAX_PROFILE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -68,23 +69,18 @@ const PROFILE_UPDATE_QUERY: &str = "
 ";
 
 const PASSWORD_CHANGE_QUERY: &str = "
-    WITH changed AS (
-      UPDATE users
-      SET password_hash = $1,
-          updated_at = now()
-      WHERE id = $2
-        AND password_hash = $3
-        AND status = 'active'
-      RETURNING id
-    ), revoked_sessions AS (
-      DELETE FROM sessions
-      WHERE user_id IN (SELECT id FROM changed)
-      RETURNING id
-    )
-    SELECT changed.id,
-           (SELECT count(*)::bigint FROM revoked_sessions) AS revoked_session_count
-    FROM changed
+    UPDATE users
+    SET password_hash = $1,
+        updated_at = now()
+    WHERE id = $2
+      AND password_hash = $3
+      AND auth_version = 0
+      AND status = 'active'
 ";
+
+/// Runs after the change, so it also finds a session that was being opened with
+/// the old password while the change waited for it.
+const END_SESSIONS_QUERY: &str = "DELETE FROM sessions WHERE user_id = $1";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +103,7 @@ struct ProfileUpdate {
 
 struct ProfileImage {
     bytes: Vec<u8>,
-    mime_type: String,
+    mime_type: &'static str,
     size_bytes: i64,
 }
 
@@ -167,7 +163,14 @@ pub async fn update(
         return Err(error::ErrorPayloadTooLarge("profile form is too large"));
     }
 
-    require_principal(&state, &request).await?;
+    let principal = require_principal(&state, &request).await?;
+    // Every upload may hold a whole picture, so its place is taken before the
+    // body is read.
+    let _picture_upload = state
+        .accounts
+        .picture_uploads
+        .try_acquire(&principal.id)
+        .map_err(|()| LoadShedError::too_many_requests("too many profile updates at once"))?;
     let mut csrf_validated = false;
     if let Some(token) = request
         .headers()
@@ -279,16 +282,6 @@ pub async fn update(
                     continue;
                 }
 
-                let Some(mime_type) = field.content_type().map(|mime| mime.to_string()) else {
-                    drain_field(&mut field, &mut budget).await?;
-                    return Ok(redirect("/settings?profile=invalid-image"));
-                };
-
-                if !is_allowed_profile_image_mime_type(&mime_type) {
-                    drain_field(&mut field, &mut budget).await?;
-                    return Ok(redirect("/settings?profile=invalid-image"));
-                }
-
                 let Some(bytes) =
                     read_limited_binary_field(&mut field, MAX_PROFILE_IMAGE_BYTES, &mut budget)
                         .await?
@@ -299,6 +292,9 @@ pub async fn update(
                 if bytes.is_empty() {
                     continue;
                 }
+                let Some(mime_type) = avatar::picture_type(&bytes) else {
+                    return Ok(redirect("/settings?profile=invalid-image"));
+                };
 
                 let size_bytes = i64::try_from(bytes.len())
                     .map_err(|_| error::ErrorBadRequest("profile image is too large"))?;
@@ -390,23 +386,12 @@ pub async fn change_password(
 
     validate_new_password(&body.new_password)?;
 
-    let current_hash = state
-        .db
-        .query_opt(
-            "SELECT password_hash FROM users WHERE id = $1 AND status = 'active' LIMIT 1",
-            &[&user.id],
-        )
-        .await
-        .map_err(crate::db::http_error)?
-        .map(|row| row.get::<_, String>("password_hash"));
-    state.db.release_request_connection().await;
-
-    let current_password_valid = state
-        .passwords
-        .verify_candidate(&body.current_password, current_hash.as_deref())
-        .await
-        .map_err(map_password_error)?;
-    if !current_password_valid {
+    let account = session_account(&state, &user).await?;
+    if account.auth_version != 0 {
+        return Ok(HttpResponse::Conflict()
+            .body("this page is out of date; reload it to change the password"));
+    }
+    if !confirm_password(&state, &request, &user, &account, &body.current_password).await? {
         return Ok(HttpResponse::BadRequest().body("current password is incorrect"));
     }
     if body.current_password == body.new_password {
@@ -418,18 +403,32 @@ pub async fn change_password(
         .hash_legacy_password(&body.new_password)
         .await
         .map_err(map_password_error)?;
-    let changed = state
-        .db
-        .query_opt(PASSWORD_CHANGE_QUERY, &[&new_hash, &user.id, &current_hash])
+    let mut client = state.db.get().await.map_err(crate::db::http_error)?;
+    let transaction = client
+        .transaction()
         .await
-        .map_err(crate::db::http_error)?;
-    if changed.is_none() {
+        .map_err(error::ErrorInternalServerError)?;
+    let [changed, _] = pipeline(
+        &transaction,
+        [
+            statement(PASSWORD_CHANGE_QUERY)
+                .bind(&new_hash)
+                .bind(&user.id)
+                .bind(&account.password_hash),
+            statement(END_SESSIONS_QUERY).bind(&user.id),
+        ],
+    )
+    .await
+    .map_err(error::ErrorInternalServerError)?;
+    if changed.affected != 1 {
         return Ok(HttpResponse::Conflict().body("password changed concurrently; try again"));
     }
+    transaction
+        .commit()
+        .await
+        .map_err(error::ErrorInternalServerError)?;
 
-    Ok(HttpResponse::NoContent()
-        .cookie(expired_session_cookie(state.config.cookie_secure))
-        .finish())
+    Ok(signed_out(HttpResponse::NoContent(), state.config.cookie_secure).finish())
 }
 
 fn validate_new_password(password: &str) -> Result<()> {
@@ -580,13 +579,6 @@ fn normalize_trash_retention_minutes(value: &str) -> Option<i32> {
     }
 }
 
-fn is_allowed_profile_image_mime_type(mime_type: &str) -> bool {
-    matches!(
-        mime_type,
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    )
-}
-
 fn redirect(location: &'static str) -> HttpResponse {
     HttpResponse::SeeOther()
         .insert_header((LOCATION, location))
@@ -596,7 +588,7 @@ fn redirect(location: &'static str) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PROFILE_FORM_BYTES, MAX_PROFILE_FORM_PARTS, PASSWORD_CHANGE_QUERY,
+        END_SESSIONS_QUERY, MAX_PROFILE_FORM_BYTES, MAX_PROFILE_FORM_PARTS, PASSWORD_CHANGE_QUERY,
         PROFILE_UPDATE_QUERY, ProfileFormBudget, normalize_trash_retention_minutes,
         normalize_vault_auto_lock_minutes, validate_new_password,
     };
@@ -638,11 +630,22 @@ mod tests {
 
     #[test]
     fn password_change_revokes_sessions_only_after_the_hash_changes() {
-        let normalized = PASSWORD_CHANGE_QUERY.to_ascii_lowercase();
-        assert!(normalized.contains("update users"));
-        assert!(normalized.contains("password_hash = $3"));
-        assert!(normalized.contains("delete from sessions"));
-        assert!(normalized.contains("select id from changed"));
+        assert!(PASSWORD_CHANGE_QUERY.contains("password_hash = $3"));
+        assert!(PASSWORD_CHANGE_QUERY.contains("auth_version = 0"));
+        // One statement would look for sessions with the data from before it
+        // waited for a sign-in to finish.
+        assert!(!PASSWORD_CHANGE_QUERY.contains("sessions"));
+        let source = include_str!("profile.rs");
+        let handler = source
+            .split_once("pub async fn change_password(")
+            .and_then(|(_, tail)| tail.split_once("fn validate_new_password("))
+            .map(|(handler, _)| handler)
+            .expect("password handler should remain inspectable");
+        let change = handler.find("statement(PASSWORD_CHANGE_QUERY)").unwrap();
+        let end = handler.find("statement(END_SESSIONS_QUERY)").unwrap();
+        let commit = handler.find(".commit()").unwrap();
+        assert!(change < end && end < commit);
+        assert!(END_SESSIONS_QUERY.contains("user_id = $1"));
     }
 
     #[test]
@@ -960,13 +963,18 @@ mod tests {
             .expect("session fixtures should insert");
 
         let changed = transaction
-            .query_one(
+            .execute(
                 PASSWORD_CHANGE_QUERY,
                 &[&new_hash, &"usr_password_change", &current_hash],
             )
             .await
             .expect("password change should execute");
-        assert_eq!(changed.get::<_, i64>("revoked_session_count"), 2);
+        assert_eq!(changed, 1);
+        let ended = transaction
+            .execute(END_SESSIONS_QUERY, &[&"usr_password_change"])
+            .await
+            .expect("sessions should end");
+        assert_eq!(ended, 2);
         let stored_hash: String = transaction
             .query_one(
                 "SELECT password_hash FROM users WHERE id = 'usr_password_change'",

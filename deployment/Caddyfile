@@ -5,8 +5,10 @@
 	servers {
 		# Railway's edge reaches the container from its private ingress range
 		# and records the client in X-Forwarded-For. Only that hop is trusted to
-		# supply {client_ip}; any other peer is the client itself.
+		# supply {client_ip}; any other peer is the client itself. The header is
+		# read from the end, where the nearest hop adds what it saw.
 		trusted_proxies static {$AERALYTH_TRUSTED_PROXY_RANGES:100.64.0.0/10}
+		trusted_proxies_strict
 		client_ip_headers X-Forwarded-For
 		max_header_size 64KB
 		timeouts {
@@ -22,6 +24,11 @@
 	# TLS ends at the public edge, so every response that reaches a browser was
 	# served over HTTPS. Pin browsers to it so a later visit cannot be downgraded.
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	# Every response keeps its declared type and is only for this site. Pages
+	# and the API may say otherwise themselves.
+	header ?X-Content-Type-Options nosniff
+	header ?Cross-Origin-Resource-Policy same-origin
 
 	encode zstd gzip {
 		minimum_length 1024
@@ -39,19 +46,37 @@
 		}
 	}
 
+	# An encoded slash, a backslash or a dot segment reads differently at every
+	# step a path passes. No address of this site has one, so none gets through.
+	@ambiguousPath vars_regexp {http.request.uri} (?i)^[^?]*(%2f|%5c|/(\.|%2e){1,2}([/?]|$))
+	rewrite @ambiguousPath /ambiguous-path
+	handle /ambiguous-path {
+		respond "This address is not valid." 400
+	}
+
 	# Optional origin lock. A CDN in front of Railway only protects the app if
 	# the app refuses visitors who skip it, and Railway's edge answers for a
 	# custom domain to anyone who connects to it directly. List the CDN's
 	# addresses here to turn every other caller away; the default admits all.
-	# Health checks stay open because Railway probes them from inside.
+	# Those addresses serve all of the CDN's customers, so a secret that only
+	# this site's CDN configuration adds can be required on top.
+	# Health checks stay open because Railway probes them from inside. They are
+	# compared as sent, because that is what the API receives.
 	@outsideEdge {
 		not client_ip {$AERALYTH_ALLOWED_EDGE_RANGES:0.0.0.0/0 ::/0}
-		not path /health /health/*
+		not vars {http.request.uri} /health /health/live /health/ready
+	}
+	@withoutEdgeSecret {
+		expression `{env.AERALYTH_EDGE_SECRET} != "" && {http.request.header.X-Aeralyth-Edge-Secret} != {env.AERALYTH_EDGE_SECRET}`
+		not vars {http.request.uri} /health /health/live /health/ready
 	}
 	rewrite @outsideEdge /forbidden-origin
+	rewrite @withoutEdgeSecret /forbidden-origin
 	handle /forbidden-origin {
 		respond "This origin only accepts requests through its edge network." 403
 	}
+	# Neither the API nor the frontend needs to know the secret.
+	request_header -X-Aeralyth-Edge-Secret
 
 	handle /workers/* {
 		root * /app/frontend/public
@@ -60,6 +85,9 @@
 			header {
 				Cache-Control "public, max-age=31536000, immutable"
 				CDN-Cache-Control "public, max-age=31536000, immutable"
+				# A worker runs under the policy of its own script. It loads its
+				# WebAssembly and its helpers from here and nothing from elsewhere.
+				Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 			}
 			file_server {
 				precompressed br gzip

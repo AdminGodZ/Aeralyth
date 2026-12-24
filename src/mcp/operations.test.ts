@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { applyTextEdits, globMatcher, lineMatcher } from "@/mcp/operations";
+import { globMatcher, lineMatcher } from "@/mcp/line-search";
+import { applyTextEdits } from "@/mcp/operations";
 
 describe("applyTextEdits", () => {
   it("replaces a unique match and applies edits in order", () => {
@@ -50,28 +51,47 @@ describe("globMatcher", () => {
     expect(markdown("notes.mdx")).toBe(false);
     expect(globMatcher("report-?.txt")("report-1.txt")).toBe(true);
     expect(globMatcher("a.b")("axb")).toBe(false);
+    expect(globMatcher("*")("")).toBe(true);
+    expect(globMatcher("*2026*.md")("plan 2025 2026-final.md")).toBe(true);
+    expect(globMatcher("*ab*ab")("ab")).toBe(false);
+    expect(globMatcher("?.txt")("👋.txt")).toBe(true);
+  });
+
+  it("answers at once for a glob with many stars", () => {
+    const startedAt = performance.now();
+    expect(globMatcher(`${"*a".repeat(99)}b`)("a".repeat(180))).toBe(false);
+    expect(performance.now() - startedAt).toBeLessThan(500);
   });
 });
 
 describe("lineMatcher", () => {
   it("matches plain text with or without case", () => {
     expect(
-      lineMatcher("Todo", { regex: false, caseSensitive: false })("a TODO"),
+      lineMatcher({
+        pattern: "Todo",
+        regex: false,
+        caseSensitive: false,
+      })("a TODO"),
     ).toBe(true);
     expect(
-      lineMatcher("Todo", { regex: false, caseSensitive: true })("a TODO"),
+      lineMatcher({
+        pattern: "Todo",
+        regex: false,
+        caseSensitive: true,
+      })("a TODO"),
     ).toBe(false);
   });
 
   it("matches regular expressions and reports invalid ones", () => {
-    const matcher = lineMatcher("^\\d{4}-", {
+    const matcher = lineMatcher({
+      pattern: "^\\d{4}-",
       regex: true,
       caseSensitive: false,
     });
     expect(matcher("2026-12-09")).toBe(true);
     expect(matcher("on 2026-12-09")).toBe(false);
     expect(() =>
-      lineMatcher("(", { regex: true, caseSensitive: false }),
+      lineMatcher({ pattern: "(", regex: true, caseSensitive: false }),
     ).toThrow(/not a valid regular expression/);
   });
 });

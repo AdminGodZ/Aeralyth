@@ -14,6 +14,7 @@ function fakeWorker(): VaultWorkerPort {
   let answer: (event: { data?: unknown }) => void = () => undefined;
   const results: Record<string, object> = {
     deriveAuthCredential: { credential: "derived-credential" },
+    derivePasswordCredential: { credential: "password-credential" },
     unlock: { result: { vaultVersion: 1, identityFingerprint: "AAAA" } },
     rewrapPassword: { result: { payload: { passwordWrapper: "rewrapped" } } },
   };
@@ -87,46 +88,59 @@ describe("signing in", () => {
       progress: () => undefined,
     });
 
-  it.each([
-    { authVersion: 1, salt: "salt" },
-    { authVersion: 0, salt: "salt" },
-    { authVersion: 2, salt: "salt" },
-    { authVersion: null, salt: "salt", legacyPassword: true },
-    { salt: "salt" },
-  ])("never sends a password when the server answers %j", async (answer) => {
-    info = answer;
-    await call("admin_create_user", {
-      username: "someone",
-      password: USER_PASSWORD,
-    });
-    await call("change_password", { new_password: NEW_PASSWORD });
-    // Signs in again, with the new password.
-    await session.connect();
+  const first = { credential: "derived-credential" };
+  const second = {
+    passwordCredential: "password-credential",
+    passwordSalt: "vault",
+  };
 
-    const logins = sent.filter((request) => request.includes("login-json"));
-    expect(logins).toHaveLength(2);
-    for (const login of logins) {
-      expect(JSON.parse(login.split("\n")[2])).toEqual({
-        username: "user",
-        credential: "derived-credential",
-        remember: true,
+  it.each([
+    [{ authVersion: 1, salt: "salt" }, first],
+    [
+      { authVersion: 1, salt: "salt", passwordSalt: "vault" },
+      { ...first, ...second },
+    ],
+    [{ authVersion: 2, salt: "vault" }, second],
+    [{ authVersion: 0, salt: "salt" }, first],
+    [{ authVersion: null, salt: "salt", legacyPassword: true }, first],
+    [{ salt: "salt" }, first],
+  ])(
+    "never sends a password when the server answers %j",
+    async (answer, proof) => {
+      info = answer;
+      await call("admin_create_user", {
+        username: "someone",
+        password: USER_PASSWORD,
       });
-    }
-    const paths = sent.map((request) => request.split("\n")[0]);
-    expect(paths).toContain("/api/admin/users/one-password");
-    expect(paths).toContain("/api/vault/change-one-password");
-    for (const request of sent) {
-      for (const secret of [PASSWORD, NEW_PASSWORD, USER_PASSWORD]) {
-        for (const form of [
-          secret,
-          encodeURIComponent(secret),
-          Buffer.from(secret).toString("base64").replace(/=+$/u, ""),
-        ]) {
-          expect(request).not.toContain(form);
+      await call("change_password", { new_password: NEW_PASSWORD });
+      // Signs in again, with the new password.
+      await session.connect();
+
+      const logins = sent.filter((request) => request.includes("login-json"));
+      expect(logins).toHaveLength(2);
+      for (const login of logins) {
+        expect(JSON.parse(login.split("\n")[2])).toEqual({
+          username: "user",
+          ...proof,
+          remember: false,
+        });
+      }
+      const paths = sent.map((request) => request.split("\n")[0]);
+      expect(paths).toContain("/api/admin/users/one-password");
+      expect(paths).toContain("/api/vault/change-one-password");
+      for (const request of sent) {
+        for (const secret of [PASSWORD, NEW_PASSWORD, USER_PASSWORD]) {
+          for (const form of [
+            secret,
+            encodeURIComponent(secret),
+            Buffer.from(secret).toString("base64").replace(/=+$/u, ""),
+          ]) {
+            expect(request).not.toContain(form);
+          }
         }
       }
-    }
-  });
+    },
+  );
 
   it("helps with a wrong password and with an older account alike", async () => {
     info = { authVersion: 1, salt: "salt" };

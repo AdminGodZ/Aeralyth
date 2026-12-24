@@ -15,7 +15,9 @@ use std::collections::{HashMap, HashSet};
 use actix_web::{HttpRequest, Result, error};
 use deadpool_postgres::GenericClient;
 
-use super::super::upload_reservations::{PendingUsage, reservation_amount};
+use super::super::upload_reservations::{
+    PendingUsage, owner_usage, reservation_amount, usage_lock,
+};
 use super::{
     DecodedNodeRecord, PublishResponse, SigningIdentity, VaultUpload, VaultUploadInitRequest,
     confirm_metadata_allowance, confirm_signing_identities, decode_fixed, encode_bytes,
@@ -63,7 +65,7 @@ pub(super) async fn stage_inline_batch(
     for (index, request) in requests.iter().enumerate() {
         // A repeated node resumes or competes with the first one; that is the
         // per-file path's decision.
-        if let Some(upload) = planned_inline_upload(user, request)
+        if let Some(upload) = planned_inline_upload(request)
             && node_ids.insert(upload.node_id.clone())
         {
             planned.push((index, upload));
@@ -88,10 +90,7 @@ pub(super) async fn stage_inline_batch(
 
 /// The upload row the per-file path would stage for a new single-object
 /// generation, or `None` when that path must judge the request itself.
-fn planned_inline_upload(
-    user: &SessionPrincipal,
-    request: &InlineStageRequest<'_>,
-) -> Option<VaultUpload> {
+fn planned_inline_upload(request: &InlineStageRequest<'_>) -> Option<VaultUpload> {
     let init = request.init;
     if init.entry_type != "file" || init.migration {
         return None;
@@ -124,7 +123,7 @@ fn planned_inline_upload(
         entry_type: init.entry_type.clone(),
         generation_number,
         generation_id,
-        object_key: Some(vault_object_key(&user.id, &init.node_id).ok()?),
+        object_key: Some(vault_object_key().ok()?),
         ciphertext_length,
         chunk_count,
         mode: "single".to_owned(),
@@ -165,7 +164,7 @@ async fn reserve_planned_uploads(
         .transaction()
         .await
         .map_err(error::ErrorInternalServerError)?;
-    let [_, valid_parents, existing_nodes, uploading, usage] = pipeline(
+    let [_, valid_parents, existing_nodes, uploading, _, usage] = pipeline(
         &transaction,
         [
             statement(
@@ -204,15 +203,8 @@ async fn reserve_planned_uploads(
             )
             .bind(&user.id)
             .bind(&node_ids),
-            statement(
-                "
-                    SELECT used_bytes, reserved_bytes, pending_uploads
-                    FROM user_storage_usage
-                    WHERE owner_id = $1
-                    FOR UPDATE
-                ",
-            )
-            .bind(&user.id),
+            usage_lock(&user.id),
+            owner_usage(&user.id),
         ],
     )
     .await
@@ -240,16 +232,7 @@ async fn reserve_planned_uploads(
         .iter()
         .map(|row| row.get::<_, String>("node_id"))
         .collect::<HashSet<_>>();
-    let Some(usage) = usage.first() else {
-        return Err(error::ErrorInternalServerError(
-            "storage usage ledger is missing",
-        ));
-    };
-    let mut usage = PendingUsage {
-        used_bytes: usage.get("used_bytes"),
-        reserved_bytes: usage.get("reserved_bytes"),
-        pending_uploads: usage.get("pending_uploads"),
-    };
+    let mut usage = PendingUsage::read(&usage)?;
     let ledger = usage;
 
     let mut outcomes = Vec::with_capacity(planned.len());
@@ -304,7 +287,8 @@ async fn reserve_planned_uploads(
         }
         // The rows land as the per-file path leaves them once storage is
         // prepared and the checksum is bound: pending, with an open write
-        // lease. A single-object upload prepares no storage state.
+        // lease. A single-object upload prepares no storage state. The API
+        // stores the object itself, within minutes.
         pipeline(
             &transaction,
             [
@@ -335,7 +319,7 @@ async fn reserve_planned_uploads(
                        batch.chunk_count, 'single', NULL,
                        batch.reservation_bytes, 'pending',
                        batch.checksum_sha256,
-                       now() + interval '1 hour', now() + interval '1 hour'
+                       now() + interval '5 minutes', now() + interval '1 hour'
                 FROM unnest(
                   $1::text[], $2::text[], $3::text[], $4::bigint[],
                   $5::bytea[], $6::text[], $7::bigint[], $8::integer[],
@@ -574,7 +558,6 @@ fn is_batch_candidate(publication: &InlinePublication<'_>) -> bool {
 }
 
 struct LockedNode {
-    owner_id: String,
     parent_id: Option<String>,
     entry_type: String,
     e2ee_state: Option<String>,
@@ -625,25 +608,27 @@ impl<'a> CandidateIds<'a> {
             .bind(owner_id),
             statement(
                 "
-                    SELECT id, owner_id, parent_id, entry_type, e2ee_state,
+                    SELECT id, parent_id, entry_type, e2ee_state,
                            current_generation_number, storage_name
                     FROM visible_files AS files
-                    WHERE id = ANY($1::text[])
+                    WHERE id = ANY($1::text[]) AND owner_id = $2
                     ORDER BY id
                     FOR UPDATE
                 ",
             )
-            .bind(&self.nodes),
+            .bind(&self.nodes)
+            .bind(owner_id),
             statement(
                 "
                     SELECT node_id, record_version, record_hash
                     FROM vault_node_heads
-                    WHERE node_id = ANY($1::text[])
+                    WHERE node_id = ANY($1::text[]) AND owner_id = $2
                     ORDER BY node_id
                     FOR UPDATE
                 ",
             )
-            .bind(&self.nodes),
+            .bind(&self.nodes)
+            .bind(owner_id),
             statement(
                 "
                     WITH RECURSIVE anchors AS (
@@ -708,7 +693,6 @@ async fn publish_batch(
             (
                 row.get::<_, String>("id"),
                 LockedNode {
-                    owner_id: row.get("owner_id"),
                     parent_id: row.get("parent_id"),
                     entry_type: row.get("entry_type"),
                     e2ee_state: row.get("e2ee_state"),
@@ -770,8 +754,7 @@ async fn publish_batch(
         let existing = nodes.get(&upload.node_id);
         let node_matches = match existing {
             Some(node) => {
-                node.owner_id == user.id
-                    && node.entry_type == upload.entry_type
+                node.entry_type == upload.entry_type
                     && node.parent_id == upload.parent_id
                     && node.e2ee_state.as_deref() == Some("encrypted")
             }
@@ -1108,7 +1091,7 @@ async fn publish_batch(
         statement(
             "
                 UPDATE vault_uploads
-                SET status = 'published', published_at = now()
+                SET status = 'published', published_at = now(), write_expires_at = NULL
                 WHERE id = ANY($1::text[]) AND owner_id = $2
                   AND status IN ('pending', 'completing')
             ",
@@ -1329,7 +1312,8 @@ mod database_tests {
     };
     use super::super::{
         SigningIdentity, abort_vault_upload_row, active_signing_identities,
-        publish_record_transaction, random_id, stage_vault_upload,
+        publish_folder_batch_transaction, publish_record_transaction, random_id,
+        stage_vault_upload,
     };
     use super::*;
     use crate::e2ee::{BootstrapRecord, DecodedWrapper, VerifiedNodeRecord, WrapperMaterialRecord};
@@ -2224,6 +2208,367 @@ mod database_tests {
             settled(&uploads[0]).await,
             ("published".to_owned(), false, 0)
         );
+    }
+
+    /// Bytes no quota of these tests makes up for.
+    const LARGE: i64 = 2_000_000_000;
+
+    /// Leaves room for half of `LARGE` in the owner's quota.
+    async fn fill_quota(state: &AppState, owner: &Owner) {
+        let quota = i64::try_from(state.config.storage_quota_bytes).unwrap();
+        state
+            .db
+            .execute(
+                "UPDATE user_storage_usage SET used_bytes = $2 WHERE owner_id = $1",
+                &[&owner.user.id, &(quota - LARGE / 2)],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The deletion of an object: the bytes it holds, whether it is due, and
+    /// whether it waits for the end of the upload address.
+    async fn deletion(state: &AppState, upload: &VaultUpload) -> Option<(i64, bool, bool)> {
+        state
+            .db
+            .query_opt(
+                "
+                    SELECT jobs.held_bytes, jobs.available_at <= now() AS due,
+                           jobs.available_at = uploads.write_expires_at AS waits
+                    FROM storage_deletion_jobs AS jobs
+                    JOIN vault_uploads AS uploads USING (object_key, owner_id)
+                    WHERE uploads.id = $1
+                ",
+                &[&upload.id],
+            )
+            .await
+            .unwrap()
+            .map(|row| {
+                (
+                    row.get("held_bytes"),
+                    row.get("due"),
+                    row.get::<_, Option<bool>>("waits") == Some(true),
+                )
+            })
+    }
+
+    fn refusal(outcomes: Vec<InlineStageOutcome>) -> actix_web::Error {
+        match outcomes.into_iter().next() {
+            Some(InlineStageOutcome::Refused(failure)) => failure,
+            _ => panic!("the file must be refused"),
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_canceled_upload_takes_space_until_its_object_is_gone() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "k").await;
+        let folder = owner.folder.clone();
+        let files = ["canceled", "nextfile"].map(|slot| {
+            item(
+                &owner,
+                record(&owner, slot, Some(&folder), 1, 1, None),
+                Some(&folder),
+            )
+        });
+        let canceled = staged(stage(&state, &owner, &files[..1]).await)
+            .pop()
+            .unwrap();
+        // Whoever downloads the file sees the name of its object.
+        let object_key = canceled.object_key.as_deref().unwrap();
+        assert!(object_key.starts_with("users/vault/"), "{object_key}");
+        assert!(!object_key.contains(&owner.tag), "{object_key}");
+        state
+            .db
+            .execute(
+                "UPDATE vault_uploads SET ciphertext_length = $2 WHERE id = $1",
+                &[&canceled.id, &LARGE],
+            )
+            .await
+            .unwrap();
+        fill_quota(&state, &owner).await;
+        abort_vault_upload_row(&state, &owner.user.id, &canceled.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            deletion(&state, &canceled).await,
+            Some((LARGE, false, true))
+        );
+        let waiting = refusal(stage(&state, &owner, &files[1..]).await);
+        assert_eq!(
+            waiting.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(!is_reservation_contention(&waiting), "{waiting}");
+
+        // The address ended. Until the object is deleted, clients try again.
+        state
+            .db
+            .execute(
+                "UPDATE storage_deletion_jobs SET available_at = now() WHERE object_key = $1",
+                &[&object_key],
+            )
+            .await
+            .unwrap();
+        let releasing = refusal(stage(&state, &owner, &files[1..]).await);
+        assert_eq!(
+            releasing.as_response_error().status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(is_reservation_contention(&releasing), "{releasing}");
+        crate::storage::run_storage_deletion(&state.db, &state.storage).await;
+        // What remains is a second deletion a day later.
+        assert_eq!(deletion(&state, &canceled).await, Some((0, false, false)));
+        staged(stage(&state, &owner, &files[1..]).await);
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_replaced_object_waits_for_the_end_of_its_upload_address() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "l").await;
+        let folder = owner.folder.clone();
+        let mut head = None;
+        let mut versions = Vec::new();
+        for version in 1..=3 {
+            let window = [item(
+                &owner,
+                record(&owner, "document", Some(&folder), version, version, head),
+                Some(&folder),
+            )];
+            head = Some(window[0].decoded.verified.record_hash);
+            let uploads = staged(stage(&state, &owner, &window).await);
+            if version == 1 {
+                // As after an upload to a signed address.
+                publish_alone(&state, &owner, &uploads[0], &window[0])
+                    .await
+                    .unwrap();
+            } else {
+                // The API stored this object and is done with it.
+                for published in publish_together(&state, &owner, &uploads, &window)
+                    .await
+                    .unwrap()
+                {
+                    published.unwrap();
+                }
+            }
+            versions.extend(uploads);
+        }
+        let held = CIPHERTEXT_LENGTH as i64;
+        assert_eq!(
+            deletion(&state, &versions[0]).await,
+            Some((held, false, true))
+        );
+        assert_eq!(
+            deletion(&state, &versions[1]).await,
+            Some((held, true, false))
+        );
+        assert_eq!(deletion(&state, &versions[2]).await, None);
+    }
+
+    /// Close to the quota, a large upload that is started again needs the
+    /// space of the attempt before it.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn starting_an_upload_again_releases_the_space_of_the_first_attempt() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "n").await;
+        let folder = owner.folder.clone();
+        let attempt = |id: u8| {
+            let mut decoded = record(&owner, "document", Some(&folder), 1, 1, None);
+            decoded.verified.bootstrap.generation_id = [id; 16];
+            [item(&owner, decoded, Some(&folder))]
+        };
+        let first = staged(stage(&state, &owner, &attempt(1)).await)
+            .pop()
+            .unwrap();
+        state
+            .db
+            .execute(
+                "
+                    UPDATE vault_uploads
+                    SET ciphertext_length = $2, upload_mode = 'multipart',
+                        multipart_upload_id = 'parts', write_expires_at = NULL
+                    WHERE id = $1
+                ",
+                &[&first.id, &LARGE],
+            )
+            .await
+            .unwrap();
+        fill_quota(&state, &owner).await;
+        let start_again = async |id: u8| {
+            let [mut large] = attempt(id);
+            large.init.ciphertext_length = 32 * 1024 * 1024 + 8_192 + 9 * 16;
+            large.init.chunk_count = 9;
+            stage_vault_upload(&state, &owner.request, &owner.user, &large.init, None)
+                .await
+                .err()
+                .expect("a multipart upload needs a bucket")
+                .as_response_error()
+                .status_code()
+        };
+        assert_eq!(start_again(2).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(deletion(&state, &first).await, Some((LARGE, true, false)));
+        crate::storage::run_storage_deletion(&state.db, &state.storage).await;
+        assert_eq!(deletion(&state, &first).await, None);
+        // It gets its space now and only fails for want of a bucket.
+        assert_eq!(start_again(2).await, StatusCode::BAD_GATEWAY);
+    }
+
+    /// The object of the oldest unencrypted files is a name in the directory
+    /// of their owner, and their migration ends with its deletion.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_migrated_file_leaves_no_unencrypted_copy_on_the_volume() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let owner = owner(&state, "o").await;
+        let window = [item(
+            &owner,
+            record(&owner, "document", None, 1, 1, None),
+            None,
+        )];
+        let node_id = &window[0].init.node_id;
+        let name = format!("plain-{}", owner.tag);
+        let directory = std::path::Path::new(&state.config.storage_path).join(&owner.user.id);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(&name), "plaintext").unwrap();
+        state
+            .db
+            .execute(
+                "
+                    INSERT INTO files (
+                      id, owner_id, original_name, storage_name, size_bytes, entry_type, e2ee_state
+                    ) VALUES ($1, $2, 'report.txt', $3, 9, 'file', 'staged')
+                ",
+                &[node_id, &owner.user.id, &name],
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .execute(
+                "
+                    INSERT INTO vault_migrations (node_id, owner_id, legacy_object_key, state)
+                    VALUES ($1, $2, $3, 'encrypting')
+                ",
+                &[
+                    node_id,
+                    &owner.user.id,
+                    &crate::storage::stored_object_key(&owner.user.id, &name),
+                ],
+            )
+            .await
+            .unwrap();
+        let uploads = staged(stage(&state, &owner, &window).await);
+        publish_alone(&state, &owner, &uploads[0], &window[0])
+            .await
+            .unwrap();
+        crate::storage::run_storage_deletion(&state.db, &state.storage).await;
+        assert!(!directory.join(&name).exists());
+        let migration = state
+            .db
+            .query_one(
+                "SELECT state, last_error FROM vault_migrations WHERE node_id = $1",
+                &[node_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(migration.get::<_, String>("state"), "complete");
+        assert_eq!(migration.get::<_, Option<String>>("last_error"), None);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// An id that belongs to somebody else is refused at once, also while
+    /// they are changing that item.
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_publication_locks_only_rows_of_its_owner() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        let theirs = owner(&state, "h").await;
+        let folder = theirs.folder.clone();
+        let original = [item(
+            &theirs,
+            record(&theirs, "document", Some(&folder), 1, 1, None),
+            Some(&folder),
+        )];
+        let uploads = staged(stage(&state, &theirs, &original).await);
+        publish_alone(&state, &theirs, &uploads[0], &original[0])
+            .await
+            .unwrap();
+        let node_id = original[0].init.node_id.clone();
+        let other = crate::state::database_test_state(1).await;
+        let mut changing = other.db.get().await.unwrap();
+        let changing = changing.transaction().await.unwrap();
+        changing
+            .query_one(
+                "
+                    SELECT 1 FROM files JOIN vault_node_heads AS heads ON heads.node_id = files.id
+                    WHERE files.id = $1
+                    FOR UPDATE
+                ",
+                &[&node_id],
+            )
+            .await
+            .unwrap();
+
+        let ours = owner(&state, "i").await;
+        let folder = ours.folder.clone();
+        let same_id = || {
+            let mut decoded = record(&ours, "document", Some(&folder), 1, 1, None);
+            decoded.verified.bootstrap.node_id = node_id.clone();
+            decoded.wrappers[0].record.node_id = Bytes::from(node_id.clone());
+            decoded
+        };
+        let window = [item(&ours, same_id(), Some(&folder))];
+        let uploads = staged(stage(&state, &ours, &window).await);
+        let mut new_folder = same_id();
+        new_folder.verified.bootstrap.ciphertext_length = 0;
+        new_folder.verified.bootstrap.ciphertext_merkle_root = crate::e2ee::sha256(&[]);
+        let refusals = actix_web::rt::time::timeout(std::time::Duration::from_secs(10), async {
+            [
+                publish_alone(&state, &ours, &uploads[0], &window[0])
+                    .await
+                    .err(),
+                publish_together(&state, &ours, &uploads, &window)
+                    .await
+                    .unwrap()
+                    .remove(0)
+                    .err(),
+                publish_folder_batch_transaction(
+                    &state,
+                    &ours.request,
+                    &ours.user,
+                    &ours.identities,
+                    &[new_folder],
+                )
+                .await
+                .err(),
+            ]
+        })
+        .await
+        .expect("a publication must not wait for rows of somebody else");
+        for refusal in refusals {
+            assert_eq!(
+                refusal.unwrap().as_response_error().status_code(),
+                StatusCode::CONFLICT
+            );
+        }
     }
 
     /// Reports the statements one window of new files costs. Run with

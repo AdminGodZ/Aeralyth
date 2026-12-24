@@ -5,7 +5,9 @@ import { redirect } from "next/navigation";
 import { LedMatrixBackground } from "@/components/led-matrix-background";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { popupSurfaceClassName } from "@/components/ui/popup-surface";
+import { needsFirstPassword } from "@/features/auth/first-password";
 import { OnePasswordLoginForm } from "@/features/auth/one-password-login-form";
+import { getSafeShareReturnPath } from "@/features/auth/share-return-path";
 import { getAuthState } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -17,24 +19,25 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 type LoginPageProps = {
-  searchParams?: Promise<{
-    error?: string;
-    password?: string;
-    username?: string;
-    next?: string;
-  }>;
+  // A parameter that is in the address twice arrives as an array.
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 };
 
 export default async function LoginPage({ searchParams }: LoginPageProps) {
   const resolvedSearchParams = await searchParams;
-  const error = resolvedSearchParams?.error;
-  const username = resolvedSearchParams?.username;
-  const nextPath = getSafeShareReturnPath(resolvedSearchParams?.next);
+  const parameter = (name: string) =>
+    [resolvedSearchParams?.[name]].flat().at(0);
+  const error = parameter("error");
+  const nextPath = getSafeShareReturnPath(parameter("next"));
   const authState = await getAuthState();
+  const signedInUser =
+    authState.status === "authenticated" ? authState.user : null;
 
-  if (authState.status === "authenticated") {
+  if (signedInUser && !needsFirstPassword(signedInUser)) {
     redirect(nextPath ?? "/files");
   }
+  // Someone who left before choosing a password signs in once more.
+  const username = parameter("username") ?? signedInUser?.username;
 
   if (error === "backend" && authState.status !== "unavailable") {
     const cleanParams = new URLSearchParams({
@@ -47,7 +50,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
   const backendUnavailable = authState.status === "unavailable";
   const invalidCredentials = !backendUnavailable && error === "invalid";
   const passwordChanged =
-    !invalidCredentials && resolvedSearchParams?.password === "changed";
+    !invalidCredentials && parameter("password") === "changed";
   const loginAlertMessage = backendUnavailable
     ? "Backend unavailable. Start the Actix API and try again."
     : passwordChanged
@@ -111,16 +114,4 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
       </div>
     </main>
   );
-}
-
-function getSafeShareReturnPath(value?: string): string | null {
-  const nextPath = value?.trim();
-  if (
-    !(nextPath?.startsWith("/s/") || nextPath?.startsWith("/l/")) ||
-    nextPath.length > 512 ||
-    /[\r\n#]/.test(nextPath)
-  ) {
-    return null;
-  }
-  return nextPath;
 }

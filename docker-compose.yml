@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     container_name: aeralyth-postgres
     restart: unless-stopped
     command:
@@ -16,7 +16,7 @@ services:
       POSTGRES_PASSWORD: aeralyth
       POSTGRES_DB: aeralyth
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - aeralyth-postgres-data:/var/lib/postgresql
       - ./database/init:/docker-entrypoint-initdb.d:ro

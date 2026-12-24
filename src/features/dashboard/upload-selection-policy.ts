@@ -38,18 +38,12 @@ export type UploadExclusionReviewItem<T extends GitIgnoreSelection> = {
   reason: "gitignore" | "hidden-folder";
 };
 
-export function getUploadSelectionCountError(
-  fileCount: number,
-  requiresSingleFile: boolean,
-): string | null {
+export function getUploadSelectionCountError(fileCount: number): string | null {
   if (!Number.isSafeInteger(fileCount) || fileCount < 0) {
     return "The selected files could not be read.";
   }
   if (fileCount > MAX_SELECTION_FILES) {
     return `Choose no more than ${MAX_SELECTION_FILES.toLocaleString()} files at once.`;
-  }
-  if (requiresSingleFile && fileCount !== 1) {
-    return "Choose exactly one file to replace the shared file.";
   }
   return null;
 }
@@ -68,7 +62,7 @@ export async function prepareFolderUploadSelection<
     ),
     reviewItems: buildUploadExclusionReviewItems(partition),
     gitIgnoreFileCount: partition.gitIgnoreFileCount,
-    error: getUploadSelectionError(partition.includedSelections, false),
+    error: getUploadSelectionError(partition.includedSelections),
   };
 }
 
@@ -99,7 +93,7 @@ export function finalizeFolderUploadSelection<T extends GitIgnoreSelection>(
     error:
       files.length === 0
         ? "Choose at least one file to upload."
-        : getUploadSelectionError(files, false),
+        : getUploadSelectionError(files),
   };
 }
 
@@ -231,12 +225,8 @@ function buildUploadExclusionReviewItems<T extends GitIgnoreSelection>({
 
 export function getUploadSelectionError(
   selections: readonly UploadSelectionLike[],
-  requiresSingleFile: boolean,
 ): string | null {
-  const countError = getUploadSelectionCountError(
-    selections.length,
-    requiresSingleFile,
-  );
+  const countError = getUploadSelectionCountError(selections.length);
   if (countError) return countError;
 
   for (const { file } of selections) {

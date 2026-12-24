@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { provePassword } from "@/features/auth/account-credentials";
 import {
   getAccountAuthInfo,
   INVALID_CREDENTIALS_MESSAGE,
@@ -24,10 +25,19 @@ const requests: Array<{ url: string; init: RequestInit | undefined }> = [];
 let info: unknown;
 let loginStatus: number;
 
-const derive = vi.fn(
-  async (username: string, _password: string, salt: string) =>
-    `credential/${username}/${salt}`,
-);
+const client = {
+  deriveAuthCredential: vi.fn(
+    async (username: string, _password: string, salt: string) =>
+      `credential/${username}/${salt}`,
+  ),
+  derivePasswordCredential: vi.fn(
+    async (_password: string, salt: string) => `password-credential/${salt}`,
+  ),
+};
+const newPreparation = () =>
+  new SignInPreparation(getAccountAuthInfo, (username, password, answer) =>
+    provePassword(client, username, password, answer),
+  );
 
 function bodyOf(url: string): Record<string, unknown> {
   const request = requests.find((entry) => entry.url === url);
@@ -36,7 +46,7 @@ function bodyOf(url: string): Record<string, unknown> {
 
 beforeEach(() => {
   requests.length = 0;
-  derive.mockClear();
+  vi.clearAllMocks();
   info = { authVersion: 1, salt: "salt" };
   loginStatus = 200;
   vi.stubGlobal(
@@ -61,28 +71,31 @@ afterEach(() => {
 });
 
 describe("signIn", () => {
+  const first = { credential: "credential/tim/salt" };
+  const second = (salt: string) => ({
+    passwordCredential: `password-credential/${salt}`,
+    passwordSalt: salt,
+  });
   it.each([
-    { authVersion: 1, salt: "salt" },
-    { authVersion: 0, salt: "salt" },
-    { authVersion: 2, salt: "salt" },
-    { authVersion: null, salt: "salt", legacyPassword: true },
-    { salt: "salt" },
+    [{ authVersion: 1, salt: "salt" }, first],
+    [
+      { authVersion: 1, salt: "salt", passwordSalt: "other" },
+      { ...first, ...second("other") },
+    ],
+    [{ authVersion: 2, salt: "salt" }, second("salt")],
+    [{ authVersion: 0, salt: "salt" }, first],
+    [{ authVersion: null, salt: "salt", legacyPassword: true }, first],
+    [{ salt: "salt" }, first],
   ])(
-    "sends only the derived credential when the API answers %j",
-    async (answer) => {
+    "sends only derived credentials when the API answers %j",
+    async (answer, proof) => {
       info = answer;
       for (const status of [200, 401]) {
         requests.length = 0;
         loginStatus = status;
-        const signingIn = signIn(
-          ATTEMPT,
-          new SignInPreparation(getAccountAuthInfo, derive),
-        );
+        const signingIn = signIn(ATTEMPT, newPreparation());
         if (status === 200) {
-          expect(await signingIn).toEqual({
-            login: LOGIN,
-            credential: "credential/tim/salt",
-          });
+          expect(await signingIn).toEqual({ login: LOGIN, proof });
         } else {
           await expect(signingIn).rejects.toThrow(INVALID_CREDENTIALS_MESSAGE);
         }
@@ -92,8 +105,8 @@ describe("signIn", () => {
           "/api/auth/login-json",
         ]);
         expect(bodyOf("/api/auth/login-json")).toEqual({
+          ...proof,
           username: "tim",
-          credential: "credential/tim/salt",
           remember: true,
           next: "/s/token",
         });
@@ -103,14 +116,16 @@ describe("signIn", () => {
   );
 
   it("adds one request and no derivation to a prepared sign-in", async () => {
-    const preparation = new SignInPreparation(getAccountAuthInfo, derive);
-    preparation.prepareCredential("tim", PASSWORD);
-    await vi.waitFor(() => expect(derive).toHaveBeenCalledTimes(1));
+    const preparation = newPreparation();
+    preparation.prepareProof("tim", PASSWORD);
+    await vi.waitFor(() =>
+      expect(client.deriveAuthCredential).toHaveBeenCalledTimes(1),
+    );
     expect(requests).toHaveLength(1);
 
     await signIn(ATTEMPT, preparation);
 
-    expect(derive).toHaveBeenCalledTimes(1);
+    expect(client.deriveAuthCredential).toHaveBeenCalledTimes(1);
     expect(requests.map(({ url }) => url)).toEqual([
       "/api/auth/info?username=tim",
       "/api/auth/login-json",
@@ -120,7 +135,7 @@ describe("signIn", () => {
 
 describe("signInWithOlderAccount", () => {
   it("enrolls the account right after the sign-in", async () => {
-    const { login, credential } = await signInWithOlderAccount(ATTEMPT, derive);
+    const { login, proof } = await signInWithOlderAccount(ATTEMPT, client);
 
     expect(login).toEqual(LOGIN);
     expect(requests.map(({ url }) => url)).toEqual([
@@ -136,22 +151,23 @@ describe("signInWithOlderAccount", () => {
     const enrollment = bodyOf("/api/auth/enroll-one-password");
     expect(enrollment).toEqual({
       currentPassword: PASSWORD,
-      credential,
+      authVersion: 1,
+      credential: proof.credential,
       salt: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
     });
-    expect(credential).toBe(`credential/tim/${enrollment.salt}`);
-    expect(derive).toHaveBeenCalledTimes(1);
+    expect(proof.credential).toBe(`credential/tim/${enrollment.salt}`);
+    expect(client.deriveAuthCredential).toHaveBeenCalledTimes(1);
   });
 
   it("makes a new salt for every account it moves over", async () => {
-    const first = await signInWithOlderAccount(ATTEMPT, derive);
-    const second = await signInWithOlderAccount(ATTEMPT, derive);
-    expect(first.credential).not.toBe(second.credential);
+    const first = await signInWithOlderAccount(ATTEMPT, client);
+    const second = await signInWithOlderAccount(ATTEMPT, client);
+    expect(first.proof).not.toEqual(second.proof);
   });
 
   it("stops at a refused sign-in", async () => {
     loginStatus = 401;
-    await expect(signInWithOlderAccount(ATTEMPT, derive)).rejects.toThrow(
+    await expect(signInWithOlderAccount(ATTEMPT, client)).rejects.toThrow(
       INVALID_CREDENTIALS_MESSAGE,
     );
     expect(requests.map(({ url }) => url)).toEqual(["/api/auth/login-json"]);

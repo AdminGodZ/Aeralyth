@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use actix_web::http::{StatusCode, header::RETRY_AFTER};
-use actix_web::{HttpResponse, ResponseError};
+use actix_web::{HttpRequest, HttpResponse, ResponseError};
+use bytes::Bytes;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
@@ -14,6 +15,20 @@ use crate::db::{Database, DatabasePoolMonitor};
 use crate::observability::Metrics;
 use crate::passwords::{LoginRateLimiter, PasswordService};
 use crate::storage::Storage;
+
+/// How long a change that has arrived waits for one of the shared places. A
+/// short wait costs the client less than sending the whole request again.
+const UPLOAD_CONTROL_WAIT: Duration = Duration::from_secs(2);
+const UPLOAD_CONTROL_WAITING_PER_PLACE: usize = 16;
+const UPLOAD_CONTROL_WAITING_PER_USER_PLACE: usize = 4;
+
+const BODY_UNIT_BYTES: usize = 16 * 1024;
+const BODIES_IN_MEMORY: usize = 4_096;
+const BODIES_IN_MEMORY_PER_USER: usize = 64;
+// The largest publication, and what one user needs for it next to a full set
+// of inline upload batches.
+const BODY_BYTES_PER_PLACE: usize = 64 * 1024 * 1024;
+const BODY_BYTES_PER_USER: usize = 96 * 1024 * 1024;
 
 pub struct AppState {
     pub config: Config,
@@ -23,10 +38,17 @@ pub struct AppState {
     pub metrics: Metrics,
     pub passwords: PasswordService,
     pub login_rate_limiter: LoginRateLimiter,
+    /// See [`crate::credentials::SIGN_IN_VERSION`].
+    pub sign_in_version: i16,
+    pub visitors: crate::visitors::VisitorBudget,
+    pub accounts: crate::accounts::AccountLimits,
+    pub session_use: crate::accounts::SessionUse,
     pub storage: Storage,
     pub bucket_usage: crate::bucket_usage::BucketUsageCache,
     pub realtime: crate::realtime::RealtimeHub,
     pub upload_control_limiter: MutationLimiter,
+    pub upload_control_waiting: MutationLimiter,
+    pub body_memory: BodyMemory,
     pub inline_windows: MutationLimiter,
     pub recursive_operation_limiter: QueuedMutationLimiter,
     pub interactive_operation_limiter: QueuedMutationLimiter,
@@ -92,6 +114,34 @@ pub struct MutationLimiter {
 pub struct MutationPermit {
     _user: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
+}
+
+/// Bounds what request bodies take in memory while they arrive and until they
+/// are used. A body counts with what has arrived of it, not with what it
+/// announced, so a slow sender holds little. Its first unit comes with its own
+/// place: a small request never competes with large ones for the shared bytes.
+#[derive(Clone)]
+pub struct BodyMemory {
+    bodies: MutationLimiter,
+    units: MutationLimiter,
+}
+
+pub struct HeldBody {
+    memory: BodyMemory,
+    user_id: String,
+    _body: MutationPermit,
+    units: Vec<MutationPermit>,
+}
+
+struct HeldBytes {
+    bytes: Bytes,
+    _held: HeldBody,
+}
+
+impl AsRef<[u8]> for HeldBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Clone)]
@@ -400,6 +450,52 @@ impl VaultValidationService {
     }
 }
 
+impl BodyMemory {
+    /// `places` is the number of changes that run at the same time.
+    pub fn new(places: usize) -> Self {
+        Self {
+            bodies: MutationLimiter::new(BODIES_IN_MEMORY, BODIES_IN_MEMORY_PER_USER),
+            units: MutationLimiter::new(
+                places * BODY_BYTES_PER_PLACE / BODY_UNIT_BYTES,
+                BODY_BYTES_PER_USER / BODY_UNIT_BYTES,
+            ),
+        }
+    }
+
+    pub fn admit(&self, user_id: &str) -> Result<HeldBody, LoadShedError> {
+        let body = self
+            .bodies
+            .try_acquire(user_id)
+            .map_err(|()| LoadShedError::too_many_requests("too many requests are arriving"))?;
+        Ok(HeldBody {
+            memory: self.clone(),
+            user_id: user_id.to_owned(),
+            _body: body,
+            units: Vec::new(),
+        })
+    }
+}
+
+impl HeldBody {
+    /// Accounts for a body that has grown to `length` bytes.
+    pub fn grow(&mut self, length: usize) -> Result<(), LoadShedError> {
+        while (self.units.len() + 1) * BODY_UNIT_BYTES < length {
+            let unit = self
+                .memory
+                .units
+                .try_acquire(&self.user_id)
+                .map_err(|()| LoadShedError::too_many_requests("too much data is arriving"))?;
+            self.units.push(unit);
+        }
+        Ok(())
+    }
+
+    /// Ties the memory to the bytes: it is free once their last user is done.
+    pub fn attach(self, bytes: Bytes) -> Bytes {
+        Bytes::from_owner(HeldBytes { bytes, _held: self })
+    }
+}
+
 impl QueuedMutationLimiter {
     pub fn new(
         worker_count: usize,
@@ -490,6 +586,40 @@ impl QueuedMutationLimiter {
 }
 
 impl AppState {
+    pub fn upload_control_waiting(places: usize, per_user: usize) -> MutationLimiter {
+        MutationLimiter::new(
+            places * UPLOAD_CONTROL_WAITING_PER_PLACE,
+            per_user * UPLOAD_CONTROL_WAITING_PER_USER_PLACE,
+        )
+    }
+
+    /// Takes one of the shared places for changes. Callers read the request
+    /// first: a place is for work, never for a client that is still sending.
+    pub async fn acquire_upload_control(
+        &self,
+        request: &HttpRequest,
+        user_id: &str,
+    ) -> actix_web::Result<MutationPermit> {
+        if let Ok(permit) = self.upload_control_limiter.try_acquire(user_id) {
+            return Ok(permit);
+        }
+        let full = || LoadShedError::too_many_requests("vault mutation capacity is full");
+        let _waiting = self
+            .upload_control_waiting
+            .try_acquire(user_id)
+            .map_err(|()| full())?;
+        self.db.release_request_connection().await;
+        let permit = tokio::time::timeout(
+            UPLOAD_CONTROL_WAIT,
+            self.upload_control_limiter.acquire(user_id),
+        )
+        .await
+        .map_err(|_| full())?;
+        crate::auth::revalidate_principal(self, request).await?;
+        self.db.release_request_connection().await;
+        Ok(permit)
+    }
+
     pub async fn acquire_recursive_operation(
         &self,
         user_id: &str,
@@ -683,11 +813,17 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
         metrics,
         passwords: PasswordService::new(1, 4).unwrap(),
         login_rate_limiter: LoginRateLimiter::new(Duration::from_secs(60), 10, 10),
+        sign_in_version: crate::credentials::SIGN_IN_VERSION,
+        visitors: crate::visitors::VisitorBudget::new(10),
+        accounts: crate::accounts::AccountLimits::new(),
+        session_use: crate::accounts::SessionUse::default(),
         storage,
         bucket_usage: crate::bucket_usage::BucketUsageCache::new(maintenance),
         realtime: crate::realtime::RealtimeHub::new(),
         inline_windows: MutationLimiter::new(1, 1),
         upload_control_limiter: MutationLimiter::new(8, 4),
+        upload_control_waiting: AppState::upload_control_waiting(8, 4),
+        body_memory: BodyMemory::new(8),
         recursive_operation_limiter,
         interactive_operation_limiter,
         link_operation_limiter: QueuedMutationLimiter::for_links(2, 1, 8, 4),
@@ -707,10 +843,100 @@ mod tests {
 
     use actix_web::ResponseError;
 
+    use bytes::Bytes;
+
     use super::{
-        AsyncOperationService, LoadShedError, MutationLimiter, QueuedMutationLimiter,
-        VaultValidationError, VaultValidationService,
+        AsyncOperationService, BODIES_IN_MEMORY_PER_USER, BodyMemory, LoadShedError,
+        MutationLimiter, QueuedMutationLimiter, VaultValidationError, VaultValidationService,
     };
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn arriving_bodies_are_bounded_per_user_and_in_total() {
+        let memory = BodyMemory::new(8);
+        let mut largest = memory.admit("user-a").unwrap();
+        largest.grow(64 * MIB).unwrap();
+        let mut batches = memory.admit("user-a").unwrap();
+        batches.grow(32 * MIB).unwrap();
+        let mut more = memory.admit("user-a").unwrap();
+        assert_eq!(
+            more.grow(MIB).unwrap_err().error_response().status(),
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        memory.admit("user-b").unwrap().grow(64 * MIB).unwrap();
+
+        let shared = BodyMemory::new(1);
+        let mut body = shared.admit("user-a").unwrap();
+        body.grow(64 * MIB).unwrap();
+        // A small request does not need the bytes that large ones share.
+        let mut other = shared.admit("user-b").unwrap();
+        other.grow(16 * 1024).unwrap();
+        assert!(other.grow(MIB).is_err());
+        // The memory is taken for as long as any part of the body is in use.
+        let bytes = body.attach(Bytes::from(vec![1_u8; 32]));
+        let part = bytes.slice(4..8);
+        drop(bytes);
+        assert!(other.grow(MIB).is_err());
+        drop(part);
+        other.grow(MIB).unwrap();
+
+        let requests = (0..BODIES_IN_MEMORY_PER_USER)
+            .map(|_| memory.admit("user-c").unwrap())
+            .collect::<Vec<_>>();
+        assert!(memory.admit("user-c").is_err());
+        assert!(memory.admit("user-d").is_ok());
+        drop(requests);
+        assert!(memory.admit("user-c").is_ok());
+    }
+
+    #[test]
+    fn a_place_for_changes_is_taken_after_the_request_has_arrived() {
+        let mut checked = 0;
+        for source in [
+            include_str!("routes/files.rs"),
+            include_str!("routes/vault.rs"),
+            include_str!("routes/vault_inline_uploads.rs"),
+            include_str!("routes/vault_links.rs"),
+            include_str!("routes/vault_move.rs"),
+        ] {
+            for handler in source.split("\npub async fn ").skip(1) {
+                let handler = handler.split("\n}\n").next().unwrap();
+                let name = handler.split('(').next().unwrap();
+                let first = |markers: &[&str]| {
+                    markers
+                        .iter()
+                        .filter_map(|marker| handler.find(marker))
+                        .min()
+                };
+                let Some(place) = first(&["acquire_upload_control(", "upload_control_limiter"])
+                else {
+                    continue;
+                };
+                let Some(body) = first(&[
+                    "parse_json_body::<",
+                    "decode_json_body::<",
+                    "parse_account_material(",
+                    "read_publication_body(",
+                    "_publication(&state, &",
+                ]) else {
+                    continue;
+                };
+                assert!(body < place, "{name} takes a place before its body");
+                for shared in [
+                    "acquire_recursive_operation(",
+                    "acquire_interactive_operation(",
+                ] {
+                    assert!(
+                        handler.find(shared).is_none_or(|position| body < position),
+                        "{name} takes a worker before its body"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 24);
+    }
 
     #[actix_web::test]
     async fn mutation_limiter_caps_each_user_without_blocking_other_users() {

@@ -52,8 +52,7 @@
     "build": "next build",
     "prebuild": "npm run worker:build",
     "mcp:build": "node scripts/build-mcp.mjs",
-    "worker:build": "node scripts/write-zip-assets.mjs && npm run worker:zip && npm run worker:checksum && npm run worker:vault && node scripts/write-worker-assets.mjs",
-    "worker:checksum": "esbuild src/features/dashboard/upload-checksum.worker.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=.worker-build/upload-checksum.worker.js --minify --legal-comments=eof --sourcemap=external --sources-content=false --metafile=.worker-build/upload-checksum.meta.json",
+    "worker:build": "node scripts/write-zip-assets.mjs && npm run worker:zip && npm run worker:vault && node scripts/write-worker-assets.mjs",
     "worker:zip": "esbuild src/features/dashboard/folder-zip.worker.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=.worker-build/folder-zip.worker.js --minify --legal-comments=eof --sourcemap=external --sources-content=false --metafile=.worker-build/folder-zip.meta.json",
     "worker:vault": "esbuild src/features/vault/vault.worker.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=.worker-build/vault.worker.js --minify --legal-comments=eof --sourcemap=external --sources-content=false --metafile=.worker-build/vault.meta.json",
     "start": "next start",
@@ -111,6 +110,10 @@
     "db:migrate:share-key-binding": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/051_share_key_binding.sql",
     "db:migrate:metadata-usage": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/052_metadata_usage.sql",
     "db:migrate:finished-uploads": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/053_finished_uploads.sql",
+    "db:migrate:sessions-and-first-passwords": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/054_sessions_and_first_passwords.sql",
+    "db:migrate:storage-release": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/055_storage_release.sql",
+    "db:migrate:password-credentials": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/056_password_credentials.sql",
+    "db:migrate:share-endings": "docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aeralyth -d aeralyth -f /docker-entrypoint-initdb.d/059_share_endings.sql",
     "db:test:quiet-maintenance-notifications": "python3 database/tests/quiet_maintenance_notifications.py"
   },
   "dependencies": {
@@ -129,7 +132,7 @@
     "ignore": "^7.0.17",
     "libsodium-wrappers-sumo": "^0.8.4",
     "lucide-react": "^1.87.0",
-    "next": "^16.5.0",
+    "next": "^16.5.3",
     "next-themes": "^0.4.6",
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",
@@ -153,5 +156,10 @@
     "tailwindcss": "^4",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@vercel/routing-utils": {
+      "path-to-regexp": "6.3.0"
+    }
   }
 }

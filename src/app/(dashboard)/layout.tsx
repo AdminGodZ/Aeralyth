@@ -28,13 +28,11 @@ export default async function DashboardLayout({
   ]);
   const initialSidebarCollapsed =
     cookieStore.get("aeralyth_sidebar_collapsed")?.value === "1";
-  const resumesVault =
-    currentUser.e2eeMode !== "off" && currentUser.vaultConfigured;
 
   return (
     <DashboardFrame
       earlyStart={
-        resumesVault ? (
+        currentUser.vaultConfigured ? (
           <VaultEarlyStartScript
             material={unlockMaterial}
             nonce={headerList.get("x-nonce") ?? undefined}

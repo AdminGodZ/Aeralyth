@@ -11,16 +11,24 @@
  * comes back; and a change, which must not be sent twice, starts on a new
  * connection after a pause as it always has.
  */
+import type { LookupFunction } from "node:net";
+
 const KEEP_ALIVE_MS = 60_000;
 /** What Node does by itself; a pause within it needs no extra care. */
 const DEFAULT_KEEP_ALIVE_MS = 4_000;
 const FIRST_ANSWER_MS = 5_000;
 
 type Agent = { close(): Promise<void>; destroy(): Promise<void> };
-type AgentConstructor = new (options: {
-  keepAliveTimeout: number;
-  keepAliveMaxTimeout: number;
-}) => Agent;
+type AgentOptions = {
+  /** How to connect, such as the lookup that finds a host's addresses. */
+  connect?: { lookup: LookupFunction };
+};
+type AgentConstructor = new (
+  options: AgentOptions & {
+    keepAliveTimeout: number;
+    keepAliveMaxTimeout: number;
+  },
+) => Agent;
 
 export type KeepAliveOptions = {
   fetch?: typeof fetch;
@@ -31,7 +39,7 @@ export type KeepAliveOptions = {
 
 export function createKeepAliveFetch({
   fetch: baseFetch = globalThis.fetch.bind(globalThis),
-  createAgent = createNodeAgent,
+  createAgent = () => createNodeAgent(),
   now = Date.now,
   firstAnswerMs = FIRST_ANSWER_MS,
 }: KeepAliveOptions = {}): typeof fetch {
@@ -95,13 +103,14 @@ export function createKeepAliveFetch({
  * tie this file to a matching version. Node creates the instance on the first
  * fetch; until then, and where there is none, fetch works as usual.
  */
-function createNodeAgent(): Agent | null {
+export function createNodeAgent(options: AgentOptions = {}): Agent | null {
   const globals = globalThis as unknown as Record<symbol, object | undefined>;
   for (const version of [2, 1]) {
     const current = globals[Symbol.for(`undici.globalDispatcher.${version}`)];
     if (current?.constructor.name !== "Agent") continue;
     try {
       return new (current.constructor as AgentConstructor)({
+        ...options,
         keepAliveTimeout: KEEP_ALIVE_MS,
         keepAliveMaxTimeout: KEEP_ALIVE_MS,
       });

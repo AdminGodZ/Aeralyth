@@ -50,6 +50,162 @@ function response(start: number, end = 11): Response {
   );
 }
 
+const ADDRESS_SECONDS = 120;
+
+/** A plan as storage signs it, by default with the clock of this device. */
+function signedPlan(name: string, signedAt = Date.now()): VaultDownloadPlan {
+  const date = new Date(signedAt).toISOString().replace(/[-:]|\.\d{3}/g, "");
+  return {
+    ...plan,
+    downloadUrl: `https://storage.invalid/${name}?X-Amz-Date=${date}&X-Amz-Expires=${ADDRESS_SECONDS}`,
+  };
+}
+
+/** Serves every range, but only while the address in the request is valid. */
+function storage(clockAheadMs = 0) {
+  return vi.fn(async (address: string, init: RequestInit) => {
+    const { pathname, searchParams } = new URL(address);
+    const [, day, time] =
+      /^(\d{8})T(\d{6})Z$/.exec(searchParams.get("X-Amz-Date") ?? "") ?? [];
+    const signedAt = Date.parse(
+      `${day.replace(/(..)(..)$/, "-$1-$2")}T${time.replace(/(..)(..)(..)/, "$1:$2:$3")}Z`,
+    );
+    const age = Date.now() - clockAheadMs - signedAt;
+    if (age > ADDRESS_SECONDS * 1_000)
+      return new Response(null, { status: 403 });
+    const range = new Headers(init.headers).get("Range");
+    const [start, end] = range
+      ? range.slice("bytes=".length).split("-").map(Number)
+      : [0, 11];
+    served.push(`${pathname} ${start}-${end}`);
+    return range
+      ? response(start, end)
+      : new Response(await response(0).blob());
+  });
+}
+let served: string[] = [];
+
+describe("storage addresses that are valid for a short time", () => {
+  beforeEach(() => {
+    served = [];
+    vi.setSystemTime(new Date("2026-12-24T12:00:00Z"));
+    renewPlan.mockImplementation(async () => signedPlan("renewed"));
+  });
+
+  it("uses a fresh address without asking for another", async () => {
+    const fetchMock = storage();
+    vi.stubGlobal("fetch", fetchMock);
+    const download = new ResumableDownload(signedPlan("first"), 12);
+    await download.open();
+    expect(await download.readChunk(12)).toHaveLength(12);
+    await download.finish();
+    await download.cancel();
+    expect(served).toEqual(["/first 0-11"]);
+    expect(renewPlan).not.toHaveBeenCalled();
+  });
+
+  it("asks for a new address before a request that would be refused", async () => {
+    const fetchMock = storage();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = signedPlan("first");
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const download = new ResumableDownload(first, 12);
+    await download.open();
+    expect(await download.readChunk(12)).toHaveLength(12);
+    await download.finish();
+    await download.cancel();
+    expect(served).toEqual(["/renewed 0-11"]);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(renewPlan).toHaveBeenCalledOnce();
+  });
+
+  it("continues a download that was interrupted long after its address ended", async () => {
+    const fetchMock = storage();
+    let connection: ReadableStreamDefaultController<Uint8Array> | undefined;
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              connection = controller;
+              controller.enqueue(Uint8Array.of(0, 1, 2, 3));
+            },
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const download = new ResumableDownload(signedPlan("first"), 12);
+    await download.open();
+    expect(await download.readChunk(4)).toEqual(Uint8Array.of(0, 1, 2, 3));
+
+    // The reader waits an hour, for example because the disk is busy or the
+    // device slept, and the connection is gone when it goes on.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    connection?.error(new TypeError("connection closed"));
+    const rest = download.readChunk(8);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await rest).toEqual(Uint8Array.of(4, 5, 6, 7, 8, 9, 10, 11));
+    await download.finish();
+    await download.cancel();
+    expect(served).toEqual(["/renewed 4-11"]);
+  });
+
+  it("shares a renewed address between the parts of one file", async () => {
+    vi.stubGlobal("fetch", storage());
+    const first = signedPlan("first");
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    for (const start of [0, 4, 8]) {
+      const part = new ResumableDownload(
+        first,
+        start + 4,
+        undefined,
+        undefined,
+        { start },
+      );
+      await part.open();
+      expect(await part.readChunk(4)).toHaveLength(4);
+      await part.finish();
+      await part.cancel();
+    }
+    expect(served).toEqual(["/renewed 0-3", "/renewed 4-7", "/renewed 8-11"]);
+    expect(renewPlan).toHaveBeenCalledOnce();
+  });
+
+  it.each([-60 * 60_000, 60 * 60_000])(
+    "works on a device whose clock is %i ms ahead",
+    async (clockAheadMs) => {
+      vi.resetModules();
+      const { ResumableDownload: Download } = await import(
+        "@/features/vault/resumable-download"
+      );
+      const signed = (name: string) =>
+        signedPlan(name, Date.now() - clockAheadMs);
+      renewPlan.mockImplementation(async () => signed("renewed"));
+      const fetchMock = storage(clockAheadMs);
+      vi.stubGlobal("fetch", fetchMock);
+      for (let file = 0; file < 3; file += 1) {
+        const download = new Download(signed("first"), 12);
+        await download.open();
+        expect(await download.readChunk(12)).toHaveLength(12);
+        await download.finish();
+        await download.cancel();
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      // At most the first file asks twice; after that the difference is known.
+      expect(renewPlan.mock.calls.length).toBeLessThanOrEqual(1);
+
+      const late = signed("first");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      const download = new Download(late, 12);
+      const opening = download.open();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await opening;
+      expect(await download.readChunk(12)).toHaveLength(12);
+      await download.cancel();
+    },
+  );
+});
+
 describe("encrypted download recovery", () => {
   it.each([0, 4, 8])(
     "restarts an interrupted chunk at byte %i without rereading completed chunks",

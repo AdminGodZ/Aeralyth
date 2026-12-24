@@ -1,6 +1,9 @@
 use std::env;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
+use sha2::Sha256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +31,35 @@ impl E2eeMode {
     }
 }
 
+/// Keys for what signing in needs besides the made-up salts, one for each use.
+/// They are derived from the configured secret and lead back neither to it nor
+/// to each other.
+#[derive(Clone)]
+pub struct SignInKeys {
+    /// Signs the cookie of a browser that signed in before.
+    pub device: [u8; 32],
+    /// Hashes the networks accounts were signed in to from.
+    pub source: [u8; 32],
+    /// Hashes the client addresses in the log.
+    pub log: [u8; 32],
+}
+
+impl SignInKeys {
+    fn derive(secret: &str) -> Self {
+        let key = |label: &[u8]| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+                .expect("HMAC accepts keys of any length");
+            mac.update(label);
+            mac.finalize().into_bytes().into()
+        };
+        Self {
+            device: key(b"aeralyth/key/login-device/v1"),
+            source: key(b"aeralyth/key/login-source/v1"),
+            log: key(b"aeralyth/key/client-log/v1"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     host: String,
@@ -46,6 +78,8 @@ pub struct Config {
     pub password_queue_capacity: usize,
     pub login_attempts_per_address_minute: u32,
     pub login_attempts_per_account_minute: u32,
+    /// What everyone behind one address may request without a session.
+    pub visitor_requests_per_address_minute: u32,
     pub upload_control_concurrency: usize,
     pub upload_control_per_user: usize,
     pub recursive_operation_concurrency: usize,
@@ -68,12 +102,17 @@ pub struct Config {
     /// database, where the storage quota does not count.
     pub metadata_quota_bytes: u64,
     pub storage_presign_seconds: u64,
+    pub storage_download_presign_seconds: u64,
     pub storage_multipart_threshold_bytes: u64,
     pub storage_multipart_part_bytes: u64,
     pub storage_multipart_orphan_grace_seconds: u64,
     pub storage_maintenance_concurrency: usize,
     pub e2ee_mode: E2eeMode,
+    /// Makes the tokens of older share links and the salts announced for names
+    /// without an account. Both have to stay the same, so they keep using the
+    /// configured secret itself, each under a label of its own.
     pub share_link_secret: String,
+    pub sign_in_keys: SignInKeys,
     pub s3_bucket: Option<String>,
     pub s3_endpoint: Option<String>,
     pub s3_region: String,
@@ -212,12 +251,16 @@ impl Config {
         if metrics_token.as_ref().is_some_and(|token| token.len() < 32) {
             return Err("AERALYTH_METRICS_TOKEN must contain at least 32 bytes".to_owned());
         }
-        let share_link_secret = first_env(&["AERALYTH_SHARE_LINK_SECRET"])
-            .or_else(|| (!is_production).then(|| database_url.clone()))
-            .ok_or_else(|| {
-                "AERALYTH_SHARE_LINK_SECRET is required in production and must contain at least 32 bytes"
-                    .to_owned()
-            })?;
+        let share_link_secret = match first_env(&["AERALYTH_SHARE_LINK_SECRET"]) {
+            Some(secret) => secret,
+            None if is_production => {
+                return Err(
+                    "AERALYTH_SHARE_LINK_SECRET is required in production and must contain at least 32 bytes"
+                        .to_owned(),
+                );
+            }
+            None => random_secret()?,
+        };
         if share_link_secret.len() < 32 {
             return Err("AERALYTH_SHARE_LINK_SECRET must contain at least 32 bytes".to_owned());
         }
@@ -263,6 +306,10 @@ impl Config {
             .map(|value| value.eq_ignore_ascii_case("path"))
             .unwrap_or(false);
         let storage_presign_seconds = env_u64("AERALYTH_STORAGE_PRESIGN_SECONDS", 900, 60, 3_600);
+        // A download address keeps working after its share has ended, so it
+        // lives only long enough to start a request. Clients ask for the next.
+        let storage_download_presign_seconds =
+            env_u64("AERALYTH_STORAGE_DOWNLOAD_PRESIGN_SECONDS", 120, 60, 3_600);
         let storage_multipart_orphan_grace_seconds = env_u64(
             "AERALYTH_MULTIPART_ORPHAN_GRACE_SECONDS",
             60 * 60,
@@ -329,6 +376,14 @@ impl Config {
                 1,
                 1_000,
             ),
+            // Downloading a shared folder with many small files asks for about a
+            // hundred a second, and several visitors may share an address.
+            visitor_requests_per_address_minute: env_u32(
+                "AERALYTH_VISITOR_REQUESTS_PER_ADDRESS_MINUTE",
+                12_000,
+                60,
+                1_000_000,
+            ),
             upload_control_concurrency,
             upload_control_per_user,
             recursive_operation_concurrency,
@@ -366,6 +421,7 @@ impl Config {
                 u64::MAX,
             ),
             storage_presign_seconds,
+            storage_download_presign_seconds,
             storage_multipart_threshold_bytes: env_u64(
                 "AERALYTH_MULTIPART_THRESHOLD_BYTES",
                 100 * 1024 * 1024,
@@ -386,6 +442,7 @@ impl Config {
                 32,
             ),
             e2ee_mode,
+            sign_in_keys: SignInKeys::derive(&share_link_secret),
             share_link_secret,
             s3_bucket,
             s3_endpoint,
@@ -419,6 +476,13 @@ fn parse_e2ee_mode(value: Option<&str>) -> Result<E2eeMode, String> {
         ),
         value => Err(format!("unsupported AERALYTH_E2EE_MODE value: {value}")),
     }
+}
+
+/// Stands in for a secret that is not configured, until the process ends.
+fn random_secret() -> Result<String, String> {
+    let mut secret = [0_u8; 32];
+    getrandom::fill(&mut secret).map_err(|error| format!("no random secret: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(secret))
 }
 
 fn first_env(names: &[&str]) -> Option<String> {
@@ -491,8 +555,8 @@ fn env_u32(name: &str, default: u32, min: u32, max: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        E2eeMode, default_recursive_operation_concurrency, is_railway_bucket_endpoint,
-        parse_e2ee_mode,
+        E2eeMode, SignInKeys, default_recursive_operation_concurrency, is_railway_bucket_endpoint,
+        parse_e2ee_mode, random_secret,
     };
     use crate::state::QueuedMutationLimiter;
     use std::time::Duration;
@@ -515,6 +579,38 @@ mod tests {
         for mode in [E2eeMode::Migrate, E2eeMode::Required] {
             assert!(!mode.accepts_plaintext_writes());
         }
+    }
+
+    #[test]
+    fn every_use_of_the_sign_in_secret_has_a_key_of_its_own() {
+        let secret = "a configured secret of 32 bytes!";
+        let keys = SignInKeys::derive(secret);
+        let again = SignInKeys::derive(secret);
+        assert_eq!(keys.device, again.device);
+
+        let other = SignInKeys::derive("another configured secret, 32 b!");
+        let all = [
+            keys.device,
+            keys.source,
+            keys.log,
+            other.device,
+            other.source,
+            other.log,
+        ];
+        for (index, key) in all.iter().enumerate() {
+            assert_ne!(key, secret.as_bytes());
+            assert!(!all[index + 1..].contains(key));
+        }
+    }
+
+    #[test]
+    fn a_secret_that_is_not_configured_is_random() {
+        let secret = random_secret().unwrap();
+        assert!(secret.len() >= 32);
+        assert_ne!(secret, random_secret().unwrap());
+        // Nothing else the configuration knows may stand in for it.
+        let source = include_str!("config.rs");
+        assert!(!source.contains(&["database_url", ".clone()"].concat()));
     }
 
     #[test]

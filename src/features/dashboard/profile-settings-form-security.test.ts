@@ -27,9 +27,8 @@ describe("profile settings form security", () => {
     );
 
     expect(source).toContain('fetch("/api/vault/change-one-password"');
-    expect(source).toContain(
-      "body = { currentCredential, newCredential, newSalt, vault };",
-    );
+    expect(source).toContain("await preparePasswordChange(client, {");
+    expect(source).toContain("body = change;");
     expect(source).not.toContain("/api/profile/password");
     expect(source).toContain("if (!currentUser.onePasswordEnabled) {");
   });

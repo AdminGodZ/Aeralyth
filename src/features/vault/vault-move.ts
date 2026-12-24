@@ -75,6 +75,8 @@ export async function moveVaultNode(
       try {
         moved = await client.moveNode({ plan, parentId: destinationId });
       } catch (failure) {
+        // A plan read before the item changed gives way to a fresh one.
+        if (attempt === 0 && isStaleHead(failure)) break;
         const parentId = requiredParentId(failure);
         if (!parentId || reopen >= MAX_KEY_REOPENS) throw failure;
         // Sequential by design: each reopen answers the previous failure.
@@ -82,6 +84,7 @@ export async function moveVaultNode(
         await openNode(parentId, undefined, signal);
       }
     }
+    if (!moved) continue;
     try {
       signal?.throwIfAborted();
       const published = await publishVaultMove(

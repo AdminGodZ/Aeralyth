@@ -8,6 +8,8 @@ import { toBase64Url } from "@/features/vault/protocol";
 import {
   deriveShareLinkAccessToken,
   SHARE_LINK_ACCESS_HEADER,
+  shareLinkFragment,
+  shareLinkOwner,
 } from "@/features/vault/share-link-key";
 import { VAULT_WORKER_URL } from "@/generated/worker-assets";
 
@@ -49,12 +51,17 @@ afterEach(() => {
 describe("the share page's inline early start", () => {
   it("asks for the item with the token the viewer would derive", async () => {
     // Keys whose base64url uses both replaced characters and none.
-    for (const fill of [0, 0xfb, 0xff]) {
+    const owner = await shareLinkOwner(new Uint8Array(32));
+    for (const [fill, named] of [
+      [0, null],
+      [0xfb, owner],
+      [0xff, null],
+    ] as const) {
       const key = new Uint8Array(32).fill(fill);
       key[31] = 7;
       const { window, workers, fetched } = runScript(
         `/l/${shareId}`,
-        `#${toBase64Url(key)}`,
+        `#${shareLinkFragment({ linkKey: key, owner: named })}`,
       );
       await window.__aeralythLinkEarlyStart?.root;
 
@@ -87,6 +94,8 @@ describe("the share page's inline early start", () => {
     for (const [pathname, hash] of [
       [`/l/${shareId}`, ""],
       [`/l/${shareId}`, `#${key.slice(1)}`],
+      [`/l/${shareId}`, `#${key}.`],
+      [`/l/${shareId}`, `#${key}.${"A".repeat(21)}`],
       ["/l/shr_../../auth", `#${key}`],
       [`/s/${shareId}`, `#${key}`],
     ]) {

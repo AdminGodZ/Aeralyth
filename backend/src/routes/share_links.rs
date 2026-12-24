@@ -1,6 +1,9 @@
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION,
 };
+use actix_web::middleware::Next;
 use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -11,17 +14,18 @@ use tokio::fs::File as AsyncFile;
 use crate::auth::{
     parse_json_body, require_header_csrf, require_principal, session_principal, sha256_hex,
 };
+use crate::config::E2eeMode;
 use crate::db::query_opt_cached;
 use crate::routes::auth::anonymous_client;
 use crate::routes::local_file_stream::local_file_stream;
 use crate::routes::pagination::{decode_cursor, encode_cursor, row_limit};
-use crate::routes::tree_jobs::{self, Action, MutationResult};
 use crate::state::AppState;
 use crate::timestamps;
 
 use super::conditional;
 
 pub(crate) const SHARE_TOKEN_HEADER: &str = "x-aeralyth-share-token";
+const LINK_UNAVAILABLE: &str = "share link expired, revoked, or unavailable";
 const MIN_LINK_LIFETIME_SECONDS: i64 = 5 * 60;
 const MAX_LINK_LIFETIME_SECONDS: i64 = 365 * 24 * 60 * 60;
 const SHARE_LINK_JSON_LIMIT: usize = 16 * 1024;
@@ -394,6 +398,27 @@ struct DownloadFile {
     mime_type: Option<String>,
 }
 
+/// These links open items from before encryption, which exist only while an
+/// installation is being migrated. Otherwise every link is an ended one.
+fn require_migration_mode(state: &AppState) -> Result<()> {
+    match state.config.e2ee_mode {
+        E2eeMode::Migrate => Ok(()),
+        E2eeMode::Required => Err(error::ErrorGone(LINK_UNAVAILABLE)),
+    }
+}
+
+/// Runs before each of the routes in this file.
+pub async fn migration_only(
+    state: web::Data<AppState>,
+    request: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<impl MessageBody>> {
+    if let Err(refusal) = require_migration_mode(&state) {
+        return Ok(request.error_response(refusal).map_into_right_body());
+    }
+    Ok(next.call(request).await?.map_into_left_body())
+}
+
 pub async fn create(
     state: web::Data<AppState>,
     request: HttpRequest,
@@ -437,6 +462,9 @@ pub async fn create(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| error::ErrorBadRequest("recipient username is required"))?;
+        if let Err(wait) = state.accounts.look_up(&owner.id) {
+            return Ok(crate::visitors::too_many_requests(wait));
+        }
         let recipient = state
             .db
             .query_opt(
@@ -833,51 +861,6 @@ pub async fn download(
         .streaming(body))
 }
 
-pub async fn remove_entry(
-    state: web::Data<AppState>,
-    request: HttpRequest,
-    path: web::Path<(String, String)>,
-) -> Result<HttpResponse> {
-    let (token, file_id) = path.into_inner();
-    require_matching_mutation_header(&request, &token)?;
-    let _link_permit = state
-        .acquire_link_operation(&anonymous_client(&request))
-        .await?;
-    let grant = resolve_grant(&state, &request, &token).await?;
-    if grant.permission != "editor" {
-        return Err(error::ErrorForbidden("editor permission required"));
-    }
-    if grant.root_entry_type != "folder" || file_id == grant.root_file_id {
-        return Err(error::ErrorBadRequest(
-            "the share root cannot be removed through its link",
-        ));
-    }
-    require_shared_node(&state, &grant, &file_id, None).await?;
-    match tree_jobs::mutate(
-        &state.db,
-        &grant.owner_id,
-        &file_id,
-        Action::Trash,
-        Some("active"),
-        Some(tree_jobs::EditorAuthorization {
-            id: &grant.id,
-            token: &token,
-            access_scope: &grant.access_scope,
-            recipient_id: grant.recipient_id.as_deref(),
-        }),
-    )
-    .await?
-    {
-        MutationResult::Queued(job_id) => return Ok(tree_jobs::queued_response(job_id, &file_id)),
-        MutationResult::Missing => return Ok(HttpResponse::NotFound().finish()),
-        MutationResult::Complete => {}
-    }
-
-    Ok(HttpResponse::NoContent()
-        .insert_header((CACHE_CONTROL, "private, no-store"))
-        .finish())
-}
-
 pub(crate) async fn editor_grant_from_header(
     state: &AppState,
     request: &HttpRequest,
@@ -891,6 +874,7 @@ pub(crate) async fn editor_grant_from_header(
     else {
         return Ok(None);
     };
+    require_migration_mode(state)?;
     let _link_permit = state
         .acquire_link_operation(&anonymous_client(request))
         .await?;
@@ -971,9 +955,7 @@ async fn get_share_access_context(
         .await
         .map_err(crate::db::http_error)?;
     let Some(first_row) = rows.first() else {
-        return Err(error::ErrorGone(
-            "share link expired, revoked, or unavailable",
-        ));
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
     };
 
     let grant = share_grant_from_row(first_row);
@@ -1018,9 +1000,7 @@ async fn get_share_download_context(
         .await
         .map_err(crate::db::http_error)?;
     let Some(row) = row else {
-        return Err(error::ErrorGone(
-            "share link expired, revoked, or unavailable",
-        ));
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
     };
 
     let grant = share_grant_from_row(&row);
@@ -1101,9 +1081,7 @@ async fn resolve_grant(state: &AppState, request: &HttpRequest, token: &str) -> 
         .await
         .map_err(crate::db::http_error)?;
     let Some(row) = row else {
-        return Err(error::ErrorGone(
-            "share link expired, revoked, or unavailable",
-        ));
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
     };
     let grant = share_grant_from_row(&row);
     authorize_share_recipient(state, request, &grant).await?;
@@ -1237,18 +1215,6 @@ fn shared_entry_from_row(row: tokio_postgres::Row) -> SharedEntryResponse {
     }
 }
 
-fn require_matching_mutation_header(request: &HttpRequest, token: &str) -> Result<()> {
-    let supplied = request
-        .headers()
-        .get(SHARE_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim);
-    if supplied != Some(token) {
-        return Err(error::ErrorForbidden("share mutation token is missing"));
-    }
-    Ok(())
-}
-
 fn validate_access_scope(value: &str) -> Result<&'static str> {
     match value.trim() {
         "public" => Ok("public"),
@@ -1378,7 +1344,7 @@ mod tests {
         let source = include_str!("share_links.rs");
         let download = source
             .split_once("pub async fn download(")
-            .and_then(|(_, tail)| tail.split_once("pub async fn remove_entry("))
+            .and_then(|(_, tail)| tail.split_once("pub(crate) async fn editor_grant_from_header("))
             .map(|(download, _)| download)
             .expect("share download source should remain inspectable");
         assert_eq!(download.matches("get_share_download_context(").count(), 1);
@@ -1394,25 +1360,173 @@ mod tests {
         assert!(admission < recursive_query);
     }
 
-    #[test]
-    fn editor_removal_is_admitted_before_recursive_authorization() {
-        let source = include_str!("share_links.rs");
-        let remove = source
-            .split_once("pub async fn remove_entry(")
-            .and_then(|(_, tail)| tail.split_once("pub(crate) async fn editor_grant_from_header("))
-            .map(|(remove, _)| remove)
-            .expect("share removal source should remain inspectable");
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn older_links_work_only_while_an_installation_is_migrated() {
+        use actix_web::cookie::Cookie;
+        use actix_web::http::Method;
+        use actix_web::test::{TestRequest, call_service, init_service};
+        use actix_web::{App, web};
+        use std::sync::Arc;
 
-        let admission = remove
-            .find("acquire_link_operation")
-            .expect("share removal admission should be present");
-        for authorization in ["resolve_grant(", "require_shared_node("] {
-            let query = remove
-                .find(authorization)
-                .expect("share removal authorization should be present");
-            assert!(admission < query);
+        const OWNER: &str = "usr_older_links";
+        const LINK: &str = "lnk_older_links";
+        let routes = |token: &str| {
+            [
+                (Method::GET, "", String::new()),
+                (Method::POST, "", String::new()),
+                (Method::POST, "/{id}/rotate", format!("/{LINK}/rotate")),
+                (Method::DELETE, "/{id}", format!("/{LINK}")),
+                (Method::GET, "/access/{token}", format!("/access/{token}")),
+                (
+                    Method::GET,
+                    "/access/{token}/files/{file_id}/download",
+                    format!("/access/{token}/files/fil_older_file/download"),
+                ),
+            ]
+        };
+        let source = include_str!("mod.rs");
+        let scope = source
+            .split_once("web::scope(\"/share-links\")")
+            .and_then(|(_, tail)| tail.split_once("\"/vault-links/{share_id}\""))
+            .and_then(|(scope, _)| scope.rsplit_once(".route("))
+            .map(|(scope, _)| scope)
+            .expect("the scope of the older links should remain inspectable");
+        let known = routes("");
+        assert_eq!(scope.matches(".route(").count(), known.len());
+        for (method, path, _) in &known {
+            let method = method.as_str().to_lowercase();
+            assert!(scope.contains(&format!("\"{path}\"")), "{path}");
+            assert!(scope.contains(&format!("web::{method}()")), "{method}");
         }
-        assert!(remove.contains("tree_jobs::mutate("));
+
+        for migrating in [false, true] {
+            let mut state = crate::state::database_test_state(2).await.into_inner();
+            if !migrating {
+                Arc::get_mut(&mut state).unwrap().config.e2ee_mode =
+                    crate::config::E2eeMode::Required;
+            }
+            let state = web::Data::from(state);
+            let token = token_for_link(&state.config.share_link_secret, LINK, 1).unwrap();
+            let session = crate::auth::hash_session_token("older-links-session");
+            let client = state.db.get().await.unwrap();
+            client
+                .batch_execute(&format!(
+                    "DELETE FROM users WHERE id = '{OWNER}';
+                     INSERT INTO users(id, username, password_hash, role, status)
+                       VALUES ('{OWNER}', '{OWNER}', 'test', 'user', 'active');
+                     INSERT INTO files(id, owner_id, original_name, storage_name, size_bytes, entry_type, parent_id, e2ee_state)
+                       VALUES ('fil_older_root', '{OWNER}', 'root', 'older/root', 0, 'folder', NULL, 'legacy'),
+                              ('fil_older_file', '{OWNER}', 'note.txt', 'older/note', 1, 'file', 'fil_older_root', 'legacy');
+                     INSERT INTO share_links(id, token_hash, token_version, owner_id, root_file_id, access_scope, permission)
+                       VALUES ('{LINK}', encode(digest('{token}', 'sha256'), 'hex'), 1, '{OWNER}', 'fil_older_root', 'public', 'editor');"
+                ))
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO sessions(id, user_id, token_hash, csrf_token, expires_at)
+                     VALUES ($1, $1, $2, 'older-csrf', now() + interval '1 hour')",
+                    &[&OWNER, &session.as_slice()],
+                )
+                .await
+                .unwrap();
+            drop(client);
+            let app = init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(crate::routes::configure),
+            )
+            .await;
+            let request = |method: Method, path: &str| {
+                TestRequest::default()
+                    .method(method)
+                    .uri(path)
+                    .peer_addr(([203, 0, 113, 46], 40_000).into())
+                    .cookie(Cookie::new(
+                        crate::auth::SESSION_COOKIE,
+                        "older-links-session",
+                    ))
+                    .insert_header(("x-csrf-token", "older-csrf"))
+            };
+            let kept = || async {
+                let row = state
+                    .db
+                    .query_one(
+                        "SELECT (SELECT count(*) FROM share_links WHERE owner_id = $1 AND revoked_at IS NULL AND token_version = 1),
+                                (SELECT count(*) FROM share_links WHERE owner_id = $1),
+                                (SELECT count(*) FROM files WHERE owner_id = $1 AND state = 'active'),
+                                (SELECT count(*) FROM file_uploads WHERE owner_id = $1)",
+                        &[&OWNER],
+                    )
+                    .await
+                    .unwrap();
+                [0, 1, 2, 3].map(|column| row.get::<_, i64>(column))
+            };
+
+            if migrating {
+                let access = format!("/api/share-links/access/{token}");
+                let opened = call_service(&app, request(Method::GET, &access).to_request()).await;
+                assert_eq!(opened.status(), 200);
+            } else {
+                for (method, _, path) in routes(&token) {
+                    let path = if method == Method::GET && path.is_empty() {
+                        "/api/share-links?fileId=fil_older_root".to_owned()
+                    } else {
+                        format!("/api/share-links{path}")
+                    };
+                    let answer = call_service(
+                        &app,
+                        request(method.clone(), &path)
+                            .set_json(serde_json::json!({
+                                "fileId": "fil_older_root",
+                                "accessScope": "public",
+                                "permission": "viewer",
+                            }))
+                            .to_request(),
+                    )
+                    .await;
+                    assert_eq!(answer.status(), 410, "{method} {path}");
+                }
+            }
+            // An editor link changes and removes nothing in either mode.
+            let changes = [
+                (
+                    Method::DELETE,
+                    format!("/api/share-links/access/{token}/files/fil_older_file"),
+                ),
+                (Method::POST, "/api/files/uploads".to_owned()),
+                (Method::POST, "/api/files/folder-manifests".to_owned()),
+                (Method::POST, "/api/files/fil_older_file/trash".to_owned()),
+                (Method::POST, "/api/files/fil_older_file/delete".to_owned()),
+                (Method::POST, "/api/files/fil_older_file/rename".to_owned()),
+            ];
+            for (method, path) in changes {
+                let answer = call_service(
+                    &app,
+                    TestRequest::default()
+                        .method(method.clone())
+                        .uri(&path)
+                        .peer_addr(([203, 0, 113, 46], 40_000).into())
+                        .insert_header((super::SHARE_TOKEN_HEADER, token.clone()))
+                        .set_json(serde_json::json!({
+                            "name": "new.txt",
+                            "relativePath": "new.txt",
+                            "sizeBytes": 1,
+                            "relativePaths": ["new/new.txt"],
+                        }))
+                        .to_request(),
+                )
+                .await;
+                assert!(answer.status().is_client_error(), "{method} {path}");
+            }
+            assert_eq!(kept().await, [1, 1, 2, 0], "migrating {migrating}");
+            state
+                .db
+                .execute("DELETE FROM users WHERE id = $1", &[&OWNER])
+                .await
+                .unwrap();
+        }
     }
 
     #[actix_web::test]

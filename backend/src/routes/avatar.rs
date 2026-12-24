@@ -1,4 +1,6 @@
-use actix_web::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use actix_web::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+};
 use actix_web::{HttpRequest, HttpResponse, Result};
 use time::OffsetDateTime;
 
@@ -16,7 +18,7 @@ const AVATAR_VERSION_QUERY: &str = "
     LIMIT 1
 ";
 const AVATAR_QUERY: &str = "
-    SELECT profile_image_bytes, profile_image_mime_type,
+    SELECT profile_image_bytes,
            COALESCE(profile_image_updated_at, updated_at)
              AS profile_image_version_at
     FROM users
@@ -60,13 +62,27 @@ pub async fn load(
     let Some(bytes) = bytes else {
         return Ok(HttpResponse::NotFound().finish());
     };
-    let mime_type: Option<String> = row.get("profile_image_mime_type");
     Ok(response(
         request,
         bytes,
-        mime_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
         &version_of(row.get("profile_image_version_at")),
     ))
+}
+
+/// The type of a picture, read from its first bytes. These are the ones the
+/// settings page offers; whatever a browser says about a file is not looked at.
+pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn cache_control(request: &HttpRequest, version: &str) -> &'static str {
@@ -97,18 +113,17 @@ fn not_modified(request: &HttpRequest, version: &str) -> Option<HttpResponse> {
         })
 }
 
-fn response(
-    request: &HttpRequest,
-    bytes: Vec<u8>,
-    mime_type: String,
-    version: &str,
-) -> HttpResponse {
+fn response(request: &HttpRequest, bytes: Vec<u8>, version: &str) -> HttpResponse {
     if let Some(response) = not_modified(request, version) {
         return response;
     }
 
+    // An older stored picture may be of any type. The browser then only gets to
+    // download it, never to show it as a page.
+    let content_type = picture_type(&bytes).unwrap_or("application/octet-stream");
     HttpResponse::Ok()
-        .insert_header((CONTENT_TYPE, mime_type))
+        .insert_header((CONTENT_TYPE, content_type))
+        .insert_header((X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .insert_header((CACHE_CONTROL, cache_control(request, version)))
         .insert_header((ETAG, format!("\"avatar-{version}\"")))
         .body(bytes)
@@ -116,10 +131,43 @@ fn response(
 
 #[cfg(test)]
 mod tests {
-    use actix_web::http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+    use actix_web::http::header::{
+        CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+    };
     use actix_web::{http::StatusCode, test as actix_test};
 
-    use super::{AVATAR_QUERY, AVATAR_VERSION_QUERY, response};
+    use super::{AVATAR_QUERY, AVATAR_VERSION_QUERY, picture_type, response};
+
+    #[test]
+    fn a_picture_is_served_as_what_its_bytes_are() {
+        for (bytes, expected) in [
+            (b"\x89PNG\r\n\x1a\n....".as_slice(), "image/png"),
+            (b"\xff\xd8\xff\xe0....", "image/jpeg"),
+            (b"GIF87a....", "image/gif"),
+            (b"GIF89a....", "image/gif"),
+            (b"RIFF\x10\0\0\0WEBPVP8 ", "image/webp"),
+            (b"RIFF\x10\0\0\0WAVEfmt ", "application/octet-stream"),
+            (
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                "application/octet-stream",
+            ),
+            (b"<!doctype html><p>GIF89a", "application/octet-stream"),
+            (b"RIFF", "application/octet-stream"),
+            (b"", "application/octet-stream"),
+        ] {
+            let known = (expected != "application/octet-stream").then_some(expected);
+            assert_eq!(picture_type(bytes), known);
+            let request = actix_test::TestRequest::get()
+                .uri("/api/profile/avatar")
+                .to_http_request();
+            let response = response(&request, bytes.to_vec(), "1");
+            assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), expected);
+            assert_eq!(
+                response.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+        }
+    }
 
     #[test]
     fn revalidation_reads_the_version_without_the_image() {
@@ -143,12 +191,7 @@ mod tests {
         let request = actix_test::TestRequest::get()
             .uri("/api/profile/avatar?v=20260825070000001")
             .to_http_request();
-        let response = response(
-            &request,
-            vec![1, 2, 3],
-            "image/png".to_owned(),
-            "20260825070000001",
-        );
+        let response = response(&request, vec![1, 2, 3], "20260825070000001");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -167,12 +210,7 @@ mod tests {
             .uri("/api/profile/avatar?v=20260825070000001")
             .insert_header((IF_NONE_MATCH, "W/\"avatar-20260825070000001\""))
             .to_http_request();
-        let response = response(
-            &request,
-            vec![1, 2, 3],
-            "image/png".to_owned(),
-            "20260825070000001",
-        );
+        let response = response(&request, vec![1, 2, 3], "20260825070000001");
 
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     }
@@ -182,12 +220,7 @@ mod tests {
         let request = actix_test::TestRequest::get()
             .uri("/api/profile/avatar")
             .to_http_request();
-        let response = response(
-            &request,
-            vec![1, 2, 3],
-            "image/png".to_owned(),
-            "20260825070000001",
-        );
+        let response = response(&request, vec![1, 2, 3], "20260825070000001");
 
         assert_eq!(
             response.headers().get(CACHE_CONTROL).unwrap(),

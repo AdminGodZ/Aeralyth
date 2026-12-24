@@ -13,9 +13,10 @@ use deadpool_postgres::{
 };
 use futures_util::future::{join_all, try_join_all};
 use tokio::sync::{Semaphore, watch};
+use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{NoTls, Row};
 
+use crate::db_tls::DatabaseAddress;
 use crate::observability::Metrics;
 
 tokio::task_local! {
@@ -250,7 +251,10 @@ impl Database {
                 && settings.min_size <= settings.max_size
                 && settings.checkout_queue_capacity >= settings.max_size
         );
-        let mut postgres_config = database_url.parse::<tokio_postgres::Config>()?;
+        let DatabaseAddress {
+            config: mut postgres_config,
+            tls,
+        } = DatabaseAddress::parse(database_url)?;
         postgres_config.connect_timeout(Duration::from_secs(5));
         postgres_config.keepalives(true);
         postgres_config.keepalives_idle(Duration::from_secs(60));
@@ -261,9 +265,9 @@ impl Database {
         );
         // The pool itself only drops connections known to be closed. `checkout`
         // verifies the rest, unless the caller's first statement does so.
-        let manager = Manager::from_config(
+        let manager = Manager::from_connect(
             postgres_config,
-            NoTls,
+            tls,
             ManagerConfig {
                 recycling_method: RecyclingMethod::Fast,
             },
@@ -405,17 +409,6 @@ impl Database {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, DatabaseError> {
         self.run_idempotent(async |client| query_one_cached(client, sql, params).await)
-            .await
-    }
-
-    /// `execute` for a statement that has the same effect run twice as once.
-    /// See [`Self::run_idempotent`].
-    pub async fn execute_idempotent(
-        &self,
-        sql: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<u64, DatabaseError> {
-        self.run_idempotent(async |client| execute_cached(client, sql, params).await)
             .await
     }
 
@@ -794,12 +787,11 @@ pub async fn query_one_dedicated_cached(
 /// a deadpool transaction, whose statement cache raw tokio-postgres clients lack.
 #[cfg(test)]
 pub(crate) async fn test_client(database_url: &str) -> deadpool_postgres::Client {
-    let postgres_config = database_url
-        .parse::<tokio_postgres::Config>()
-        .expect("database URL should parse");
-    let manager = Manager::from_config(
-        postgres_config,
-        NoTls,
+    let DatabaseAddress { config, tls } =
+        DatabaseAddress::parse(database_url).expect("database URL should parse");
+    let manager = Manager::from_connect(
+        config,
+        tls,
         ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         },
@@ -1265,20 +1257,23 @@ mod tests {
             let production = source.split("#[cfg(test)]").next().unwrap();
             for (offset, _) in production.match_indices("_idempotent(") {
                 let statement = production[offset..].chars().take(400).collect::<String>();
-                let writes = ["INSERT", "UPDATE", "DELETE"]
-                    .iter()
-                    .any(|verb| statement.contains(verb));
-                calls.push((name, writes));
-                if writes {
-                    let guarded = production[offset..]
-                        .split_once("&[")
-                        .is_some_and(|(sql, _)| {
-                            sql.contains("ON CONFLICT (token_hash) DO NOTHING")
-                        });
-                    assert!(guarded, "{name} may repeat an unguarded write");
-                }
+                assert!(
+                    !["INSERT", "UPDATE", "DELETE"]
+                        .iter()
+                        .any(|verb| statement.contains(verb)),
+                    "{name} may repeat a write"
+                );
+                calls.push((name, statement.contains("CREATE_SESSION_QUERY")));
             }
         }
+        // Its token is new and unique, and nothing it deletes comes back.
+        let create_session = include_str!("routes/auth.rs")
+            .split_once("const CREATE_SESSION_QUERY")
+            .and_then(|(_, tail)| tail.split_once("\";"))
+            .map(|(sql, _)| sql)
+            .expect("the session statement should remain inspectable");
+        assert!(create_session.contains("ON CONFLICT (token_hash) DO NOTHING"));
+        assert!(!create_session.contains("UPDATE "));
         assert_eq!(
             calls.iter().filter(|(_, writes)| *writes).count(),
             1,

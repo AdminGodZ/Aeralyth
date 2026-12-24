@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +18,7 @@ import {
   collectLocalSelections,
   guessMimeType,
   localNameFor,
+  localNamesFor,
   writeStreamAtomically,
 } from "@/mcp/local-files";
 import {
@@ -137,8 +141,46 @@ describe("local files", () => {
     expect(localNameFor("a/b\\c")).toBe("a_b_c");
     expect(localNameFor("..")).toBe("_");
     expect(localNameFor("  ")).toBe("_");
+    expect(localNameFor(" Q3 report (final).pdf ")).toBe(
+      "Q3 report (final).pdf",
+    );
     expect(guessMimeType("Report.PDF")).toBe("application/pdf");
     expect(guessMimeType("unknown.xyz")).toBe("");
+  });
+
+  it("does not write a name that hides the file or has a meaning", () => {
+    for (const [name, local] of [
+      [".zshrc", "_.zshrc"],
+      [" .zshrc", "_.zshrc"],
+      ["\u200b.zshrc", "_\u200b.zshrc"],
+      [".\u200czshrc", "_.\u200czshrc"],
+      ["...", "_..."],
+      ["a\nb\u001b[2Jc", "a_b_[2Jc"],
+      ["notes.txt", "notes.txt"],
+      ["con.txt", "con.txt"],
+    ]) {
+      expect(localNameFor(name, { platform: "linux" })).toBe(local);
+    }
+    for (const [name, local] of [
+      ["con.txt", "_con.txt"],
+      ["NUL", "_NUL"],
+      ["com1 .log", "_com1 .log"],
+      ["desktop.ini", "_desktop.ini"],
+      ["notes.txt:stream", "notes.txt_stream"],
+      ["report. .", "report_"],
+      ["console.txt", "console.txt"],
+    ]) {
+      expect(localNameFor(name, { platform: "win32" })).toBe(local);
+    }
+    expect(localNameFor(".env", { keeps: (name) => name === ".env" })).toBe(
+      ".env",
+    );
+  });
+
+  it("gives an item that is renamed a name no other item has", () => {
+    expect(localNamesFor([".env", "_.env", "__.ENV", "a.txt", ".Env"])).toEqual(
+      ["___.env", "_.env", "__.ENV", "a.txt", "____.Env"],
+    );
   });
 
   it("collects a folder below its own name and skips .git", async () => {
@@ -198,4 +240,52 @@ describe("local files", () => {
     expect(await readFile(target, "utf8")).toBe("three");
     expect(await readdir(path.dirname(target))).toEqual(["out.txt"]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "makes new files and folders private and keeps the mode of others",
+    async () => {
+      const folder = path.join(directory, "new", "folder");
+      const target = path.join(folder, "out.txt");
+      const modeOf = async (file: string) => (await stat(file)).mode & 0o777;
+      await writeStreamAtomically(target, streamOf("one"), {
+        overwrite: false,
+      });
+      expect(await modeOf(path.join(directory, "new"))).toBe(0o700);
+      expect(await modeOf(folder)).toBe(0o700);
+      expect(await modeOf(target)).toBe(0o600);
+
+      await chmod(target, 0o644);
+      await chmod(folder, 0o755);
+      await writeStreamAtomically(target, streamOf("two"), {
+        overwrite: true,
+      });
+      expect(await modeOf(target)).toBe(0o644);
+      expect(await modeOf(folder)).toBe(0o755);
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "marks downloads for macOS, and nothing else",
+    async () => {
+      const names = Array.from({ length: 20 }, (_, index) => `${index}.txt`);
+      await Promise.all(
+        names.map((name) =>
+          writeStreamAtomically(path.join(directory, name), streamOf(name), {
+            overwrite: false,
+            markAsDownload: true,
+          }),
+        ),
+      );
+      const plain = path.join(directory, "plain.txt");
+      await writeStreamAtomically(plain, streamOf("x"), { overwrite: false });
+      const attributes = (file: string) =>
+        execFileSync("/usr/bin/xattr", ["-l", file], { encoding: "utf8" });
+      for (const name of names) {
+        expect(attributes(path.join(directory, name))).toMatch(
+          /com\.apple\.quarantine: 0081;[0-9a-f]+;Aeralyth;/u,
+        );
+      }
+      expect(attributes(plain)).not.toContain("quarantine");
+    },
+  );
 });

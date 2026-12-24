@@ -1,5 +1,7 @@
+import path from "node:path";
+
 import type { AdminUser, ProfileUpdate, VaultAccount } from "@/mcp/account";
-import { printable } from "@/mcp/printable";
+import { printable, printablePath } from "@/mcp/printable";
 import type { AeralythSession } from "@/mcp/session";
 import type { JsonSchema, ToolDefinition } from "@/mcp/stdio-server";
 import {
@@ -22,6 +24,8 @@ const passwordProperty: JsonSchema = {
   type: "string",
   minLength: 12,
   maxLength: 128,
+  description:
+    "Leave this out, so that the password never appears in this conversation. Only for clients that have to choose it themselves.",
 };
 
 /** A username, with the display name the person chose, if any. */
@@ -135,7 +139,8 @@ export function createAccountTools(
           profile_image: {
             type: "string",
             maxLength: 4096,
-            description: "Local image file for the profile picture.",
+            description:
+              "Local PNG, JPEG, GIF or WebP file of at most 2 MB for the profile picture. The server stores it unencrypted.",
           },
           remove_profile_image: { type: "boolean" },
         },
@@ -219,11 +224,10 @@ export function createAccountTools(
       name: "change_password",
       title: "Change password",
       description:
-        "Change the account password; the vault key is re-wrapped for the new one. Every other session (browsers, devices) is signed out. This server signs in again with the new password and saves it with AERALYTH_PASSWORD_STORE_COMMAND when that is set; otherwise update its password source yourself before it restarts.",
+        "Change the account password. This server makes a strong one, saves it with AERALYTH_PASSWORD_STORE_COMMAND where it reads its own password from, checks that, and only then changes the account; the answer does not contain it. Every other session (browsers, devices) is signed out, and the user needs the new password to sign in there again.",
       inputSchema: {
         type: "object",
         properties: { new_password: passwordProperty },
-        required: ["new_password"],
         additionalProperties: false,
       },
       annotations: {
@@ -235,11 +239,17 @@ export function createAccountTools(
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
+            const given = args.new_password as string | undefined;
             const result = await account.changePassword(
               connection,
-              args.new_password as string,
+              given,
               signal,
             );
+            if (given === undefined) {
+              return text(
+                "Changed the password and saved the new one where this server reads it. Other sessions are signed out. The user finds it in that place, for example the keychain item, to sign in elsewhere.",
+              );
+            }
             return text(
               result.stored
                 ? "Changed the password and saved it for this server. Other sessions are signed out."
@@ -467,7 +477,7 @@ export function createAccountTools(
       name: "admin_create_user",
       title: "Admin: create user",
       description:
-        "Create an account with a password right away, without an invitation. The person sets up their vault (and gets their recovery key) at first sign-in in a browser. Needs an admin account.",
+        "Create an account right away, without an invitation. This server makes a strong password and saves it in a private file on this computer; the answer names the file, not the password. The person chooses a password of their own and sets up their vault (and gets their recovery key) at first sign-in in a browser. Needs an admin account.",
       inputSchema: {
         type: "object",
         properties: {
@@ -475,7 +485,7 @@ export function createAccountTools(
           password: passwordProperty,
           role: roleProperty,
         },
-        required: ["username", "password"],
+        required: ["username"],
         additionalProperties: false,
       },
       annotations: {
@@ -487,14 +497,20 @@ export function createAccountTools(
       handler: (args, { signal }) =>
         session.run(
           async (connection) => {
-            await account.createUser(
+            const file = await account.createUser(
               connection,
               args.username as string,
-              args.password as string,
+              args.password as string | undefined,
               (args.role as "admin" | "user") ?? "user",
               signal,
             );
-            return text(`Created the account ${args.username as string}.`);
+            return text(
+              `Created the account ${args.username as string}.${
+                file
+                  ? ` Its password is in ${printablePath(file, path.sep)}. The user passes it on and then deletes that file.`
+                  : ""
+              }`,
+            );
           },
           { repeatable: false },
         ),

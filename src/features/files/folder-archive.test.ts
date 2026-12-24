@@ -2,10 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  buildFolderArchivePath,
-  requestFolderArchiveManifest,
-} from "@/features/files/folder-archive";
+import { requestFolderArchiveManifest } from "@/features/files/folder-archive";
 import type { FolderArchiveEntry } from "@/lib/api";
 
 function entry(
@@ -32,66 +29,6 @@ function entry(
 
 afterEach(() => {
   vi.unstubAllGlobals();
-});
-
-describe("folder archive paths", () => {
-  it("preserves nested folders beneath the selected folder", () => {
-    const source = entry("folder", "src", "folder", "root");
-    const nested = entry("nested", "features", "folder", source.id);
-    const file = entry("file", "index.ts", "file", nested.id);
-    const entriesById = new Map([
-      [source.id, source],
-      [nested.id, nested],
-      [file.id, file],
-    ]);
-    const namesById = new Map(
-      [...entriesById].map(([id, value]) => [id, value.name]),
-    );
-
-    expect(
-      buildFolderArchivePath({
-        entry: file,
-        entriesById,
-        namesById,
-        rootFolderId: "root",
-        archiveRoot: "project",
-      }),
-    ).toBe("project/src/features/index.ts");
-  });
-
-  it("rejects cycles and entries outside the selected folder", () => {
-    const left = entry("left", "left", "folder", "right");
-    const right = entry("right", "right", "folder", "left");
-    const entriesById = new Map([
-      [left.id, left],
-      [right.id, right],
-    ]);
-    const namesById = new Map([
-      [left.id, left.name],
-      [right.id, right.name],
-    ]);
-
-    expect(() =>
-      buildFolderArchivePath({
-        entry: left,
-        entriesById,
-        namesById,
-        rootFolderId: "root",
-        archiveRoot: "project",
-      }),
-    ).toThrow("contains a cycle");
-
-    const outside = entry("outside", "outside.txt", "file", "missing");
-    expect(() =>
-      buildFolderArchivePath({
-        entry: outside,
-        entriesById: new Map([[outside.id, outside]]),
-        namesById: new Map([[outside.id, outside.name]]),
-        rootFolderId: "root",
-        archiveRoot: "project",
-      }),
-    ).toThrow("outside the selected folder");
-  });
 });
 
 describe("folder archive manifest", () => {

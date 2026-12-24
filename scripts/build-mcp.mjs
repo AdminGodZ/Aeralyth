@@ -1,5 +1,5 @@
-// Bundles the Aeralyth MCP server and its vault worker thread into
-// .mcp-build/, two self-contained ES modules that need only Node.js 22+.
+// Bundles the Aeralyth MCP server and its worker threads into .mcp-build/ (or
+// the folder given), three self-contained ES modules that need only Node.js 22+.
 import { chmod } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,12 +7,13 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const outdir = path.join(root, ".mcp-build");
+const outdir = path.resolve(root, process.argv[2] ?? ".mcp-build");
 
 await build({
   absWorkingDir: root,
   entryPoints: {
     "aeralyth-mcp": "src/mcp/server.ts",
+    "aeralyth-pattern-worker": "src/mcp/pattern-worker.ts",
     "aeralyth-vault-worker": "src/mcp/node-vault-worker.ts",
   },
   outdir,

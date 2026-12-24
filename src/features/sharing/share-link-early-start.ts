@@ -14,7 +14,8 @@ import { VAULT_WORKER_URL } from "@/generated/worker-assets";
  *
  * It repeats the access token derivation of share-link-key.ts, which cannot be
  * loaded any sooner; a test holds the two together. The link key itself stays
- * in the address and is not kept here.
+ * in the address and is not kept here. Who the link says made the item is
+ * checked by the viewer.
  */
 type LinkEarlyStart = { shareId: string; root: Promise<Response> };
 
@@ -30,7 +31,7 @@ export const SHARE_LINK_EARLY_START_SCRIPT = `(function(){try{var s={at:Date.now
   VAULT_WORKER_URL,
 )},{type:"module",name:"aeralyth-vault"});w.addEventListener("error",function(){s.workerFailed=true});s.worker=w}catch(_){}var p=${json(
   SHARE_LINK_PATH_PREFIX,
-)},id=location.pathname.slice(p.length),k=location.hash.slice(1);if(location.pathname.indexOf(p)!==0||!/^shr_[A-Za-z0-9_-]{4,92}$/.test(id)||!/^[A-Za-z0-9_-]{43}$/.test(k))return;var e=new TextEncoder,b=Uint8Array.from(atob(k.replace(/-/g,"+").replace(/_/g,"/")+"="),function(c){return c.charCodeAt(0)});var r=crypto.subtle.importKey("raw",b,"HKDF",false,["deriveBits"]).then(function(h){b.fill(0);return crypto.subtle.deriveBits({name:"HKDF",hash:"SHA-256",salt:e.encode(${json(
+)},id=location.pathname.slice(p.length),k=/^#([A-Za-z0-9_-]{43})(?:\\.[A-Za-z0-9_-]{22})?$/.exec(location.hash);if(location.pathname.indexOf(p)!==0||!/^shr_[A-Za-z0-9_-]{4,92}$/.test(id)||!k)return;var e=new TextEncoder,b=Uint8Array.from(atob(k[1].replace(/-/g,"+").replace(/_/g,"/")+"="),function(c){return c.charCodeAt(0)});var r=crypto.subtle.importKey("raw",b,"HKDF",false,["deriveBits"]).then(function(h){b.fill(0);return crypto.subtle.deriveBits({name:"HKDF",hash:"SHA-256",salt:e.encode(${json(
   SHARE_LINK_ACCESS_SALT,
 )}),info:e.encode(${json(
   SHARE_LINK_ACCESS_INFO_PREFIX,

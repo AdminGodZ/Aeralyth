@@ -11,9 +11,7 @@ const baselines = new Map();
 if (baselineDirectory) {
   for (const file of (await readdir(baselineDirectory)).sort()) {
     if (
-      !/^(?:vault|folder-zip|upload-checksum)\.[a-f0-9]{64}\.worker\.js(?:\.gz)?$/u.test(
-        file,
-      )
+      !/^(?:vault|folder-zip)\.[a-f0-9]{64}\.worker\.js(?:\.gz)?$/u.test(file)
     )
       continue;
     const name = file.replace(/\.gz$/u, "");

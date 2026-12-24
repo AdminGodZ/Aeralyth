@@ -1,10 +1,12 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { NextRequest } from "next/server";
 import { describe, expect, it } from "vitest";
 
-import { config, proxy } from "./proxy";
+import { config, proxy, WORKER_SECURITY_POLICY } from "./proxy";
 
 // Next.js anchors a matcher source to the whole pathname.
-const source = new RegExp(`^${config.matcher[0].source}$`);
+const source = new RegExp(`^${config.matcher[0]}$`);
 const runsProxy = (pathname: string) => source.test(pathname);
 
 describe("security header proxy matcher", () => {
@@ -54,5 +56,96 @@ describe("content security policy", () => {
     expect(policy).toContain("frame-src 'self' blob:;");
     expect(policy).toContain("frame-ancestors 'none'");
     expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+  });
+});
+
+describe("prefetched pages", () => {
+  it("carry the same headers as any other page", () => {
+    // A condition on request headers would let callers opt out of them.
+    expect(config.matcher).toEqual([expect.any(String)]);
+    const response = proxy(
+      new NextRequest("https://cloud.example/files", {
+        headers: { purpose: "prefetch", "next-router-prefetch": "1" },
+      }),
+    );
+    for (const name of [
+      "Content-Security-Policy",
+      "Referrer-Policy",
+      "X-Content-Type-Options",
+      "X-Frame-Options",
+      "Permissions-Policy",
+      "Cross-Origin-Opener-Policy",
+    ]) {
+      expect(response.headers.has(name), name).toBe(true);
+    }
+  });
+});
+
+describe("worker scripts", () => {
+  it("get a policy of their own, the same one Caddy sends", () => {
+    for (const path of ["/download-sw.js", "/workers/vault.worker.js"]) {
+      const response = proxy(new NextRequest(`https://cloud.example${path}`));
+      expect(response.headers.get("Content-Security-Policy")).toBe(
+        WORKER_SECURITY_POLICY,
+      );
+    }
+    expect(
+      readFileSync(
+        resolve(import.meta.dirname, "../deployment/Caddyfile"),
+        "utf8",
+      ),
+    ).toContain(`Content-Security-Policy "${WORKER_SECURITY_POLICY}"`);
+  });
+});
+
+describe("page budget", () => {
+  const open = (address: string, path = "/login", cookie?: string) =>
+    proxy(
+      new NextRequest(`https://cloud.example${path}`, {
+        headers: {
+          "x-forwarded-for": address,
+          ...(cookie ? { cookie } : {}),
+        },
+      }),
+    );
+  /** Opens pages at once until one is refused. */
+  const allowance = (address: string, cookie?: string) => {
+    for (let pages = 0; pages < 5_000; pages += 1) {
+      if (open(address, "/login", cookie).status === 429) return pages;
+    }
+    throw new Error("No page was refused");
+  };
+
+  it("refuses an address that asks for too many pages before rendering", async () => {
+    const pages = allowance("203.0.113.1");
+    expect(pages).toBeGreaterThanOrEqual(300);
+    expect(pages).toBeLessThan(400);
+
+    const refused = open("203.0.113.1", "/s/token");
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(refused.headers.get("x-middleware-next")).toBeNull();
+    expect(refused.headers.get("Content-Security-Policy")).toBeTruthy();
+    expect(await refused.text()).toContain("Try again in a moment");
+
+    // Others, and what is not a page, are unaffected.
+    expect(open("203.0.113.2").status).toBe(200);
+    expect(open("203.0.113.1", "/download-sw.js").status).toBe(200);
+  });
+
+  it("gives signed-in visitors a budget of their own", () => {
+    const visitor = allowance("203.0.113.10");
+    const session = allowance("203.0.113.10", "__Host-aeralyth_session=x");
+    expect(session).toBeGreaterThanOrEqual(visitor * 3);
+    expect(open("203.0.113.10", "/files", "aeralyth_session=x").status).toBe(
+      429,
+    );
+    expect(open("203.0.113.10", "/files", "theme=dark").status).toBe(429);
+  });
+
+  it("counts the addresses of one IPv6 network together", () => {
+    allowance("2001:db8:1:2::1");
+    expect(open("2001:db8:1:2:ffff::9").status).toBe(429);
+    expect(open("2001:db8:1:3::1").status).toBe(200);
   });
 });

@@ -22,6 +22,10 @@ const SCOPE_PATH = "/download-stream/";
 const PLAYER_PATH = `${SCOPE_PATH}player/`;
 const MEDIA_PATH = `${SCOPE_PATH}media/`;
 const ID_PATTERN = /^[0-9a-f]{32}$/;
+// The only types a player needs; it goes by the contents of an untyped one.
+// Anything else, such as a web page, could do more than play.
+const MEDIA_TYPE_PATTERN =
+  /^(?:(?:audio|video)\/[a-z0-9][a-z0-9.+-]*|application\/(?:mp4|ogg|octet-stream))$/;
 // A registered stream that is never requested is released, so an abandoned
 // download cannot pin the page's decryption pipeline.
 const UNCLAIMED_TIMEOUT_MS = 30_000;
@@ -157,6 +161,7 @@ async function mediaRange(event, id) {
   const read = await answer;
   channel.port1.close();
   if (!(read?.blob instanceof Blob)) return failed(404);
+  if (!MEDIA_TYPE_PATTERN.test(read.type)) return failed(415);
   // Shorter than asked when the rest has not arrived; players ask again.
   return new Response(read.blob, {
     status: 206,

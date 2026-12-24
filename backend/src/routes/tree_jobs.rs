@@ -52,13 +52,6 @@ impl Action {
     }
 }
 
-pub(crate) struct EditorAuthorization<'a> {
-    pub id: &'a str,
-    pub token: &'a str,
-    pub access_scope: &'a str,
-    pub recipient_id: Option<&'a str>,
-}
-
 pub(crate) enum MutationResult {
     Complete,
     Missing,
@@ -112,15 +105,12 @@ async fn drain_small_tree(
     Ok(ready)
 }
 
-/// Caller authenticates the actor first. A shared-link caller also supplies its
-/// grant ID so authorization is checked again under the publication lock.
+/// Caller authenticates the owner first.
 pub(crate) async fn mutate(
     db: &Database,
     owner_id: &str,
     root_id: &str,
     action: Action,
-    child_state: Option<&str>,
-    editor_grant: Option<EditorAuthorization<'_>>,
 ) -> Result<MutationResult> {
     let mut client = db.get().await.map_err(crate::db::http_error)?;
     let transaction = client
@@ -155,24 +145,9 @@ pub(crate) async fn mutate(
         if invalid_parent.first().is_some_and(|row| row.get(0)) {
             return Err(error::ErrorConflict("restore the parent folder first"));
         }
-        if let Some(grant) = editor_grant {
-            let authorized = query_opt_cached(&transaction, "WITH RECURSIVE ancestors AS (
-                    SELECT id,parent_id,ARRAY[id]::text[] AS visited_ids,0 AS depth FROM visible_files AS files WHERE id=$1 AND owner_id=$2 AND state='active'
-                    UNION ALL SELECT parent.id,parent.parent_id,child.visited_ids || parent.id,child.depth+1
-                    FROM visible_files AS parent JOIN ancestors AS child ON parent.id=child.parent_id
-                    WHERE parent.owner_id=$2 AND parent.state='active' AND child.depth < 100 AND NOT parent.id=ANY(child.visited_ids)
-                 ) SELECT links.id FROM share_links AS links JOIN ancestors ON ancestors.id=links.root_file_id
-                   WHERE links.id=$3 AND links.owner_id=$2 AND links.permission='editor' AND links.revoked_at IS NULL
-                     AND (links.expires_at IS NULL OR links.expires_at > now()) AND links.root_file_id <> $1 AND links.token_hash=encode(digest($4::text,'sha256'),'hex') AND links.access_scope=$5 AND links.recipient_id IS NOT DISTINCT FROM $6 FOR SHARE OF links",
-                &[&root_id, &owner_id, &grant.id, &grant.token, &grant.access_scope, &grant.recipient_id],
-            ).await.map_err(retryable_database_error)?;
-            if authorized.is_none() {
-                return Err(error::ErrorForbidden("share authorization changed"));
-            }
-        }
         let tree = if root.get::<_, String>("entry_type") == "folder" {
             walk_subtree(&transaction, TreeWalkScope {
-                owner_id, root_id, root_state: Some(action.root_state()), child_state,
+                owner_id, root_id, root_state: Some(action.root_state()), child_state: None,
                 e2ee_state: None, max_nodes: SYNC_NODE_LIMIT,
             }).await.map_err(retryable_database_error)?
         } else {
@@ -185,8 +160,8 @@ pub(crate) async fn mutate(
             requires_job = !drain_small_tree(&transaction, owner_id, &ids).await.map_err(retryable_database_error)?;
         }
         if requires_job {
-            let id: i64 = query_one_cached(&transaction, "INSERT INTO tree_operation_jobs(owner_id,root_id,action,child_state) VALUES($1,$2,$3,$4) RETURNING id",
-                &[&owner_id, &root_id, &action.as_str(), &child_state],
+            let id: i64 = query_one_cached(&transaction, "INSERT INTO tree_operation_jobs(owner_id,root_id,action) VALUES($1,$2,$3) RETURNING id",
+                &[&owner_id, &root_id, &action.as_str()],
             ).await.map_err(retryable_database_error)?.get(0);
             execute_cached(&transaction, "INSERT INTO tree_operation_nodes(job_id,node_id,parent_id,depth,entry_type,expanded)
                  SELECT $1,id,parent_id,0,entry_type,entry_type <> 'folder' FROM files WHERE id=$2 AND owner_id=$3",
@@ -807,9 +782,7 @@ mod tests {
         assert_eq!(active_big, 300, "a deferred tree is left untouched");
 
         // A durable job owns the owner's tree lane; everything defers to it.
-        let job = mutate(&db, owner, "tb_big", Action::Trash, None, None)
-            .await
-            .unwrap();
+        let job = mutate(&db, owner, "tb_big", Action::Trash).await.unwrap();
         assert!(matches!(job, MutationResult::Queued(_)));
         let blocked = mutate_many(&db, owner, &ids(&["tb_a"]), Action::Restore)
             .await
@@ -905,9 +878,7 @@ mod tests {
             db.execute("INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,entry_type) VALUES($1,$1,'root',$1,0,'folder')", &[&owner]).await.unwrap();
             db.execute("INSERT INTO files(id,owner_id,original_name,storage_name,size_bytes,parent_id) SELECT $1||'-'||n,$1,'leaf-'||n,$1||'/'||n,1,$1 FROM generate_series(1,300) n", &[&owner]).await.unwrap();
             assert!(matches!(
-                mutate(&db, owner, owner, Action::Trash, None, None)
-                    .await
-                    .unwrap(),
+                mutate(&db, owner, owner, Action::Trash).await.unwrap(),
                 MutationResult::Queued(_)
             ));
         }
@@ -1062,16 +1033,9 @@ mod tests {
                 .await
                 .unwrap()
                 .get(0);
-            let job_id = match mutate(
-                &db,
-                "usr_tree_job_test",
-                "tree-job-root",
-                action,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
+            let job_id = match mutate(&db, "usr_tree_job_test", "tree-job-root", action)
+                .await
+                .unwrap()
             {
                 MutationResult::Queued(id) => id,
                 _ => panic!("large operation must enqueue"),

@@ -9,7 +9,10 @@ import {
 } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { publishWorkerAsset } from "./worker-asset-store.mjs";
+import {
+  publishWorkerAsset,
+  retireWorkerAssets,
+} from "./worker-asset-store.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const generatedPath = resolve(projectRoot, "src/generated/worker-assets.ts");
@@ -20,7 +23,6 @@ const publicWorkerDirectory = resolve(publicDirectory, "workers");
 const workers = [
   ["VAULT_WORKER_URL", "vault"],
   ["FOLDER_ZIP_WORKER_URL", "folder-zip"],
-  ["UPLOAD_CHECKSUM_WORKER_URL", "upload-checksum"],
 ];
 
 await mkdir(publicWorkerDirectory, { recursive: true });
@@ -65,3 +67,9 @@ const source = [
 
 await mkdir(dirname(generatedPath), { recursive: true });
 await writeFile(generatedPath, source, "utf8");
+
+// Both manifests are written by now, so this release's assets are known.
+const today = new Date().toISOString().slice(0, 10);
+for (const name of await retireWorkerAssets(projectRoot, today)) {
+  console.log(`Dropped ${name}, which no open tab can ask for any more.`);
+}

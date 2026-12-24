@@ -1,10 +1,15 @@
 import {
+  type CredentialSource,
+  createCredential,
+  type PasswordProof,
+  proofOf,
+} from "@/features/auth/account-credentials";
+import {
   type AccountLoginResult,
   enrollOnePassword,
   loginAccount,
 } from "@/features/auth/auth-api";
 import type { SignInPreparation } from "@/features/auth/sign-in-preparation";
-import { randomBytes, toBase64Url } from "@/features/vault/protocol";
 
 export type SignInAttempt = {
   username: string;
@@ -13,33 +18,29 @@ export type SignInAttempt = {
   next?: string;
 };
 
-/** A session, and the credential that proves the password from here on. */
+/** A session, and what proves the password from here on. */
 export type SignedIn = {
   login: AccountLoginResult;
-  credential: string;
+  proof: PasswordProof;
 };
 
 /**
- * Signs in with the credential derived from the password. The password itself
- * stays in the browser, whatever the API answers about the account.
+ * Signs in with what is derived from the password. The password itself stays
+ * in the browser, whatever the API answers about the account.
  */
 export async function signIn(
   { username, password, remember, next }: SignInAttempt,
-  preparation: Pick<SignInPreparation, "accountInfo" | "accountCredential">,
+  preparation: Pick<SignInPreparation, "accountInfo" | "accountProof">,
 ): Promise<SignedIn> {
-  const { salt } = await preparation.accountInfo(username);
-  const credential = await preparation.accountCredential(
-    username,
-    password,
-    salt,
-  );
+  const info = await preparation.accountInfo(username);
+  const proof = await preparation.accountProof(username, password, info);
   const login = await loginAccount({
+    ...proof,
     username,
-    credential,
     remember,
     ...(next ? { next } : {}),
   });
-  return { login, credential };
+  return { login, proof };
 }
 
 /**
@@ -51,10 +52,11 @@ export async function signIn(
  */
 export async function signInWithOlderAccount(
   { username, password, remember, next }: SignInAttempt,
-  derive: (username: string, password: string, salt: string) => Promise<string>,
+  client: CredentialSource,
 ): Promise<SignedIn> {
-  const salt = toBase64Url(randomBytes(16));
-  const credential = await derive(username, password, salt);
+  const created = await createCredential(client, username, password, {
+    keep: true,
+  });
   const login = await loginAccount({
     username,
     legacyPassword: password,
@@ -62,9 +64,8 @@ export async function signInWithOlderAccount(
     ...(next ? { next } : {}),
   });
   await enrollOnePassword(login.csrfToken, {
+    ...created,
     currentPassword: password,
-    credential,
-    salt,
   });
-  return { login, credential };
+  return { login, proof: proofOf(created) };
 }

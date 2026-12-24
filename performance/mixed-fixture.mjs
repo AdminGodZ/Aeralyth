@@ -361,9 +361,8 @@ export async function createMixedFixture({
   const ownerToken = randomBytes(32).toString("hex");
   const recipientToken = randomBytes(32).toString("hex");
   const ownerSet = `${quote(owner)}, ${quote(recipient)}`;
-  const objectPrefix = `users/${owner}/vault/`;
   const providerJobPrefix = `${prefix}/maintenance/`;
-  const jobPredicate = `(starts_with(object_key, ${quote(objectPrefix)}) OR starts_with(object_key, ${quote(providerJobPrefix)}))`;
+  const jobPredicate = `(owner_id = ${quote(owner)} OR starts_with(object_key, ${quote(providerJobPrefix)}))`;
   const keys = generateKeyPairSync("ed25519");
   const publicKey = keys.publicKey
     .export({ format: "der", type: "spki" })
@@ -547,9 +546,9 @@ export async function createMixedFixture({
   async function sample() {
     const output = await sql(`SELECT json_build_object(
       'expiredSessionsRemaining', (SELECT count(*) FROM sessions WHERE user_id = ${quote(owner)} AND expires_at <= now()),
-      'providerJobsRemaining', (SELECT count(*) FROM storage_deletion_jobs WHERE ${jobPredicate}),
+      'providerJobsRemaining', (SELECT count(*) FROM storage_deletion_jobs WHERE ${jobPredicate} AND available_at <= now()),
       'providerJobsFailed', (SELECT count(*) FROM storage_deletion_jobs WHERE ${jobPredicate} AND dead_lettered_at IS NOT NULL),
-      'oldestProviderJobMs', (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)) * 1000, 0) FROM storage_deletion_jobs WHERE ${jobPredicate}),
+      'oldestProviderJobMs', (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(available_at)) * 1000, 0) FROM storage_deletion_jobs WHERE ${jobPredicate} AND available_at <= now()),
       'expiredUploadsRemaining', (SELECT count(*) FROM vault_uploads WHERE owner_id = ${quote(owner)} AND status NOT IN ('published', 'aborted') AND expires_at <= now())
     );`);
     return {
@@ -621,10 +620,12 @@ export async function createMixedFixture({
       if (seeded) {
         // No fixture writer remains. Only keys actually staged or published by this
         // owner enter cleanup; seeded metadata has no provider object to remove.
+        // Their upload addresses are not used again, so nothing waits for them.
         await sql(`BEGIN;
-          INSERT INTO storage_deletion_jobs (object_key, available_at)
-          SELECT object_key, now() FROM vault_uploads WHERE owner_id = ${quote(owner)} AND object_key IS NOT NULL
-          ON CONFLICT (object_key) DO UPDATE SET available_at = LEAST(storage_deletion_jobs.available_at, EXCLUDED.available_at);
+          UPDATE vault_uploads SET write_expires_at = NULL WHERE owner_id = ${quote(owner)};
+          INSERT INTO storage_deletion_jobs (object_key)
+          SELECT object_key FROM vault_uploads WHERE owner_id = ${quote(owner)} AND object_key IS NOT NULL
+          ON CONFLICT (object_key) DO UPDATE SET available_at = now(), recheck_at = NULL;
           DELETE FROM users WHERE id IN (${ownerSet});
           DELETE FROM realtime_outbox WHERE user_id IN (${ownerSet});
           DELETE FROM realtime_events WHERE user_id IN (${ownerSet});

@@ -4,11 +4,10 @@ import { describe, expect, it } from "vitest";
 import { VaultProvider } from "@/features/vault/vault-provider";
 
 describe("VaultProvider rendering", () => {
-  it("preserves its children when encrypted storage is disabled", () => {
+  it("renders its children while the vault is not set up", () => {
     const markup = renderToStaticMarkup(
       <VaultProvider
         csrfToken="test-csrf"
-        e2eeMode="off"
         vaultConfigured={false}
         autoLockMinutes={15}
       >

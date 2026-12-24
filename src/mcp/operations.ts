@@ -1,5 +1,3 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -41,15 +39,28 @@ import {
 } from "@/features/vault/vault-rename";
 import { CallScope, MAX_FOLDER_ENTRIES } from "@/mcp/call-scope";
 import {
+  globMatcher,
+  type LineMatch,
+  lineMatcher,
+  matchingLines,
+} from "@/mcp/line-search";
+import { LocalAccess } from "@/mcp/local-access";
+import {
   collectLocalSelections,
+  createLocalFolder,
   guessMimeType,
+  type LocalNaming,
   type LocalSelection,
   localNameFor,
+  localNameKey,
+  localNamesFor,
   pathKind,
+  pathSegmentFor,
   resolveLocalPath,
   writeStreamAtomically,
 } from "@/mcp/local-files";
 import { inBatches, inOrder } from "@/mcp/ordered";
+import { PatternSearch, type StartPatternWorker } from "@/mcp/pattern-search";
 import {
   isNamed,
   labelOf,
@@ -66,6 +77,7 @@ import {
   messageOf,
   type VaultEntry,
 } from "@/mcp/session";
+import { temporaryFiles } from "@/mcp/temporary-files";
 
 export type Target = { path?: string; id?: string };
 
@@ -174,8 +186,22 @@ export function joinVaultPath(
   return `${parent === "/" ? "" : parent}/${printableName(name)}`;
 }
 
+export type OperationsConfig = {
+  /** Without it, every local folder can be used. */
+  localAccess?: LocalAccess;
+  /** Regular expressions are refused without it. */
+  startPatternWorker?: StartPatternWorker;
+};
+
 export class VaultOperations {
-  constructor(private readonly session: AeralythSession) {}
+  private readonly localAccess: LocalAccess;
+
+  constructor(
+    private readonly session: AeralythSession,
+    private readonly config: OperationsConfig = {},
+  ) {
+    this.localAccess = config.localAccess ?? new LocalAccess();
+  }
 
   /**
    * Finds an item. Every level of a path is checked against a listing
@@ -571,43 +597,84 @@ export class VaultOperations {
     return this.session.ownerOf(connection, node.id, node.share, signal);
   }
 
-  /** Downloads a file, or a folder with everything in it, to this machine. */
+  /**
+   * Downloads a file, or a folder with everything in it, to this machine.
+   * Items whose names mean something to the system are saved under another
+   * name, unless `keepNames` or the destination itself gives that name.
+   */
   async download(
     connection: Connection,
     target: Target,
     {
       destination,
       overwrite,
+      keepNames = [],
       signal,
       progress,
     }: {
       destination: string;
       overwrite: boolean;
+      keepNames?: string[];
       signal?: AbortSignal;
       progress: Progress;
     },
-  ): Promise<{ localPath: string; files: number; bytes: number }> {
+  ): Promise<DownloadResult> {
     const node = await this.resolve(connection, target, signal, {
       listing: MAX_FOLDER_ENTRIES,
       plan: "file",
     });
+    const naming: LocalNaming = {
+      keeps: (name) => keepNames.some((kept) => isNamed(name, kept)),
+    };
     const requested = resolveLocalPath(destination);
+    await this.localAccess.requireAllowed(requested);
     const kind = await pathKind(requested);
+    const name = node.name || "Aeralyth";
+    const localName = localNameFor(name, naming);
     const localPath =
-      kind === "directory"
-        ? path.join(requested, localNameFor(node.name || "Aeralyth"))
-        : requested;
+      kind === "directory" ? path.join(requested, localName) : requested;
     if (kind === "other")
       throw new Error(`${requested} is not a file or folder.`);
+    const renamed =
+      kind === "directory" && localName !== pathSegmentFor(name)
+        ? [{ from: name, to: localName }]
+        : [];
+    return this.save(connection, node, localPath, {
+      overwrite,
+      signal,
+      progress,
+      local: { naming, renamed, markAsDownload: true },
+    });
+  }
+
+  /** Writes a resolved item to `localPath`. */
+  private async save(
+    connection: Connection,
+    node: ResolvedNode,
+    localPath: string,
+    {
+      overwrite,
+      signal,
+      progress,
+      local,
+    }: {
+      overwrite: boolean;
+      signal?: AbortSignal;
+      progress: Progress;
+      local: LocalWriting;
+    },
+  ): Promise<DownloadResult> {
+    const { renamed } = local;
     const totals = { files: 0, bytes: 0 };
     if (node.type === "file") {
       await this.downloadFile(connection, node.id as string, localPath, {
         access: accessOf(node),
         overwrite,
+        markAsDownload: local.markAsDownload,
         signal,
         onBytes: (bytes) => progress(bytes, node.size ?? undefined),
       });
-      return { localPath, files: 1, bytes: node.size ?? 0 };
+      return { localPath, files: 1, bytes: node.size ?? 0, renamed };
     }
     if (!overwrite && (await pathKind(localPath)) !== null) {
       throw new Error(
@@ -616,6 +683,7 @@ export class VaultOperations {
     }
     await this.downloadFolder(connection, node, localPath, {
       overwrite,
+      local,
       signal,
       onFile: (size) => {
         totals.files += 1;
@@ -623,7 +691,7 @@ export class VaultOperations {
         progress(totals.files, undefined, `Downloaded ${totals.files} files`);
       },
     });
-    return { localPath, ...totals };
+    return { localPath, ...totals, renamed };
   }
 
   private async downloadFolder(
@@ -632,10 +700,12 @@ export class VaultOperations {
     localPath: string,
     {
       overwrite,
+      local,
       signal: callerSignal,
       onFile,
     }: {
       overwrite: boolean;
+      local: LocalWriting;
       signal?: AbortSignal;
       onFile(size: number): void;
     },
@@ -650,7 +720,7 @@ export class VaultOperations {
     const writing = new Map<string, Promise<void>>();
     const files = this.withPlans(
       connection,
-      this.localFiles(connection, folder, localPath, signal),
+      this.localFiles(connection, folder, localPath, local, signal),
       () => true,
       signal,
     );
@@ -664,12 +734,13 @@ export class VaultOperations {
           ),
           signal,
         );
-        const key = file.localPath.normalize("NFC").toLowerCase();
+        const key = localNameKey(file.localPath);
         const download = (writing.get(key) ?? Promise.resolve())
           .then(() =>
             this.downloadFile(connection, file.id, file.localPath, {
               access: "owned",
               overwrite,
+              markAsDownload: local.markAsDownload,
               signal,
               // Behind large files a plan's storage address can run out.
               plan: Date.now() - plannedAt < PLAN_USE_MS ? plan : undefined,
@@ -697,6 +768,7 @@ export class VaultOperations {
     connection: Connection,
     folder: ResolvedNode,
     localPath: string,
+    { naming, renamed }: LocalWriting,
     signal: AbortSignal,
   ): AsyncGenerator<
     { id: string; size: number | null; localPath: string },
@@ -711,9 +783,18 @@ export class VaultOperations {
       if (listing.truncated) {
         throw new Error("A folder holds too many items to download at once.");
       }
-      await mkdir(directory, { recursive: true });
-      for (const entry of listing.entries) {
-        const childPath = path.join(directory, localNameFor(entry.name));
+      // A folder that was there already may hold links to other places.
+      await this.localAccess.requireAllowed(directory);
+      await createLocalFolder(directory);
+      const names = listing.entries.map((entry) => entry.name);
+      const localNames = naming
+        ? localNamesFor(names, naming)
+        : names.map(pathSegmentFor);
+      for (const [index, entry] of listing.entries.entries()) {
+        const childPath = path.join(directory, localNames[index]);
+        if (localNames[index] !== pathSegmentFor(entry.name)) {
+          renamed.push({ from: entry.name, to: localNames[index] });
+        }
         if (entry.type === "folder") {
           directories.set(entry.id, childPath);
           continue;
@@ -741,12 +822,14 @@ export class VaultOperations {
     {
       access,
       overwrite,
+      markAsDownload,
       signal,
       plan: fetchedPlan,
       onBytes,
     }: {
       access: VaultAccess;
       overwrite: boolean;
+      markAsDownload: boolean;
       signal?: AbortSignal;
       plan?: VaultDownloadPlan;
       onBytes(bytes: number): void;
@@ -776,7 +859,10 @@ export class VaultOperations {
             onProgress: (percent) =>
               onBytes(Math.round((percent / 100) * manifest.plaintextBytes)),
           });
-    await writeStreamAtomically(localPath, stream, { overwrite });
+    await writeStreamAtomically(localPath, stream, {
+      overwrite,
+      markAsDownload,
+    });
   }
 
   /** Uploads a local file or folder into a vault folder. */
@@ -788,6 +874,7 @@ export class VaultOperations {
       name,
       overwrite,
       includeIgnored,
+      includePrivate = false,
       signal,
       progress,
     }: {
@@ -796,16 +883,49 @@ export class VaultOperations {
       name?: string;
       overwrite: boolean;
       includeIgnored: boolean;
+      /** The user agreed to upload files that hold keys or passwords. */
+      includePrivate?: boolean;
       signal: AbortSignal;
       progress: Progress;
     },
-  ): Promise<{
-    destinationPath: string | null;
-    files: number;
-    bytes: number;
-    skipped: number;
-  }> {
+  ): Promise<UploadResult> {
     const localSource = resolveLocalPath(source);
+    await this.localAccess.requireAllowed(localSource);
+    return this.uploadFrom(connection, localSource, {
+      destination,
+      name,
+      overwrite,
+      includeIgnored,
+      check: includePrivate
+        ? undefined
+        : (selections) => this.localAccess.requireNotPrivate(selections),
+      signal,
+      progress,
+    });
+  }
+
+  private async uploadFrom(
+    connection: Connection,
+    localSource: string,
+    {
+      destination,
+      name,
+      overwrite,
+      includeIgnored,
+      check,
+      signal,
+      progress,
+    }: {
+      destination: Target;
+      name?: string;
+      overwrite: boolean;
+      includeIgnored: boolean;
+      /** Sees the files that would be uploaded before anything is sent. */
+      check?(selections: LocalSelection[]): Promise<void>;
+      signal: AbortSignal;
+      progress: Progress;
+    },
+  ): Promise<UploadResult> {
     const collected = await collectLocalSelections(localSource, {
       maxFiles: MAX_UPLOAD_FILES,
     });
@@ -819,6 +939,7 @@ export class VaultOperations {
         partition.ignoredSelections.length +
         partition.hiddenDirectorySelections.length;
     }
+    await check?.(selections);
     if (name !== undefined) {
       const renamed = checkedName(name);
       selections = selections.map((selection) => {
@@ -1551,13 +1672,23 @@ export class VaultOperations {
       );
     }
     const to = joinVaultPath(folder.path, copyName);
-    const temporary = await mkdtemp(path.join(tmpdir(), "aeralyth-copy-"));
+    const temporary = temporaryFiles.createFolder();
     try {
       const local = path.join(temporary, "item");
-      const downloaded = await this.download(
+      const downloaded = await this.save(
         connection,
-        { id: node.id },
-        { destination: local, overwrite: false, signal, progress },
+        await this.resolve(connection, { id: node.id }, signal, {
+          listing: MAX_FOLDER_ENTRIES,
+          plan: "file",
+        }),
+        local,
+        {
+          overwrite: false,
+          signal,
+          progress,
+          // The copy takes its names from these files.
+          local: { naming: null, renamed: [], markAsDownload: false },
+        },
       );
       if (node.type === "folder" && downloaded.files === 0) {
         if (!existing) {
@@ -1574,8 +1705,7 @@ export class VaultOperations {
       }
       // The download took a while, so the destination is read afresh.
       const upload = { ...connection, scope: new CallScope(false) };
-      await this.upload(upload, {
-        source: local,
+      await this.uploadFrom(upload, local, {
         destination: folder.id === null ? { path: "/" } : { id: folder.id },
         name: copyName,
         overwrite,
@@ -1590,7 +1720,7 @@ export class VaultOperations {
         bytes: downloaded.bytes,
       };
     } finally {
-      await rm(temporary, { recursive: true, force: true });
+      await temporaryFiles.removeFolder(temporary);
     }
   }
 
@@ -1722,20 +1852,66 @@ export class VaultOperations {
       signal?: AbortSignal;
       progress: Progress;
     },
-  ): Promise<{
-    matches: GrepMatch[];
-    filesSearched: number;
-    skipped: number;
-    complete: boolean;
-    /** Whose file was searched, when it is not this account's. */
-    owner: string | null;
-  }> {
+  ): Promise<GrepResult> {
+    const matcher = lineMatcher({ pattern, regex, caseSensitive });
+    const nameFilter = fileGlob ? globMatcher(fileGlob) : null;
+    let find = async (text: string): Promise<LineMatch[]> =>
+      matchingLines(text, matcher, maxMatches);
+    let patterns: PatternSearch | null = null;
+    if (regex) {
+      if (!this.config.startPatternWorker) {
+        throw new Error("Regular expressions cannot be used here.");
+      }
+      // Its thread starts while the first listings are on their way.
+      const search = new PatternSearch(this.config.startPatternWorker, {
+        pattern,
+        regex,
+        caseSensitive,
+      });
+      signal?.addEventListener("abort", () => search.close(), { once: true });
+      patterns = search;
+      find = (text) => search.search(text, maxMatches);
+    }
+    try {
+      return await this.grepWith(connection, target, {
+        find,
+        nameFilter,
+        maxFiles,
+        maxMatches,
+        maxFileBytes,
+        signal,
+        progress,
+      });
+    } finally {
+      patterns?.close();
+    }
+  }
+
+  private async grepWith(
+    connection: Connection,
+    target: Target,
+    {
+      find,
+      nameFilter,
+      maxFiles,
+      maxMatches,
+      maxFileBytes,
+      signal,
+      progress,
+    }: {
+      find(text: string): Promise<LineMatch[]>;
+      nameFilter: ((name: string) => boolean) | null;
+      maxFiles: number;
+      maxMatches: number;
+      maxFileBytes: number;
+      signal?: AbortSignal;
+      progress: Progress;
+    },
+  ): Promise<GrepResult> {
     const start = await this.resolve(connection, target, signal, {
       listing: MAX_FOLDER_ENTRIES,
       plan: "content",
     });
-    const matcher = lineMatcher(pattern, { regex, caseSensitive });
-    const nameFilter = fileGlob ? globMatcher(fileGlob) : null;
     const read = async (entry: GrepFile, plan?: VaultDownloadPlan) => {
       if (entry.size === 0) return [];
       const bytes =
@@ -1754,18 +1930,10 @@ export class VaultOperations {
         ).bytes;
       const text = decodeText(bytes);
       if (text === null) return [];
-      const found: GrepMatch[] = [];
-      for (const [index, line] of text.split(/\r?\n/).entries()) {
-        if (!matcher(line)) continue;
-        found.push({
-          path: labelOf(entry),
-          id: entry.id,
-          line: index + 1,
-          text: line.length > 400 ? `${line.slice(0, 400)}…` : line,
-        });
-        if (found.length >= maxMatches) break;
-      }
-      return found;
+      const label = labelOf(entry);
+      return (await find(text)).map(
+        (match): GrepMatch => ({ path: label, id: entry.id, ...match }),
+      );
     };
     // Counts what was left out before each file, since files are read ahead.
     let left = 0;
@@ -2065,6 +2233,41 @@ export class VaultOperations {
 
 export type ItemFailure = { item: string; error: string };
 
+export type DownloadResult = {
+  localPath: string;
+  files: number;
+  bytes: number;
+  /** Items saved under another name than the one they have in the vault. */
+  renamed: RenamedItem[];
+};
+
+export type RenamedItem = { from: string; to: string };
+
+/** How a download writes its files. */
+type LocalWriting = {
+  /** Null keeps every name, for a folder nobody else looks into. */
+  naming: LocalNaming | null;
+  /** Collects the items that got another name. */
+  renamed: RenamedItem[];
+  markAsDownload: boolean;
+};
+
+export type UploadResult = {
+  destinationPath: string | null;
+  files: number;
+  bytes: number;
+  skipped: number;
+};
+
+export type GrepResult = {
+  matches: GrepMatch[];
+  filesSearched: number;
+  skipped: number;
+  complete: boolean;
+  /** Whose file was searched, when it is not this account's. */
+  owner: string | null;
+};
+
 export type TextEdit = {
   oldText: string;
   newText: string;
@@ -2082,12 +2285,7 @@ type GrepFile = {
   skippedBefore: number;
 };
 
-export type GrepMatch = {
-  path: string;
-  id: string;
-  line: number;
-  text: string;
-};
+export type GrepMatch = LineMatch & { path: string; id: string };
 
 /** Applies exact replacements in order; each must match as described. */
 export function applyTextEdits(
@@ -2116,42 +2314,6 @@ export function applyTextEdits(
     replacements += edit.replaceAll ? count : 1;
   }
   return { text: result, replacements };
-}
-
-export function lineMatcher(
-  pattern: string,
-  { regex, caseSensitive }: { regex: boolean; caseSensitive: boolean },
-): (line: string) => boolean {
-  if (regex) {
-    let expression: RegExp;
-    try {
-      expression = new RegExp(pattern, caseSensitive ? "u" : "iu");
-    } catch (error) {
-      throw new Error(
-        `The pattern is not a valid regular expression: ${messageOf(error)}`,
-      );
-    }
-    return (line) => expression.test(line);
-  }
-  if (caseSensitive) return (line) => line.includes(pattern);
-  const needle = pattern.toLocaleLowerCase();
-  return (line) => line.toLocaleLowerCase().includes(needle);
-}
-
-/** Matches a file name against a glob with * and ? (case-insensitive). */
-export function globMatcher(glob: string): (name: string) => boolean {
-  const source = glob
-    .split("")
-    .map((character) =>
-      character === "*"
-        ? ".*"
-        : character === "?"
-          ? "."
-          : character.replace(/[.+^${}()|[\]\\]/g, "\\$&"),
-    )
-    .join("");
-  const expression = new RegExp(`^${source}$`, "iu");
-  return (name) => expression.test(name);
 }
 
 function accessOf(node: Pick<ResolvedNode, "share">): VaultAccess {

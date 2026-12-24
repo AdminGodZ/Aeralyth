@@ -53,16 +53,22 @@ function inlineJson(value: unknown): string {
   return JSON.stringify(value).replaceAll("<", "\\u003c");
 }
 
+/** What a page that is about to open the dashboard has started for it. */
+export type DashboardVaultStart = {
+  /** Leaves the dashboard the worker and the vault to resume with it. */
+  handOver(material: VaultUnlockMaterial): void;
+  /** Takes back what the dashboard has not picked up. */
+  discard(): void;
+};
+
 /**
  * Does for the dashboard this page is about to open what the inline script
- * does for one that loads as a document: compiles its worker and keeps the
- * unlock material, so the vault resumes as soon as the dashboard renders. The
- * returned function takes both back.
+ * does for one that loads as a document: compiles its worker now, and later
+ * leaves it the unlock material, so the vault resumes as soon as the dashboard
+ * renders.
  */
-export function startVaultForDashboard(
-  material: VaultUnlockMaterial,
-): () => void {
-  const start: VaultEarlyStart = { at: Date.now(), material };
+export function startVaultForDashboard(): DashboardVaultStart {
+  const start: VaultEarlyStart = { at: Date.now() };
   try {
     const worker = new Worker(VAULT_WORKER_URL, {
       type: "module",
@@ -75,13 +81,19 @@ export function startVaultForDashboard(
   } catch {
     // The provider starts its own worker and reports a browser without one.
   }
-  window.__aeralythVaultEarlyStart = start;
-  return () => {
-    if (window.__aeralythVaultEarlyStart === start)
-      window.__aeralythVaultEarlyStart = undefined;
-    start.worker?.terminate();
-    start.worker = undefined;
-    start.material = undefined;
+  return {
+    handOver(material) {
+      start.at = Date.now();
+      start.material = material;
+      window.__aeralythVaultEarlyStart = start;
+    },
+    discard() {
+      if (window.__aeralythVaultEarlyStart === start)
+        window.__aeralythVaultEarlyStart = undefined;
+      start.worker?.terminate();
+      start.worker = undefined;
+      start.material = undefined;
+    },
   };
 }
 

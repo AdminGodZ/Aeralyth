@@ -28,8 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - run: npm run validate:railway
@@ -39,14 +39,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # The commit before this one, which on a pull request is the base branch,
+      # says which worker files are already released.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci --prefer-offline
       - run: npm run worker:build
-      - run: node scripts/verify-worker-release.mjs
+      - run: node scripts/verify-worker-release.mjs --base HEAD^1
       - name: Verify generated worker manifest is current
         run: git diff --exit-code -- src/generated/worker-assets.ts
       - run: npx tsc --noEmit
@@ -75,15 +79,17 @@ jobs:
       AERALYTH_COOKIE_SECURE: "false"
       DATABASE_URL: postgres://aeralyth:aeralyth@127.0.0.1:55434/aeralyth
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # npm only dispatches shell, psql and Python commands. The three
       # database tests that invoke cargo all run on the tree runner.
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: matrix.shard == 'tree'
-      - uses: Swatinem/rust-cache@v2
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.shard == 'tree'
         with:
           workspaces: backend
@@ -126,7 +132,7 @@ jobs:
             2>&1 | tee performance/results/database-audit-2026-09-12/admission-contention.log
       - name: Preserve database and backend regression evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: database-audit-${{ matrix.shard }}-${{ github.sha }}
           path: performance/results/database-audit-2026-09-12/
@@ -174,15 +180,16 @@ jobs:
       AERALYTH_PERF_ROUTING: direct-actix
       DATABASE_URL: postgres://aeralyth:aeralyth@127.0.0.1:5432/aeralyth
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.98.0
           components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: backend
       - run: cargo fmt --manifest-path backend/Cargo.toml --check
@@ -334,7 +341,7 @@ jobs:
           docker rm --force aeralyth-s3-smoke 2>/dev/null || true
       - name: Preserve latency results and artifact identities
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: backend-performance-${{ github.sha }}
           path: |
@@ -348,22 +355,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - uses: ./.github/actions/ci-services
       - name: Cache the matching Chromium shell and FFmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/playwright-core/browsers.json') }}
       # Always install the OS libraries and let Playwright repair partial caches.
       - name: Install headless Chromium for the page-load budgets
         run: npx playwright-core install --with-deps --only-shell chromium
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           load: true
@@ -482,12 +489,12 @@ jobs:
                 })'
             vault_worker_path="$(grep --after-context=1 'VAULT_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"
             zip_worker_path="$(grep --after-context=1 'FOLDER_ZIP_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"
-            checksum_worker_path="$(grep --after-context=1 'UPLOAD_CHECKSUM_WORKER_URL' src/generated/worker-assets.ts | tail --lines=1 | cut --delimiter='"' --fields=2)"
             verify_worker "${vault_worker_path}"
             verify_worker "${zip_worker_path}"
-            verify_worker "${checksum_worker_path}"
             node scripts/test-worker-http.mjs http://127.0.0.1:18081
             node scripts/test-static-http.mjs http://127.0.0.1:18081
+            node scripts/test-edge-http.mjs http://127.0.0.1:18081
+            bash scripts/test-image-isolation.sh aeralyth-production-smoke
             if test "${public_port}" = 8080; then
               # Page loads, navigation and previews in a real browser, held to
               # performance/page-load-budgets.json. Runs before the mixed load
@@ -515,6 +522,16 @@ jobs:
           }
           smoke_port 8080 8081
           smoke_port 8081 18080
+      - name: Verify that the proxy asks for the edge secret
+        env:
+          AERALYTH_EDGE_SECRET: 'ci-only edge secret: 0000000000 + $ % " '''
+        run: |
+          docker run --detach --name aeralyth-edge-smoke \
+            --publish 18082:8080 -e AERALYTH_EDGE_SECRET \
+            aeralyth-ci:latest \
+            caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+          trap 'docker logs aeralyth-edge-smoke; docker rm --force aeralyth-edge-smoke' EXIT
+          node scripts/test-edge-http.mjs http://127.0.0.1:18082 --proxy-only
       - name: Show container log on failure
         if: failure()
         run: |
@@ -529,7 +546,7 @@ jobs:
           docker rm --force aeralyth-s3-smoke 2>/dev/null || true
       - name: Preserve production latency results and artifact identity
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: production-performance-${{ github.sha }}
           path: performance-results/

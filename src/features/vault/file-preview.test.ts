@@ -43,6 +43,8 @@ describe("previewKindOf", () => {
     expect(previewKindOf("archive.zip", "application/zip")).toBeNull();
     expect(previewKindOf("setup.exe", null)).toBeNull();
     expect(previewKindOf("pdf", null)).toBeNull();
+    expect(previewKindOf("notes.constructor", null)).toBeNull();
+    expect(previewKindOf("notes.toString", null)).toBeNull();
   });
 });
 

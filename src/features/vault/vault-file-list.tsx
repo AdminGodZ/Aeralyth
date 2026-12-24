@@ -106,6 +106,7 @@ import {
   type VaultNamePresentation,
   type VaultNameResolution,
 } from "@/features/vault/vault-name-presentation";
+import { VaultOutdatedNotice } from "@/features/vault/vault-outdated-notice";
 import { useVault, VAULT_LOCKING_EVENT } from "@/features/vault/vault-provider";
 import { renameVaultNode } from "@/features/vault/vault-rename";
 import { isAbortError } from "@/lib/abort";
@@ -475,22 +476,27 @@ function useVaultFileListController({
     vault.state,
   ]);
 
+  const references = useMemo(
+    () =>
+      localEntries.flatMap((entry) => {
+        if (entry.e2eeState !== "encrypted") return [];
+        const reference = entryMetadataReference(entry, access);
+        return reference ? [reference] : [];
+      }),
+    [access, localEntries],
+  );
+
   // Names already decrypted in memory render on the first paint instead of a
   // skeleton; the effect above still resolves misses and re-validates. Shared
   // views must not show a name before the server re-validates the grant.
   const peeked = useMemo((): Record<string, ResolvedMetadata> => {
     if (sectionKey === "shared") return {};
-    const references = localEntries.flatMap((entry) => {
-      if (entry.e2eeState !== "encrypted") return [];
-      const reference = entryMetadataReference(entry, access);
-      return reference ? [reference] : [];
-    });
     return Object.fromEntries(
       vault
         .peekMetadata(references)
         .map((result) => [result.nodeId, metadataFromResult(result)]),
     );
-  }, [access, localEntries, sectionKey, vault.peekMetadata]);
+  }, [references, sectionKey, vault.peekMetadata]);
 
   const displayed = useMemo(() => {
     const values = localEntries.map((entry) => {
@@ -1321,6 +1327,7 @@ function useVaultFileListController({
       onPreviewIdChange: setPreviewId,
       onPreviewIntent: previewIntent,
       previewId,
+      references,
       onRename: rename,
       onRenameEntryChange: changeRenameEntry,
       renameEntry,
@@ -1376,6 +1383,7 @@ function VaultFileListView({
   shareEntry,
   currentUserId,
   previewId,
+  references,
   onPreviewIdChange,
   onPreviewIntent,
   renameEntry,
@@ -1423,6 +1431,7 @@ function VaultFileListView({
   shareEntry: ResolvedEntry | null;
   currentUserId: string;
   previewId: string | null;
+  references: VaultMetadataReference[];
   onPreviewIdChange(id: string | null): void;
   onPreviewIntent(
     entry: ResolvedEntry,
@@ -1643,9 +1652,7 @@ function VaultFileListView({
           </>
         )}
       </div>
-      {vault.enabled &&
-      vault.state !== "unlocked" &&
-      vault.state !== "unlocking" ? (
+      {vault.state !== "unlocked" && vault.state !== "unlocking" ? (
         <button
           type="button"
           onClick={vault.requestUnlock}
@@ -1701,6 +1708,13 @@ function VaultFileListView({
             : `${unavailableCount} encrypted items could not be revealed.`}{" "}
           Reload and unlock the vault to try again.
         </p>
+      ) : null}
+      {vault.client && vault.state === "unlocked" && pendingCount === 0 ? (
+        <VaultOutdatedNotice
+          key={currentFolderId}
+          client={vault.client}
+          references={references}
+        />
       ) : null}
       <div className="min-h-0 flex-1 divide-y overflow-auto">
         {displayed.map((entry) => (

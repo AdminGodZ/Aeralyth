@@ -49,6 +49,10 @@ describe.each([
   ["051_share_key_binding.sql", "051-share-key-binding"],
   ["052_metadata_usage.sql", "052-metadata-usage"],
   ["053_finished_uploads.sql", "053-finished-uploads"],
+  ["054_sessions_and_first_passwords.sql", "054-sessions-and-first-passwords"],
+  ["055_storage_release.sql", "055-storage-release"],
+  ["056_password_credentials.sql", "056-password-credentials"],
+  ["059_share_endings.sql", "059-share-endings"],
 ])("%s", (fileName, version) => {
   const migration = readFileSync(resolve(migrationRoot, fileName), "utf8");
 
@@ -80,6 +84,21 @@ describe("one-password authentication migration", () => {
     expect(migration).toContain("auth_version = 0 AND auth_kdf_salt IS NULL");
     expect(migration).toContain(
       "auth_version = 1 AND octet_length(auth_kdf_salt) = 16",
+    );
+  });
+
+  it("gives the second version a salt of its own and leaves the first as it was", () => {
+    const migration = readFileSync(
+      resolve(migrationRoot, "056_password_credentials.sql"),
+      "utf8",
+    );
+
+    expect(migration).toContain("ADD COLUMN password_salt BYTEA;");
+    expect(migration).toContain(
+      "auth_version = 1 AND octet_length(auth_kdf_salt) = 16",
+    );
+    expect(migration).toContain(
+      "auth_version = 2 AND password_salt IS NOT NULL AND octet_length(password_salt) = 16",
     );
   });
 

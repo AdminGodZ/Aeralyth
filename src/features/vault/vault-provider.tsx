@@ -25,6 +25,8 @@ import {
 import { HydratedSubmitButton } from "@/components/ui/hydrated-submit-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { provePassword } from "@/features/auth/account-credentials";
+import { MIN_PASSWORD_BYTES } from "@/features/auth/account-password";
 import { getAccountAuthInfo } from "@/features/auth/auth-api";
 import type { RealtimeChange } from "@/features/realtime/changes";
 import { isVaultNodeId } from "@/features/vault/node-id";
@@ -81,18 +83,11 @@ import {
 import { VaultUnlockPrewarm } from "@/features/vault/vault-unlock-prewarm";
 import { documentStreamed } from "@/lib/document-streamed";
 
-type VaultState =
-  | "off"
-  | "setup"
-  | "locked"
-  | "unlocking"
-  | "unlocked"
-  | "unsupported";
+type VaultState = "setup" | "locked" | "unlocking" | "unlocked" | "unsupported";
 
 type VaultDialogMode = "setup" | "unlock" | "recover";
 
 type VaultContextValue = {
-  enabled: boolean;
   state: VaultState;
   client: VaultCryptoClient | null;
   requestUnlock(): void;
@@ -136,7 +131,6 @@ const VaultContext = createContext<VaultContextValue | null>(null);
 type VaultProviderProps = {
   children: ReactNode;
   csrfToken: string;
-  e2eeMode: "off" | "migrate" | "required";
   vaultConfigured: boolean;
   autoLockMinutes: number;
   onePasswordEnabled?: boolean;
@@ -153,13 +147,11 @@ export function VaultProvider({
 
 function useVaultProviderController({
   csrfToken,
-  e2eeMode,
   vaultConfigured,
   autoLockMinutes,
   onePasswordEnabled = false,
   username,
 }: Omit<VaultProviderProps, "children">) {
-  const enabled = e2eeMode !== "off";
   const clientRef = useRef<VaultCryptoClient | null>(null);
   const nodeOpenFlightsRef = useRef(new Map<string, Promise<VaultManifest>>());
   const [metadataResolver] = useState(() => new VaultMetadataResolver());
@@ -174,7 +166,7 @@ function useVaultProviderController({
   const serverAutoLockMinutesRef = useRef(autoLockMinutes);
   serverAutoLockMinutesRef.current = autoLockMinutes;
   const [state, setState] = useState<VaultState>(
-    enabled ? (vaultConfigured ? "unlocking" : "setup") : "off",
+    vaultConfigured ? "unlocking" : "setup",
   );
   // Setup can transition this value locally before server props refresh.
   // react-doctor-disable-next-line react-doctor/no-derived-useState
@@ -184,7 +176,7 @@ function useVaultProviderController({
   const [activeAutoLockMinutes, setActiveAutoLockMinutes] = useState(() =>
     normalizeVaultAutoLockMinutes(autoLockMinutes),
   );
-  const [dialogOpen, setDialogOpen] = useState(enabled && !vaultConfigured);
+  const [dialogOpen, setDialogOpen] = useState(!vaultConfigured);
   const [mode, setMode] = useState<VaultDialogMode>(
     vaultConfigured ? "unlock" : "setup",
   );
@@ -279,15 +271,13 @@ function useVaultProviderController({
     clearVaultResumeMarkers();
     cancelShareDirectorySyncForLock();
     unlockPrewarm.clearMaterial();
-    if (enabled) {
-      window.dispatchEvent(new Event(VAULT_LOCKING_EVENT));
-      setState(configured ? "locked" : "setup");
-      setMode(configured ? "unlock" : "setup");
-    }
+    window.dispatchEvent(new Event(VAULT_LOCKING_EVENT));
+    setState(configured ? "locked" : "setup");
+    setMode(configured ? "unlock" : "setup");
     metadataResolver.clear();
     nodeOpenFlightsRef.current.clear();
     await clientRef.current?.lock();
-  }, [configured, enabled, metadataResolver, unlockPrewarm]);
+  }, [configured, metadataResolver, unlockPrewarm]);
 
   useEffect(() => {
     setActiveAutoLockMinutes(normalizeVaultAutoLockMinutes(autoLockMinutes));
@@ -304,7 +294,7 @@ function useVaultProviderController({
   }, []);
 
   useEffect(() => {
-    if (!enabled || !vaultConfigured) return;
+    if (!vaultConfigured) return;
     const storage = vaultSessionStorage(serverAutoLockMinutesRef.current);
     const marker = storage ? readVaultResumeMarker(storage) : null;
     let cancelled = false;
@@ -365,13 +355,12 @@ function useVaultProviderController({
     return () => {
       cancelled = true;
     };
-  }, [csrfToken, enabled, getClient, unlockPrewarm, vaultConfigured]);
+  }, [csrfToken, getClient, unlockPrewarm, vaultConfigured]);
 
   // The returned cleanup directly removes both listeners and clears the one
   // timeout that the activity callback is allowed to replace.
   // react-doctor-disable-next-line react-doctor/effect-needs-cleanup
   useEffect(() => {
-    if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const clearTimer = () => {
       if (timer) clearTimeout(timer);
@@ -452,7 +441,7 @@ function useVaultProviderController({
       window.removeEventListener("keydown", activity);
       clearTimer();
     };
-  }, [activeAutoLockMinutes, enabled, lock, state]);
+  }, [activeAutoLockMinutes, lock, state]);
 
   useEffect(() => {
     return () => {
@@ -474,16 +463,16 @@ function useVaultProviderController({
   }, [getClient, prewarmUnlockMaterial, unlockPrewarm]);
 
   useEffect(() => {
-    if (!enabled || !dialogOpen) return;
+    if (!dialogOpen) return;
     prewarmUnlock();
     return () => unlockPrewarm.clearMaterial();
-  }, [dialogOpen, enabled, prewarmUnlock, unlockPrewarm]);
+  }, [dialogOpen, prewarmUnlock, unlockPrewarm]);
 
   const requestUnlock = useCallback(() => {
-    if (!enabled || state === "unlocked" || state === "unlocking") return;
+    if (state === "unlocked" || state === "unlocking") return;
     setMode(configured ? "unlock" : "setup");
     setDialogOpen(true);
-  }, [configured, enabled, state]);
+  }, [configured, state]);
 
   const getDownloadPlans = useCallback(
     (nodeIds: readonly string[], signal?: AbortSignal) =>
@@ -640,15 +629,14 @@ function useVaultProviderController({
         // otherwise the proof comes from signing in again.
         const proof =
           onePasswordEnabled && username
-            ? {
-                currentCredential: await client.deriveAuthCredential(
-                  username,
-                  password,
-                  (await getAccountAuthInfo(username)).salt,
-                ),
-              }
+            ? await provePassword(
+                client,
+                username,
+                password,
+                await getAccountAuthInfo(username),
+              )
             : undefined;
-        const setup = await client.setup(password);
+        const setup = await client.setup(password, proof?.passwordSalt);
         const created = await setupVault(csrfToken, setup.payload, proof);
         configuredRef.current = true;
         setConfigured(true);
@@ -680,7 +668,14 @@ function useVaultProviderController({
         }
         const recovering = client;
         const recovered = await unlockPrewarm.withMaterial((material) =>
-          recovering.recover(recoveryCodeInput, password, material),
+          // The account keeps this salt, so with its password one calculation
+          // goes on serving both.
+          recovering.recover(
+            recoveryCodeInput,
+            password,
+            material,
+            onePasswordEnabled ? material.kdf.salt : undefined,
+          ),
         );
         const rewrapped = await rewrapVault(csrfToken, recovered.payload);
         await beginVaultResumeSession(client, rewrapped.vaultVersion);
@@ -734,7 +729,6 @@ function useVaultProviderController({
 
   const context = useMemo<VaultContextValue>(
     () => ({
-      enabled,
       state,
       client: clientRef.current,
       requestUnlock,
@@ -748,7 +742,6 @@ function useVaultProviderController({
       rememberFolderMetadata,
     }),
     [
-      enabled,
       getDownloadPlans,
       lock,
       invalidateMetadata,
@@ -782,7 +775,7 @@ function useVaultProviderController({
     canClose: state !== "setup" && !newRecoveryCode,
     configured,
     context,
-    dialogOpen: dialogOpen && enabled,
+    dialogOpen,
     error,
     mode,
     newRecoveryCode,
@@ -939,7 +932,9 @@ function VaultProviderView({
                     autoComplete={
                       mode === "unlock" ? "current-password" : "new-password"
                     }
-                    minLength={12}
+                    minLength={
+                      mode === "unlock" ? undefined : MIN_PASSWORD_BYTES
+                    }
                     required
                     autoFocus
                   />
@@ -959,7 +954,7 @@ function VaultProviderView({
                         onPasswordConfirmationChange(event.target.value)
                       }
                       autoComplete="new-password"
-                      minLength={12}
+                      minLength={MIN_PASSWORD_BYTES}
                       required
                     />
                   </div>

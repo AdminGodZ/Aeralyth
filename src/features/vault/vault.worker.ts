@@ -5,6 +5,7 @@ import sodium from "libsodium-wrappers-sumo";
 import {
   ACCOUNT_AUTH_KDF,
   normalizeAccountUsername,
+  PASSWORD_CREDENTIAL_INFO,
 } from "@/features/auth/account-password";
 import { BatchScopedValueCache } from "@/features/vault/batch-scoped-value-cache";
 import {
@@ -24,6 +25,7 @@ import {
   encodeShareEnvelope,
   encodeWrapper,
 } from "@/features/vault/cbor";
+import { withoutDisplayControls } from "@/features/vault/file-names";
 import { incrementalCiphertextLeafHash } from "@/features/vault/incremental-ciphertext-hash";
 import { estimateMetadataBytes } from "@/features/vault/metadata-size";
 import { isVaultNodeId } from "@/features/vault/node-id";
@@ -43,6 +45,7 @@ import {
   fillRandomBytes,
   fromBase64Url,
   merkleRootFromLeaves,
+  padManifest,
   padmeLength,
   planAccess,
   randomBytes,
@@ -52,10 +55,13 @@ import {
   shareAuthorizationVersion,
   toArrayBuffer,
   toBase64Url,
+  unpadManifest,
   utf8,
   VAULT_AAD_SCHEMA_ID,
   VAULT_CRYPTO_CHUNK_BYTES,
   VAULT_FORMAT_VERSION,
+  VAULT_NODE_RECORD_VERSION,
+  VAULT_PADDED_RECORD_VERSION,
   VAULT_SHARE_DIRECTORY_VERSION,
   VAULT_SHARE_ENVELOPE_VERSION,
   VAULT_SUITE_ID,
@@ -77,6 +83,7 @@ import {
   type VaultShareRecipient,
   type VaultUnlockMaterial,
   type VaultWrapperRecord,
+  validManifestNonce,
   verifyWrapperSetProof,
   wipe,
   wrapperSetRoot,
@@ -85,8 +92,10 @@ import {
 import { SessionOperationQueue } from "@/features/vault/session-operation-queue";
 import {
   isShareLinkId,
+  isShareLinkOwner,
   SHARE_LINK_KEY_BYTES,
   shareLinkAccessHash,
+  shareLinkOwner,
 } from "@/features/vault/share-link-key";
 import type {
   VaultCachedMetadataResult,
@@ -112,6 +121,7 @@ import type {
   VaultShareLinkMaterialInput,
   VaultShareLinkMaterialResult,
   VaultShareLinkRevealInput,
+  VaultShareLinkSecret,
   VaultShareMaterialInput,
   VaultShareMaterialProgress,
   VaultShareMaterialResult,
@@ -227,7 +237,16 @@ type StoredVaultResumeSession = {
 /** Where an owned item sits, as stated by the record its owner signed. */
 type OwnedPlacement = { recordVersion: number; parentId: string | null };
 
+/** An item's record as the server returned it. */
+type SeenRecord = { recordVersion: number; recordHash: string };
+
+/** Opened metadata together with the version of the record it came from. */
+type VersionedMetadata = VaultCachedMetadataResult & { recordVersion: number };
+
 type ShareContext = { epoch: number; rootNodeId: string; key: CryptoKey };
+
+/** A password whose key was calculated ahead of the step that needs it. */
+type KeptPassword = { password: string; salt: string; base: CryptoKey };
 
 type MetadataOperation = {
   cancelled: boolean;
@@ -236,6 +255,8 @@ type MetadataOperation = {
 type SerializedManifest = Omit<VaultManifest, "generationId"> & {
   generationId: string;
   access: VaultAccess;
+  /** Missing from entries written before versions were compared. */
+  recordVersion?: number;
 };
 
 const scope = globalThis as unknown as WorkerScope;
@@ -248,8 +269,13 @@ let linkSession: {
   shareId: string;
   epoch: number;
   epochKey: CryptoKey;
+  /** The mark of the only signing key whose items this link opens. */
+  owner: string | null;
 } | null = null;
 let vaultSessionGeneration = 0;
+/** At most the current and the new password of one change; see keepPassword. */
+let keptPasswords: KeptPassword[] = [];
+const MAX_KEPT_PASSWORDS = 2;
 const MAX_NODE_KEY_ENTRIES = 8_192;
 const nodeKeys = new BoundedLruCache<string, CachedNodeKey>(
   MAX_NODE_KEY_ENTRIES,
@@ -258,8 +284,12 @@ const MAX_OWNED_PLACEMENTS = 16_384;
 const ownedPlacements = new BoundedLruCache<string, OwnedPlacement>(
   MAX_OWNED_PLACEMENTS,
 );
+/** The newest record of each item that the server returned while unlocked. */
+const seenRecords = new BoundedLruCache<string, SeenRecord>(
+  MAX_OWNED_PLACEMENTS,
+);
 const nodeOpenFlights = new Map<string, Promise<OpenedPlan>>();
-const metadataMemoryCache = new Map<string, VaultCachedMetadataResult>();
+const metadataMemoryCache = new Map<string, VersionedMetadata>();
 // Only exact, verified download plans are reused. Large plans bypass the
 // cache so envelope/proof data cannot crowd out the metadata budget.
 const verifiedDownloads = new BoundedLruCache<string, OpenedPlan>(8);
@@ -338,9 +368,23 @@ async function dispatch(
           ),
         },
       };
+    case "derivePasswordCredential":
+      return {
+        result: {
+          type: "derivePasswordCredential",
+          credential: await derivePasswordCredential(
+            request.password,
+            request.salt,
+            request.keep,
+          ),
+        },
+      };
     case "setup":
       return {
-        result: { type: "setup", result: await setupVault(request.password) },
+        result: {
+          type: "setup",
+          result: await setupVault(request.password, request.salt),
+        },
       };
     case "unlock":
       return {
@@ -379,6 +423,7 @@ async function dispatch(
             request.recoveryCode,
             request.newPassword,
             request.material,
+            request.newSalt,
           ),
         },
       };
@@ -390,11 +435,13 @@ async function dispatch(
             request.currentPassword,
             request.newPassword,
             request.material,
+            request.newSalt,
           ),
         },
       };
     case "lock": {
       const resumeSessionId = activeResumeSessionId;
+      keptPasswords = [];
       lockVault();
       if (resumeSessionId) {
         await deleteVaultResumeSession(resumeSessionId).catch(() => undefined);
@@ -550,6 +597,16 @@ async function dispatch(
           result: await moveNode(request.input),
         },
       };
+    case "findOutdated":
+      return {
+        result: {
+          type: "findOutdated",
+          nodeIds: await findOutdated(request.references),
+        },
+      };
+    case "acceptOutdated":
+      await acceptOutdated(request.nodeIds);
+      return { result: { type: "acceptOutdated" } };
     case "forgetMove":
       forgetMove(request.nodeId, request.recordVersion);
       return { result: { type: "forgetMove" } };
@@ -630,10 +687,10 @@ async function dispatch(
       };
     }
     case "revealShareLinkKey": {
-      const linkKey = await revealShareLinkKey(request.input);
+      const secret = await revealShareLinkKey(request.input);
       return {
-        result: { type: "revealShareLinkKey", result: { linkKey } },
-        transfer: transferableBuffers([linkKey]),
+        result: { type: "revealShareLinkKey", result: secret },
+        transfer: transferableBuffers([secret.linkKey]),
       };
     }
     case "bindShareKey": {
@@ -757,25 +814,87 @@ function deriveAuthCredential(
   }
 }
 
-async function setupVault(password: string): Promise<VaultSetupResult> {
+/**
+ * What proves the password to the server. It comes from the same calculation
+ * as the key that opens the vault, so guessing against the one the server
+ * stores costs as much as guessing against the vault itself, and an account
+ * can be renamed without changing it.
+ *
+ * `keep` holds the calculation for the step that needs it next: opening,
+ * creating or re-wrapping the vault with this password and salt.
+ */
+async function derivePasswordCredential(
+  password: string,
+  encodedSalt: string,
+  keep: boolean,
+): Promise<string> {
+  const salt = accountSalt(encodedSalt);
+  let credential: Uint8Array | null = null;
+  try {
+    const base = await derivePasswordBase(password, salt);
+    if (keep) keepPassword({ password, salt: encodedSalt, base });
+    credential = await deriveKeyMaterial(base, salt, PASSWORD_CREDENTIAL_INFO);
+    return toBase64Url(credential);
+  } finally {
+    wipe(salt, credential);
+  }
+}
+
+function accountSalt(encoded: string): Uint8Array {
+  const salt = fromBase64Url(encoded);
+  if (salt.length !== 16) {
+    throw new Error("The account authentication parameters are invalid.");
+  }
+  return salt;
+}
+
+function keepPassword(kept: KeptPassword): void {
+  keptPasswords = [
+    ...keptPasswords.filter(
+      ({ password, salt }) => password !== kept.password || salt !== kept.salt,
+    ),
+    kept,
+  ].slice(-MAX_KEPT_PASSWORDS);
+}
+
+/** The key a password gives with a salt, calculated unless it was kept. */
+async function derivePasswordBase(
+  password: string,
+  salt: Uint8Array,
+): Promise<CryptoKey> {
+  const encodedSalt = toBase64Url(salt);
+  const kept = keptPasswords.find(
+    (entry) => entry.password === password && entry.salt === encodedSalt,
+  );
+  if (kept) return kept.base;
+  const material = derivePasswordMaterial(password, salt);
+  try {
+    return await importHkdf(material);
+  } finally {
+    wipe(material);
+  }
+}
+
+async function setupVault(
+  password: string,
+  salt?: string,
+): Promise<VaultSetupResult> {
   validatePassword(password);
   await preflightArgon2id();
   lockVault();
 
   const rootMaterial = randomBytes(32);
   const recoveryMaterial = randomBytes(32);
-  const kdfSalt = randomBytes(16);
+  const kdfSalt = salt ? accountSalt(salt) : randomBytes(16);
   const recoverySalt = randomBytes(16);
   const passwordWrapperId = randomBytes(16);
   const recoveryWrapperId = randomBytes(16);
   const identityRecordId = randomBytes(16);
   const accountStateRecordId = randomBytes(16);
-  let passwordKeyMaterial: Uint8Array | null = null;
   let importedRoot: CryptoKey | null = null;
 
   try {
-    passwordKeyMaterial = derivePasswordMaterial(password, kdfSalt);
-    const passwordBase = await importHkdf(passwordKeyMaterial);
+    const passwordBase = await derivePasswordBase(password, kdfSalt);
     const recoveryBase = await importHkdf(recoveryMaterial);
     const [passwordCiphertext, recoveryCiphertext] = await Promise.all([
       wrapRootMaterial(
@@ -859,6 +978,7 @@ async function setupVault(password: string): Promise<VaultSetupResult> {
       encryptedAccountState: toBase64Url(accountStateCiphertext),
     };
 
+    keptPasswords = [];
     return {
       payload,
       recoveryCode: bs58check.encode(recoveryMaterial),
@@ -872,7 +992,6 @@ async function setupVault(password: string): Promise<VaultSetupResult> {
     wipe(
       rootMaterial,
       recoveryMaterial,
-      passwordKeyMaterial,
       kdfSalt,
       recoverySalt,
       passwordWrapperId,
@@ -891,12 +1010,10 @@ async function unlockVault(
   lockVault();
   const salt = fromBase64Url(material.kdf.salt);
   const wrapperId = fromBase64Url(material.passwordWrapper.id);
-  let passwordMaterial: Uint8Array | null = null;
   let rootMaterial: Uint8Array | null = null;
 
   try {
-    passwordMaterial = derivePasswordMaterial(password, salt);
-    const passwordBase = await importHkdf(passwordMaterial);
+    const passwordBase = await derivePasswordBase(password, salt);
     rootMaterial = await unwrapRootMaterial(
       fromBase64Url(material.passwordWrapper.ciphertext),
       passwordBase,
@@ -906,6 +1023,7 @@ async function unlockVault(
       material.vaultVersion,
     );
     await installUnlockedMaterial(rootMaterial, material);
+    keptPasswords = [];
     return {
       vaultVersion: material.vaultVersion,
       identityFingerprint: material.identity.fingerprintSha256,
@@ -917,7 +1035,7 @@ async function unlockVault(
     }
     throw error;
   } finally {
-    wipe(salt, wrapperId, passwordMaterial, rootMaterial);
+    wipe(salt, wrapperId, rootMaterial);
   }
 }
 
@@ -925,6 +1043,7 @@ async function rewrapVaultPassword(
   currentPassword: string,
   newPassword: string,
   material: VaultUnlockMaterial,
+  newSalt?: string,
 ): Promise<VaultPasswordRewrapResult> {
   assertUnlockMaterial(material);
   validatePassword(newPassword);
@@ -932,18 +1051,15 @@ async function rewrapVaultPassword(
 
   const currentSalt = fromBase64Url(material.kdf.salt);
   const currentWrapperId = fromBase64Url(material.passwordWrapper.id);
-  const nextSalt = randomBytes(16);
+  const nextSalt = newSalt ? accountSalt(newSalt) : randomBytes(16);
   const nextWrapperId = randomBytes(16);
-  let currentPasswordMaterial: Uint8Array | null = null;
-  let nextPasswordMaterial: Uint8Array | null = null;
   let rootMaterial: Uint8Array | null = null;
 
   try {
-    currentPasswordMaterial = derivePasswordMaterial(
+    const currentPasswordBase = await derivePasswordBase(
       currentPassword,
       currentSalt,
     );
-    const currentPasswordBase = await importHkdf(currentPasswordMaterial);
     rootMaterial = await unwrapRootMaterial(
       fromBase64Url(material.passwordWrapper.ciphertext),
       currentPasswordBase,
@@ -954,8 +1070,7 @@ async function rewrapVaultPassword(
     );
     await installUnlockedMaterial(rootMaterial, material);
 
-    nextPasswordMaterial = derivePasswordMaterial(newPassword, nextSalt);
-    const nextPasswordBase = await importHkdf(nextPasswordMaterial);
+    const nextPasswordBase = await derivePasswordBase(newPassword, nextSalt);
     const unsignedPayload: Omit<VaultPasswordRewrapPayload, "proofSignature"> =
       {
         expectedVaultVersion: material.vaultVersion,
@@ -985,6 +1100,7 @@ async function rewrapVaultPassword(
       proof,
       requireIdentity().ed25519PrivateKey,
     );
+    keptPasswords = [];
     try {
       return {
         payload: {
@@ -1005,15 +1121,7 @@ async function rewrapVaultPassword(
     }
     throw error;
   } finally {
-    wipe(
-      currentSalt,
-      currentWrapperId,
-      nextSalt,
-      nextWrapperId,
-      currentPasswordMaterial,
-      nextPasswordMaterial,
-      rootMaterial,
-    );
+    wipe(currentSalt, currentWrapperId, nextSalt, nextWrapperId, rootMaterial);
   }
 }
 
@@ -1208,6 +1316,7 @@ async function recoverVault(
   recoveryCode: string,
   newPassword: string,
   material: VaultUnlockMaterial,
+  newSalt?: string,
 ): Promise<VaultRecoveryResult> {
   assertUnlockMaterial(material);
   validatePassword(newPassword);
@@ -1240,7 +1349,9 @@ async function recoverVault(
       rootMaterial,
       material.vaultVersion,
       true,
+      newSalt,
     );
+    keptPasswords = [];
     return payload;
   } catch (error) {
     lockVault();
@@ -1258,19 +1369,18 @@ async function buildRewrapPayload(
   rootMaterial: Uint8Array,
   currentVaultVersion: number,
   recovery: boolean,
+  salt?: string,
 ): Promise<VaultRecoveryResult> {
   const newVersion = currentVaultVersion + 1;
-  const kdfSalt = randomBytes(16);
+  const kdfSalt = salt ? accountSalt(salt) : randomBytes(16);
   const recoverySalt = randomBytes(16);
   const passwordWrapperId = randomBytes(16);
   const recoveryWrapperId = randomBytes(16);
   const accountStateRecordId = randomBytes(16);
   const newRecoveryMaterial = randomBytes(32);
-  let passwordMaterial: Uint8Array | null = null;
 
   try {
-    passwordMaterial = derivePasswordMaterial(password, kdfSalt);
-    const passwordBase = await importHkdf(passwordMaterial);
+    const passwordBase = await derivePasswordBase(password, kdfSalt);
     const recoveryBase = await importHkdf(newRecoveryMaterial);
     const activeRoot = requireRootKey();
     const unsignedPayload: Omit<VaultRewrapPayload, "proofSignature"> = {
@@ -1343,7 +1453,6 @@ async function buildRewrapPayload(
       recoveryWrapperId,
       accountStateRecordId,
       newRecoveryMaterial,
-      passwordMaterial,
     );
   }
 }
@@ -1449,6 +1558,7 @@ function lockVault(): void {
   activeResumeSessionId = null;
   nodeKeys.clear();
   ownedPlacements.clear();
+  seenRecords.clear();
   nodeOpenFlights.clear();
   verifiedDownloads.clear();
   shareEpochKeys.clear();
@@ -1776,36 +1886,18 @@ async function finalizeEncryption(
     throw new Error("Not all plaintext chunks were encrypted.");
   }
 
-  const manifestPlaintext = encodeManifest(session.manifest);
-  const manifestAad = encodeRecordAad(
-    "manifest",
-    session.nodeId,
-    session.recordVersion,
-  );
   let encryptedManifest: Uint8Array | null = null;
   let manifestHash: Uint8Array | null = null;
   let ciphertextMerkleRoot: Uint8Array | null = null;
   let wrapperHashes: Uint8Array[] = [];
   let completed = false;
   try {
-    const manifestKey = await deriveAesKey(
+    const sealed = await sealManifest(
       session.nodeKey,
-      session.generationId,
-      `aeralyth/manifest/v1/${session.nodeId}/${session.recordVersion}`,
+      session,
+      session.manifest,
     );
-    assertEncryptionSessionActive(sessionId, session);
-    encryptedManifest = new Uint8Array(
-      await crypto.subtle.encrypt(
-        {
-          name: "AES-GCM",
-          iv: asBufferSource(zeroNonce()),
-          additionalData: asBufferSource(manifestAad),
-          tagLength: 128,
-        },
-        manifestKey,
-        asBufferSource(manifestPlaintext),
-      ),
-    );
+    encryptedManifest = sealed.encryptedManifest;
     assertEncryptionSessionActive(sessionId, session);
     const canonicalWrappers = [session.ownerWrapper];
     const decodedWrappers = canonicalWrappers.map(decodeWrapper);
@@ -1816,13 +1908,13 @@ async function finalizeEncryption(
     ciphertextMerkleRoot = await merkleRootFromLeaves(session.leaves);
     assertEncryptionSessionActive(sessionId, session);
     const bootstrap: VaultBootstrapRecord = {
-      formatVersion: VAULT_FORMAT_VERSION,
+      formatVersion: sealed.formatVersion,
       suiteId: VAULT_SUITE_ID,
       aadSchemaId: VAULT_AAD_SCHEMA_ID,
       nodeId: session.nodeId,
       generationNumber: session.generationNumber,
       generationId: session.generationId,
-      manifestIv: zeroNonce(),
+      manifestIv: sealed.manifestIv,
       wrapperIds: decodedWrappers.map((wrapper) => wrapper.wrapperId),
       ciphertextLength: session.ciphertextLength,
       signerKeyVersion: activeIdentity.keyVersion,
@@ -1862,8 +1954,6 @@ async function finalizeEncryption(
     return complete;
   } finally {
     wipe(
-      manifestPlaintext,
-      manifestAad,
       manifestHash,
       ciphertextMerkleRoot,
       ...wrapperHashes,
@@ -1999,9 +2089,11 @@ async function createShareDirectory(
 
 async function openPlan(plan: VaultMetadataPlan): Promise<VaultOpenPlanResult> {
   const { manifest } = await openAndVerifyPlanSingleFlight(plan);
-  const cached: VaultCachedMetadataResult = {
+  rememberRecord(plan);
+  const cached: VersionedMetadata = {
     status: "ready",
     nodeId: plan.nodeId,
+    recordVersion: plan.recordVersion,
     recordHash: plan.recordHash,
     access: planAccess(plan),
     manifest,
@@ -2036,6 +2128,7 @@ async function getCachedMetadata(
     ) {
       metadataMemoryCache.delete(key);
       metadataMemoryCache.set(key, cached);
+      rememberRecord(cached);
       resolved.set(key, cached);
     } else {
       persistentMisses.push(reference);
@@ -2044,11 +2137,12 @@ async function getCachedMetadata(
 
   if (persistentMisses.length > 0) {
     const persisted = await readPersistentMetadata(persistentMisses).catch(
-      () => [] as VaultCachedMetadataResult[],
+      () => [] as VersionedMetadata[],
     );
     assertVaultSession(sessionGeneration);
     for (const cached of persisted) {
       rememberMetadata(cached);
+      rememberRecord(cached);
       resolved.set(
         metadataCacheEntryKey(cached.nodeId, cached.recordHash),
         cached,
@@ -2145,7 +2239,7 @@ async function openMetadataPlans(
 function persistCompletedMetadataOperation(
   operation: MetadataOperation,
   sessionGeneration: number,
-  results: VaultCachedMetadataResult[],
+  results: VersionedMetadata[],
 ): void {
   setTimeout(() => {
     if (
@@ -2201,15 +2295,18 @@ async function openMetadataPlanSet(
             assertMetadataOperationActive(operation, sessionGeneration);
           });
           assertMetadataOperationActive(operation, sessionGeneration);
+          // An older record is still listed; `findOutdated` reports it.
+          rememberRecord(plan);
           return {
             index,
             result: {
               status: "ready",
               nodeId: plan.nodeId,
+              recordVersion: plan.recordVersion,
               recordHash: plan.recordHash,
               access: planAccess(plan),
               manifest,
-            } satisfies VaultMetadataOpenResult,
+            } satisfies VersionedMetadata,
           };
         } catch (failure) {
           assertMetadataOperationActive(operation, sessionGeneration);
@@ -2256,14 +2353,15 @@ function cancelMetadataOperation(operationId: number): void {
 }
 
 function readyMetadataResults(
-  results: VaultMetadataOpenResult[],
-): VaultCachedMetadataResult[] {
+  results: Array<VaultMetadataOpenResult | VersionedMetadata>,
+): VersionedMetadata[] {
   return results.filter(
-    (result): result is VaultCachedMetadataResult => result.status === "ready",
+    (result): result is VersionedMetadata =>
+      result.status === "ready" && "recordVersion" in result,
   );
 }
 
-function rememberMetadata(result: VaultCachedMetadataResult): void {
+function rememberMetadata(result: VersionedMetadata): void {
   const key = metadataCacheEntryKey(result.nodeId, result.recordHash);
   const previous = metadataRevision.get(result.nodeId);
   if (previous) evictMetadata(previous);
@@ -2351,23 +2449,88 @@ function metadataCacheEntryKey(nodeId: string, recordHash: string): string {
   return `${nodeId}:${recordHash}`;
 }
 
-async function readPersistentMetadata(
-  references: VaultMetadataReference[],
-): Promise<VaultCachedMetadataResult[]> {
-  if (typeof indexedDB === "undefined" || references.length === 0) return [];
-  const { key, namespace } = requireMetadataCacheMaterial();
+/** The stored entry of each item, still encrypted. */
+async function readStoredMetadata(
+  nodeIds: string[],
+): Promise<Array<StoredMetadataRecord | undefined>> {
+  if (typeof indexedDB === "undefined" || nodeIds.length === 0) return [];
+  const { namespace } = requireMetadataCacheMaterial();
   const database = await openMetadataDatabase();
   const transaction = database.transaction(METADATA_CACHE_STORE, "readonly");
   const store = transaction.objectStore(METADATA_CACHE_STORE);
   const stored = await Promise.all(
-    references.map((reference) =>
+    nodeIds.map((nodeId) =>
       requestResult<StoredMetadataRecord | undefined>(
-        store.get(persistentMetadataKey(namespace, reference)),
+        store.get(persistentMetadataKey(namespace, { nodeId })),
       ),
     ),
   );
   await transactionComplete(transaction);
+  return stored;
+}
 
+async function openStoredMetadata(
+  stored: StoredMetadataRecord,
+): Promise<ReturnType<typeof deserializeCachedManifest> | null> {
+  const { key, namespace } = requireMetadataCacheMaterial();
+  if (stored.namespace !== namespace) return null;
+  const aad = metadataCacheAad(namespace, stored.nodeId, stored.recordHash);
+  try {
+    const plaintext = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: stored.iv,
+          additionalData: asBufferSource(aad),
+          tagLength: 128,
+        },
+        key,
+        stored.ciphertext,
+      ),
+    );
+    try {
+      return deserializeCachedManifest(plaintext);
+    } finally {
+      wipe(plaintext);
+    }
+  } catch {
+    return null;
+  } finally {
+    wipe(aad);
+  }
+}
+
+/** Whether a stored entry holds a newer record than the one given. */
+async function hasNewerRecord(
+  stored: StoredMetadataRecord | undefined,
+  record: SeenRecord & { nodeId: string },
+): Promise<boolean> {
+  if (
+    !stored ||
+    stored.nodeId !== record.nodeId ||
+    stored.recordHash === record.recordHash
+  ) {
+    return false;
+  }
+  const opened = await openStoredMetadata(stored);
+  if (!opened) return false;
+  wipe(opened.manifest.generationId);
+  return (
+    opened.recordVersion !== null &&
+    isOutdated(
+      { recordVersion: opened.recordVersion, recordHash: stored.recordHash },
+      record,
+    )
+  );
+}
+
+async function readPersistentMetadata(
+  references: VaultMetadataReference[],
+): Promise<VersionedMetadata[]> {
+  const stored = await readStoredMetadata(
+    references.map(({ nodeId }) => nodeId),
+  );
+  const unversioned: VersionedMetadata[] = [];
   const cached = await mapWithConcurrency(
     references.map((reference, index) => ({
       reference,
@@ -2377,76 +2540,55 @@ async function readPersistentMetadata(
     async ({ reference, stored: record }) => {
       if (
         !record ||
-        record.namespace !== namespace ||
         record.nodeId !== reference.nodeId ||
         record.recordHash !== reference.recordHash
       ) {
         return null;
       }
-      const aad = metadataCacheAad(
-        namespace,
-        reference.nodeId,
-        reference.recordHash,
-      );
-      try {
-        const plaintext = new Uint8Array(
-          await crypto.subtle.decrypt(
-            {
-              name: "AES-GCM",
-              iv: record.iv,
-              additionalData: asBufferSource(aad),
-              tagLength: 128,
-            },
-            key,
-            record.ciphertext,
-          ),
-        );
-        try {
-          const { access, manifest } = deserializeCachedManifest(plaintext);
-          if (
-            access !== reference.access ||
-            toBase64Url(manifest.generationId) !== reference.generationId
-          ) {
-            wipe(manifest.generationId);
-            return null;
-          }
-          return {
-            status: "ready",
-            nodeId: reference.nodeId,
-            recordHash: reference.recordHash,
-            access,
-            manifest,
-          } satisfies VaultCachedMetadataResult;
-        } finally {
-          wipe(plaintext);
-        }
-      } catch {
+      const opened = await openStoredMetadata(record);
+      if (!opened) return null;
+      const { access, manifest } = opened;
+      if (
+        access !== reference.access ||
+        toBase64Url(manifest.generationId) !== reference.generationId
+      ) {
+        wipe(manifest.generationId);
         return null;
-      } finally {
-        wipe(aad);
       }
+      const result: VersionedMetadata = {
+        status: "ready",
+        nodeId: reference.nodeId,
+        recordVersion: opened.recordVersion ?? reference.recordVersion,
+        recordHash: reference.recordHash,
+        access,
+        manifest,
+      };
+      if (opened.recordVersion === null) unversioned.push(result);
+      return result;
     },
   );
+  void writePersistentMetadata(unversioned).catch(() => undefined);
   return cached.filter(
-    (result): result is VaultCachedMetadataResult => result !== null,
+    (result): result is VersionedMetadata => result !== null,
   );
 }
 
 async function writePersistentMetadata(
-  results: VaultCachedMetadataResult[],
+  results: VersionedMetadata[],
 ): Promise<void> {
   if (typeof indexedDB === "undefined" || results.length === 0) return;
   const { key, namespace } = requireMetadataCacheMaterial();
   const databasePromise = openMetadataDatabase();
+  const stored = await readStoredMetadata(results.map(({ nodeId }) => nodeId));
   const records = await mapWithConcurrency(
     results,
     MAX_METADATA_DECRYPTION_CONCURRENCY,
-    async (result): Promise<StoredMetadataRecord> => {
+    async (result, index): Promise<StoredMetadataRecord | null> => {
+      // A newer entry stays, so that an older record is still noticed later.
+      if (await hasNewerRecord(stored[index], result)) return null;
       const iv = randomBytes(12);
       const aad = metadataCacheAad(namespace, result.nodeId, result.recordHash);
-      const plaintext = utf8(
-        JSON.stringify(serializeCachedManifest(result.manifest, result.access)),
-      );
+      const plaintext = utf8(JSON.stringify(serializeCachedManifest(result)));
       try {
         const ciphertext = await crypto.subtle.encrypt(
           {
@@ -2467,7 +2609,8 @@ async function writePersistentMetadata(
           ciphertext,
         };
       } finally {
-        wipe(iv, aad, plaintext);
+        // The entry keeps the buffer behind `iv`, which is not a secret.
+        wipe(aad, plaintext);
       }
     },
   );
@@ -2475,7 +2618,7 @@ async function writePersistentMetadata(
   const database = await databasePromise;
   const transaction = database.transaction(METADATA_CACHE_STORE, "readwrite");
   const store = transaction.objectStore(METADATA_CACHE_STORE);
-  for (const record of records) store.put(record);
+  for (const record of records) if (record) store.put(record);
   await transactionComplete(transaction);
 }
 
@@ -2508,20 +2651,23 @@ function metadataCacheAad(
   );
 }
 
-function serializeCachedManifest(
-  manifest: VaultManifest,
-  access: VaultAccess,
-): SerializedManifest {
+function serializeCachedManifest({
+  manifest,
+  access,
+  recordVersion,
+}: VersionedMetadata): SerializedManifest {
   return {
     ...manifest,
     generationId: toBase64Url(manifest.generationId),
     access,
+    recordVersion,
   };
 }
 
 function deserializeCachedManifest(plaintext: Uint8Array): {
   access: VaultAccess;
   manifest: VaultManifest;
+  recordVersion: number | null;
 } {
   const value = JSON.parse(new TextDecoder().decode(plaintext)) as Partial<
     Record<keyof SerializedManifest, unknown>
@@ -2541,6 +2687,10 @@ function deserializeCachedManifest(plaintext: Uint8Array): {
     !(typeof value.parentId === "string" || value.parentId === null) ||
     typeof value.chunkCount !== "number" ||
     typeof value.createdAt !== "number" ||
+    !(
+      value.recordVersion === undefined ||
+      typeof value.recordVersion === "number"
+    ) ||
     generationId.length !== 16
   ) {
     wipe(generationId);
@@ -2548,8 +2698,9 @@ function deserializeCachedManifest(plaintext: Uint8Array): {
   }
   return {
     access: value.access,
+    recordVersion: value.recordVersion ?? null,
     manifest: {
-      name: value.name,
+      name: readableName(value.name),
       mimeType: value.mimeType,
       entryType: value.entryType,
       plaintextBytes: value.plaintextBytes,
@@ -2776,7 +2927,7 @@ async function startDecryption(
 ): Promise<VaultDecryptionStart> {
   requirePlanSession(plan);
   const sessionGeneration = vaultSessionGeneration;
-  const opened = await openAndVerifyPlanSingleFlight(plan);
+  const opened = await openCurrentPlan(plan);
   assertVaultSession(sessionGeneration);
   if (opened.manifest.entryType !== "file") {
     throw new Error("Folders do not have encrypted content streams.");
@@ -2939,6 +3090,83 @@ function abortDecryption(sessionId: string): void {
   );
 }
 
+/**
+ * Opens an item to read its contents or to change it. An older record than one
+ * this session has seen is refused: it is signed as well, but not current.
+ */
+async function openCurrentPlan(plan: VaultMetadataPlan): Promise<OpenedPlan> {
+  const opened = await openAndVerifyPlanSingleFlight(plan);
+  if (!rememberRecord(plan)) {
+    throw vaultError(
+      "OUTDATED_RECORD",
+      "The server returned an older version of this item than before. Try again, and reload if it keeps happening.",
+    );
+  }
+  return opened;
+}
+
+/** Whether `record` is older than, or differs from, the one already seen. */
+function isOutdated(seen: SeenRecord, record: SeenRecord): boolean {
+  return (
+    seen.recordVersion > record.recordVersion ||
+    (seen.recordVersion === record.recordVersion &&
+      seen.recordHash !== record.recordHash)
+  );
+}
+
+/** Notes a verified record. Returns false when a newer one is known. */
+function rememberRecord(record: SeenRecord & { nodeId: string }): boolean {
+  const { nodeId, recordVersion, recordHash } = record;
+  const seen = seenRecords.get(nodeId);
+  if (seen && isOutdated(seen, record)) return false;
+  seenRecords.set(nodeId, { recordVersion, recordHash });
+  return true;
+}
+
+/**
+ * Names the items for which this browser has opened a newer record than the
+ * one the server lists now, in this session or an earlier one.
+ */
+async function findOutdated(
+  references: VaultMetadataReference[],
+): Promise<string[]> {
+  requireRootKey();
+  for (const reference of references) assertMetadataReference(reference);
+  const stored = await readStoredMetadata(
+    references.map(({ nodeId }) => nodeId),
+  ).catch(() => []);
+  const outdated = await mapWithConcurrency(
+    references,
+    MAX_METADATA_DECRYPTION_CONCURRENCY,
+    async (reference, index) => {
+      const seen = seenRecords.get(reference.nodeId);
+      if (seen && isOutdated(seen, reference)) return true;
+      return hasNewerRecord(stored[index], reference);
+    },
+  );
+  return references.flatMap(({ nodeId }, index) =>
+    outdated[index] ? [nodeId] : [],
+  );
+}
+
+/** Takes the records the server lists now as the newest ones. */
+async function acceptOutdated(nodeIds: string[]): Promise<void> {
+  requireRootKey();
+  for (const nodeId of nodeIds) {
+    validateNodeId(nodeId);
+    seenRecords.delete(nodeId);
+  }
+  if (typeof indexedDB === "undefined" || nodeIds.length === 0) return;
+  const { namespace } = requireMetadataCacheMaterial();
+  const database = await openMetadataDatabase();
+  const transaction = database.transaction(METADATA_CACHE_STORE, "readwrite");
+  const store = transaction.objectStore(METADATA_CACHE_STORE);
+  for (const nodeId of nodeIds) {
+    store.delete(persistentMetadataKey(namespace, { nodeId }));
+  }
+  await transactionComplete(transaction);
+}
+
 function openAndVerifyPlanSingleFlight(
   plan: VaultMetadataPlan,
 ): Promise<OpenedPlan> {
@@ -3009,9 +3237,10 @@ async function openAndVerifyPlan(
       "The node record signature is invalid.",
     );
   }
+  if (plan.link) await assertLinkOwner(publicKey);
   const signedHash = await sha256Parts(bootstrapBytes, signature);
   if (
-    bootstrap.formatVersion !== VAULT_FORMAT_VERSION ||
+    !validManifestNonce(bootstrap.formatVersion, bootstrap.manifestIv) ||
     bootstrap.suiteId !== VAULT_SUITE_ID ||
     bootstrap.aadSchemaId !== VAULT_AAD_SCHEMA_ID ||
     bootstrap.nodeId !== plan.nodeId ||
@@ -3020,7 +3249,6 @@ async function openAndVerifyPlan(
     bootstrap.signerKeyVersion !== plan.signerKeyVersion ||
     (bootstrap.recordVersion === 1) !==
       (bootstrap.previousRecordHash === null) ||
-    !equalBytes(bootstrap.manifestIv, zeroNonce()) ||
     !equalBytes(bootstrap.generationId, fromBase64Url(plan.generationId)) ||
     bootstrap.ciphertextLength !== plan.ciphertextLength ||
     plan.cryptoChunkBytes !== VAULT_CRYPTO_CHUNK_BYTES ||
@@ -3151,40 +3379,14 @@ async function openAndVerifyPlan(
   }
   if (ownerPlan) {
     if (!nodeKey) throw new Error("The owner node key is unavailable.");
-    manifestKey = await deriveAesKey(
-      nodeKey.key,
-      bootstrap.generationId,
-      `aeralyth/manifest/v1/${plan.nodeId}/${plan.recordVersion}`,
-    );
+    manifestKey = await deriveManifestKey(nodeKey.key, bootstrap);
   }
   if (!manifestKey) throw new Error("The manifest key is unavailable.");
-  const manifestAad = encodeRecordAad(
-    "manifest",
-    plan.nodeId,
-    plan.recordVersion,
+  const manifest = await openManifest(
+    manifestKey,
+    bootstrap,
+    encryptedManifest,
   );
-  let manifestPlaintext: Uint8Array;
-  try {
-    manifestPlaintext = new Uint8Array(
-      await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv: asBufferSource(zeroNonce()),
-          additionalData: asBufferSource(manifestAad),
-          tagLength: 128,
-        },
-        manifestKey,
-        asBufferSource(encryptedManifest),
-      ),
-    );
-  } catch (error) {
-    throw vaultError(
-      "AUTHENTICATION_FAILED",
-      "The encrypted manifest is invalid.",
-      error,
-    );
-  }
-  const manifest = decodeManifest(manifestPlaintext);
   const validManifestLayout =
     manifest.entryType === "folder"
       ? manifest.plaintextBytes === 0 &&
@@ -3210,8 +3412,6 @@ async function openAndVerifyPlan(
     publicKey,
     signedHash,
     encryptedManifest,
-    manifestAad,
-    manifestPlaintext,
     ...wrapperBytes,
     ...wrapperHashes,
   );
@@ -3321,15 +3521,19 @@ async function createShareLinkMaterial(
   if (!key || key.length !== SHARE_LINK_KEY_BYTES) {
     throw new Error("The share link key could not be created.");
   }
-  const accessHash = await shareLinkAccessHash(key, input.shareId);
-  return { ...material, linkKey: key, accessHash };
+  const [accessHash, owner] = await Promise.all([
+    shareLinkAccessHash(key, input.shareId),
+    shareLinkOwner(requireIdentity().ed25519PublicKey),
+  ]);
+  return { ...material, linkKey: key, owner, accessHash };
 }
 
 /** Recovers a link's key from the owner's copy of its share-epoch key. */
 async function revealShareLinkKey(
   input: VaultShareLinkRevealInput,
-): Promise<Uint8Array> {
+): Promise<VaultShareLinkSecret> {
   const root = requireRootKey();
+  const owner = await shareLinkOwner(requireIdentity().ed25519PublicKey);
   if (
     !isShareLinkId(input.shareId) ||
     !Number.isSafeInteger(input.epoch) ||
@@ -3338,7 +3542,10 @@ async function revealShareLinkKey(
     throw new Error("The share link is invalid.");
   }
   try {
-    return await openShareOwnerKey(root, input, decodeShareOwnerKey(input));
+    return {
+      linkKey: await openShareOwnerKey(root, input, decodeShareOwnerKey(input)),
+      owner,
+    };
   } catch (error) {
     throw vaultError(
       "AUTHENTICATION_FAILED",
@@ -3482,14 +3689,39 @@ async function openLinkSession(input: VaultLinkSessionInput): Promise<void> {
     !Number.isSafeInteger(input.epoch) ||
     input.epoch < 1 ||
     !(input.linkKey instanceof Uint8Array) ||
-    input.linkKey.length !== SHARE_LINK_KEY_BYTES
+    input.linkKey.length !== SHARE_LINK_KEY_BYTES ||
+    !(input.owner === null || isShareLinkOwner(input.owner))
   ) {
     throw new Error("The share link is invalid.");
   }
   const epochKey = await importHkdf(input.linkKey);
   wipe(input.linkKey);
   vaultSessionGeneration += 1;
-  linkSession = { shareId: input.shareId, epoch: input.epoch, epochKey };
+  linkSession = {
+    shareId: input.shareId,
+    epoch: input.epoch,
+    epochKey,
+    owner: input.owner,
+  };
+}
+
+/**
+ * Accepts only items signed by the person who made the link. A link that does
+ * not name them holds every item to the signing key of the first one.
+ */
+async function assertLinkOwner(publicKey: Uint8Array): Promise<void> {
+  const session = linkSession;
+  const owner = await shareLinkOwner(publicKey);
+  if (!session || session !== linkSession) {
+    throw vaultError("LINK_KEY_REQUIRED", "Open the share link first.");
+  }
+  session.owner ??= owner;
+  if (session.owner !== owner) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "This item was not made by the owner of the link.",
+    );
+  }
 }
 
 /**
@@ -4371,7 +4603,7 @@ async function reviseOwnerRecord(
 ): Promise<VaultRenameResult> {
   const sessionGeneration = vaultSessionGeneration;
   const activeIdentity = requireIdentity();
-  const opened = await openAndVerifyPlanSingleFlight(plan);
+  const opened = await openCurrentPlan(plan);
   const nodeKey = opened.nodeKey?.key;
   if (!nodeKey) throw new Error("The owner node key is unavailable.");
   assertVaultSession(sessionGeneration);
@@ -4398,8 +4630,6 @@ async function reviseOwnerRecord(
   let nodeMaterial: Uint8Array | null = null;
   let wrapperCiphertext: Uint8Array | null = null;
   let wrapperBytes: Uint8Array | null = null;
-  let manifestPlaintext: Uint8Array | null = null;
-  let manifestAad: Uint8Array | null = null;
   let encryptedManifest: Uint8Array | null = null;
   let completed = false;
   const parentLease =
@@ -4465,29 +4695,21 @@ async function reviseOwnerRecord(
       name: changes.name ?? opened.manifest.name,
       parentId: nextParentId,
     };
-    manifestPlaintext = encodeManifest(manifest);
-    manifestAad = encodeRecordAad("manifest", plan.nodeId, recordVersion);
-    const manifestKey = await deriveAesKey(
+    const sealed = await sealManifest(
       nodeKey,
-      current.generationId,
-      `aeralyth/manifest/v1/${plan.nodeId}/${recordVersion}`,
+      {
+        nodeId: plan.nodeId,
+        generationId: current.generationId,
+        recordVersion,
+      },
+      manifest,
     );
-    encryptedManifest = new Uint8Array(
-      await crypto.subtle.encrypt(
-        {
-          name: "AES-GCM",
-          iv: asBufferSource(zeroNonce()),
-          additionalData: asBufferSource(manifestAad),
-          tagLength: 128,
-        },
-        manifestKey,
-        asBufferSource(manifestPlaintext),
-      ),
-    );
+    encryptedManifest = sealed.encryptedManifest;
     assertVaultSession(sessionGeneration);
     const bootstrap: VaultBootstrapRecord = {
       ...current,
-      manifestIv: zeroNonce(),
+      formatVersion: sealed.formatVersion,
+      manifestIv: sealed.manifestIv,
       wrapperIds: [wrapperId],
       signerKeyVersion: activeIdentity.keyVersion,
       recordVersion,
@@ -4507,6 +4729,7 @@ async function reviseOwnerRecord(
     rememberMetadata({
       status: "ready",
       nodeId: plan.nodeId,
+      recordVersion,
       recordHash,
       access: "owned",
       manifest,
@@ -4531,7 +4754,7 @@ async function reviseOwnerRecord(
   } finally {
     parentLease?.release();
     nextParentLease?.release();
-    wipe(nodeMaterial, wrapperCiphertext, manifestPlaintext, manifestAad);
+    wipe(nodeMaterial, wrapperCiphertext);
     if (!completed) wipe(wrapperId, wrapperBytes, encryptedManifest);
   }
 }
@@ -4823,6 +5046,106 @@ async function decryptRootRecord(
   );
 }
 
+type ManifestScope = Pick<
+  VaultBootstrapRecord,
+  "nodeId" | "generationId" | "recordVersion"
+>;
+
+function deriveManifestKey(
+  nodeKey: CryptoKey,
+  { nodeId, generationId, recordVersion }: ManifestScope,
+): Promise<CryptoKey> {
+  return deriveAesKey(
+    nodeKey,
+    generationId,
+    `aeralyth/manifest/v1/${nodeId}/${recordVersion}`,
+  );
+}
+
+/** Encrypts a manifest in the node record format this release writes. */
+async function sealManifest(
+  nodeKey: CryptoKey,
+  scope: ManifestScope,
+  manifest: VaultManifest,
+): Promise<{
+  formatVersion: number;
+  manifestIv: Uint8Array;
+  encryptedManifest: Uint8Array;
+}> {
+  const formatVersion = VAULT_NODE_RECORD_VERSION;
+  const padded = formatVersion === VAULT_PADDED_RECORD_VERSION;
+  const manifestKey = await deriveManifestKey(nodeKey, scope);
+  const encoded = encodeManifest(manifest);
+  const plaintext = padded ? padManifest(encoded) : encoded;
+  const aad = encodeRecordAad("manifest", scope.nodeId, scope.recordVersion);
+  // Two devices can prepare the same version of a record at once, and both
+  // derive this key. The random nonce keeps their manifests apart.
+  const manifestIv = padded ? randomBytes(12) : zeroNonce();
+  try {
+    const encryptedManifest = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: asBufferSource(manifestIv),
+          additionalData: asBufferSource(aad),
+          tagLength: 128,
+        },
+        manifestKey,
+        asBufferSource(plaintext),
+      ),
+    );
+    return { formatVersion, manifestIv, encryptedManifest };
+  } finally {
+    wipe(encoded, plaintext, aad);
+  }
+}
+
+/** Decrypts the manifest of a node record whose signature has been checked. */
+async function openManifest(
+  manifestKey: CryptoKey,
+  bootstrap: VaultBootstrapRecord,
+  encryptedManifest: Uint8Array,
+): Promise<VaultManifest> {
+  const aad = encodeRecordAad(
+    "manifest",
+    bootstrap.nodeId,
+    bootstrap.recordVersion,
+  );
+  let plaintext: Uint8Array | null = null;
+  try {
+    plaintext = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: asBufferSource(bootstrap.manifestIv),
+          additionalData: asBufferSource(aad),
+          tagLength: 128,
+        },
+        manifestKey,
+        asBufferSource(encryptedManifest),
+      ),
+    );
+  } catch (error) {
+    throw vaultError(
+      "AUTHENTICATION_FAILED",
+      "The encrypted manifest is invalid.",
+      error,
+    );
+  } finally {
+    wipe(aad);
+  }
+  try {
+    const manifest = decodeManifest(
+      bootstrap.formatVersion === VAULT_PADDED_RECORD_VERSION
+        ? unpadManifest(plaintext)
+        : plaintext,
+    );
+    return { ...manifest, name: readableName(manifest.name) };
+  } finally {
+    wipe(plaintext);
+  }
+}
+
 async function encryptDerivedRecord(
   base: CryptoKey,
   salt: Uint8Array,
@@ -5012,6 +5335,11 @@ function isCryptoLifecycleError(error: unknown): boolean {
   return code === "VAULT_LOCKED" || code === "CRYPTO_SESSION_ABORTED";
 }
 
+/**
+ * Accepts the passwords that accounts were given before there was a minimum: a
+ * vault may still have to move to such a one. The forms and the MCP server hold
+ * a new password to the present limits.
+ */
 function validatePassword(password: string): void {
   const passwordBytes = utf8(password);
   try {
@@ -5029,8 +5357,13 @@ function validateNodeId(nodeId: string): void {
   }
 }
 
+/** Names written elsewhere, by another version or another account. */
+function readableName(name: string): string {
+  return withoutDisplayControls(name) || "Unnamed";
+}
+
 function normalizeName(name: string): string {
-  const normalized = name.normalize("NFC").trim();
+  const normalized = withoutDisplayControls(name.normalize("NFC")).trim();
   if (!normalized || normalized.length > 1024 || normalized.includes("\0")) {
     throw new Error("The file or folder name is invalid.");
   }

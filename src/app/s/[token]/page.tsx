@@ -8,7 +8,6 @@ import {
   Folder,
   Globe2,
   LockKeyhole,
-  Pencil,
   ShieldAlert,
 } from "lucide-react";
 import type { Metadata } from "next";
@@ -19,10 +18,6 @@ import { AeralythLogo } from "@/components/aeralyth-logo";
 import { DottedSurface } from "@/components/dotted-surface";
 import { Button } from "@/components/ui/button";
 import { formatShareExpiration } from "@/features/sharing/share-dates";
-import {
-  SharedEntryDeleteButton,
-  ShareEditorUpload,
-} from "@/features/sharing/share-link-controls";
 import {
   getShareLinkState,
   type SharedLinkData,
@@ -103,7 +98,6 @@ function SharedItemReady({
   data: SharedLinkData;
 }) {
   const isFolder = data.root.entryType === "folder";
-  const canEdit = data.permission === "editor";
 
   return (
     <section className="overflow-hidden rounded-3xl bg-card/90 shadow-2xl shadow-black/10 backdrop-blur-xl dark:bg-card/80 dark:shadow-black/30">
@@ -127,7 +121,6 @@ function SharedItemReady({
         </div>
         <SharedLinkFacts
           accessScope={data.accessScope}
-          canEdit={canEdit}
           expiresAt={data.expiresAt}
         />
       </header>
@@ -145,15 +138,12 @@ function SharedItemReady({
 
 function SharedLinkFacts({
   accessScope,
-  canEdit,
   expiresAt,
 }: {
   accessScope: SharedLinkData["accessScope"];
-  canEdit: boolean;
   expiresAt: string | null;
 }) {
   const AccessIcon = accessScope === "public" ? Globe2 : LockKeyhole;
-  const PermissionIcon = canEdit ? Pencil : Eye;
 
   return (
     <dl
@@ -165,11 +155,7 @@ function SharedLinkFacts({
         label="Access"
         value={accessScope === "public" ? "Anyone with link" : "Account only"}
       />
-      <SharedLinkFact
-        icon={PermissionIcon}
-        label="Permission"
-        value={canEdit ? "Can modify" : "View and download"}
-      />
+      <SharedLinkFact icon={Eye} label="Permission" value="View and download" />
       <SharedLinkFact
         icon={CalendarClock}
         label="Expires"
@@ -235,12 +221,6 @@ function SharedFolderView({
             </span>
           ))}
         </nav>
-        {data.permission === "editor" ? (
-          <ShareEditorUpload
-            token={token}
-            parentFolderId={data.currentFolderId}
-          />
-        ) : null}
       </div>
 
       <div>
@@ -248,12 +228,7 @@ function SharedFolderView({
           <>
             <div className="space-y-2">
               {data.entries.map((entry) => (
-                <SharedEntryRow
-                  key={entry.id}
-                  token={token}
-                  entry={entry}
-                  canEdit={data.permission === "editor"}
-                />
+                <SharedEntryRow key={entry.id} token={token} entry={entry} />
               ))}
             </div>
             {data.hasMore && data.nextCursor ? (
@@ -281,9 +256,7 @@ function SharedFolderView({
             />
             <p className="mt-3 font-medium">This folder is empty</p>
             <p className="mt-1 text-sm text-muted-foreground">
-              {data.permission === "editor"
-                ? "Use Upload to add files or folders."
-                : "There is nothing to download yet."}
+              There is nothing to download yet.
             </p>
           </div>
         )}
@@ -295,11 +268,9 @@ function SharedFolderView({
 function SharedEntryRow({
   token,
   entry,
-  canEdit,
 }: {
   token: string;
   entry: SharedLinkEntry;
-  canEdit: boolean;
 }) {
   const isFolder = entry.entryType === "folder";
   const Icon = isFolder ? Folder : File;
@@ -346,14 +317,6 @@ function SharedEntryRow({
             </Link>
           </Button>
         )}
-        {canEdit ? (
-          <SharedEntryDeleteButton
-            token={token}
-            entryId={entry.id}
-            entryName={entry.name}
-            entryType={entry.entryType}
-          />
-        ) : null}
       </div>
     </div>
   );
@@ -382,9 +345,6 @@ function SharedFileView({
         </div>
       </div>
       <div className="flex items-center gap-2">
-        {data.permission === "editor" ? (
-          <ShareEditorUpload token={token} replacementFileId={data.root.id} />
-        ) : null}
         <Button asChild>
           <a href={getDownloadPath(token, data.root.id)}>
             <Download className="size-4" aria-hidden="true" />

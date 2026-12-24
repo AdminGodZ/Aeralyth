@@ -345,6 +345,27 @@ describe("download service worker", () => {
       expect(response?.headers.get("Cache-Control")).toBe("no-store");
     });
 
+    it("answers with types a player uses and with nothing else", async () => {
+      const statusFor = async (type: string) => {
+        const sw = loadWorker([
+          {
+            url: player,
+            postMessage(_message, [port]) {
+              const blob = new Blob([new Uint8Array([5, 6])]);
+              port.postMessage({ blob, start: 0, size: 2, type });
+            },
+          },
+        ]);
+        return (await sw.request(media, { Range: "bytes=0-" }))?.status;
+      };
+      for (const type of ["audio/mpeg", "application/octet-stream"]) {
+        expect(await statusFor(type)).toBe(206);
+      }
+      for (const type of ["text/html", "image/svg+xml", "video/mp4;a=b"]) {
+        expect(await statusFor(type)).toBe(415);
+      }
+    });
+
     it("tells the app when a player abandons a range", async () => {
       const abandon = new AbortController();
       let canceled: Promise<{ type: string }> | null = null;

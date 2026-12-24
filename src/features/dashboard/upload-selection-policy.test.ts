@@ -12,8 +12,8 @@ import {
 
 describe("upload selection policy", () => {
   it("enforces the safety cap against the effective upload set", () => {
-    expect(getUploadSelectionCountError(MAX_SELECTION_FILES, false)).toBeNull();
-    expect(getUploadSelectionCountError(MAX_SELECTION_FILES + 1, false)).toBe(
+    expect(getUploadSelectionCountError(MAX_SELECTION_FILES)).toBeNull();
+    expect(getUploadSelectionCountError(MAX_SELECTION_FILES + 1)).toBe(
       "Choose no more than 5,000 files at once.",
     );
   });
@@ -363,21 +363,12 @@ describe("upload selection policy", () => {
     expect(finalized.error).toBe("Choose no more than 5,000 files at once.");
   });
 
-  it("still requires exactly one file for a shared-file replacement", () => {
-    expect(getUploadSelectionCountError(2, true)).toBe(
-      "Choose exactly one file to replace the shared file.",
-    );
-  });
-
   it("rejects an oversized file before any upload starts", () => {
     expect(
-      getUploadSelectionError(
-        [
-          { file: { name: "small.bin", size: 1 } },
-          { file: { name: "large.bin", size: MAX_UPLOAD_BYTES + 1 } },
-        ],
-        false,
-      ),
+      getUploadSelectionError([
+        { file: { name: "small.bin", size: 1 } },
+        { file: { name: "large.bin", size: MAX_UPLOAD_BYTES + 1 } },
+      ]),
     ).toBe("large.bin exceeds the 2 GB upload limit.");
   });
 });

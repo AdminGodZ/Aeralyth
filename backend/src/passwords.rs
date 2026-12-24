@@ -305,11 +305,9 @@ impl Network {
 impl LoginRateLimiter {
     pub fn new(window: Duration, per_source: u32, per_account_source: u32) -> Self {
         assert!(!window.is_zero() && per_source > 0 && per_account_source > 0);
-        let mut key_secret = [0_u8; 32];
-        getrandom::fill(&mut key_secret).expect("the operating system provides random bytes");
         Self {
-            table: Arc::new(Mutex::new(AttemptTable::new(window))),
-            key_secret,
+            table: Arc::new(Mutex::new(AttemptTable::new(window, ATTEMPT_SETS))),
+            key_secret: random_key(),
             per_source,
             per_account_source,
         }
@@ -438,6 +436,85 @@ impl LoginRateLimiter {
     }
 }
 
+/// Uses counted by name within one window, for limits that need nothing more.
+/// Like the login limiter it keeps keyed hashes in a fixed amount of memory.
+#[derive(Clone)]
+pub struct UseCounter {
+    table: Arc<Mutex<AttemptTable>>,
+    key_secret: [u8; 32],
+}
+
+/// How often a name was used in its running window, and how much of that is left.
+#[derive(Clone, Copy, Debug)]
+pub struct Uses {
+    pub count: u32,
+    pub started_at: Instant,
+    pub window_left: Duration,
+}
+
+impl UseCounter {
+    /// Room for 65,536 names at once.
+    pub fn new(window: Duration) -> Self {
+        Self::with_sets(window, ATTEMPT_SETS)
+    }
+
+    /// Room for 8,192 names at once, for those of signed-in people.
+    pub fn small(window: Duration) -> Self {
+        Self::with_sets(window, ATTEMPT_SETS / 8)
+    }
+
+    fn with_sets(window: Duration, sets: usize) -> Self {
+        assert!(!window.is_zero());
+        Self {
+            table: Arc::new(Mutex::new(AttemptTable::new(window, sets))),
+            key_secret: random_key(),
+        }
+    }
+
+    /// Counts one more use. `kind` keeps names of different things apart.
+    pub fn count(&self, kind: u8, name: &[u8]) -> Uses {
+        let now = Instant::now();
+        let mut table = lock_table(&self.table);
+        let counter = table.count(self.key(kind, name), now);
+        Uses {
+            count: counter.attempts,
+            started_at: counter.started_at,
+            window_left: table
+                .window
+                .saturating_sub(now.duration_since(counter.started_at)),
+        }
+    }
+
+    /// Takes back one use counted in the window that began at `started_at`.
+    pub fn give_back(&self, kind: u8, name: &[u8], started_at: Instant) {
+        lock_table(&self.table).give_back(&self.key(kind, name), started_at);
+    }
+
+    pub fn is_known(&self, kind: u8, name: &[u8]) -> bool {
+        lock_table(&self.table).attempts(&self.key(kind, name), Instant::now()) > 0
+    }
+
+    pub fn forget(&self, kind: u8, name: &[u8]) {
+        lock_table(&self.table).forget(&self.key(kind, name));
+    }
+
+    fn key(&self, kind: u8, name: &[u8]) -> AttemptKey {
+        let mut hash = Sha256::new_with_prefix(self.key_secret);
+        hash.update([kind]);
+        hash.update(name);
+        *hash
+            .finalize()
+            .first_chunk()
+            .expect("a SHA-256 digest is longer than a key")
+    }
+}
+
+fn random_key() -> [u8; 32] {
+    let mut key = [0_u8; 32];
+    getrandom::fill(&mut key).expect("the operating system provides random bytes");
+    key
+}
+
 /// One IPv6 customer normally holds a whole /64, so every address in it shares
 /// a budget. Otherwise rotating through the prefix would reset each limit.
 pub(crate) fn rate_limit_address(address: IpAddr) -> IpAddr {
@@ -463,8 +540,8 @@ struct AttemptWindow {
 const ATTEMPT_SETS: usize = 8_192;
 const ATTEMPT_SET_SLOTS: usize = 8;
 
-/// Attempt counters in a fixed 2.6 MB, however many names and addresses are
-/// tried.
+/// Attempt counters in a fixed amount of memory (2.6 MB with `ATTEMPT_SETS`),
+/// however many names and addresses are tried.
 ///
 /// A counter can only sit in one set of eight slots, which its secret hash
 /// picks. No attempt looks at more than those, and a window that has ended is
@@ -480,15 +557,17 @@ struct AttemptTable {
 }
 
 impl AttemptTable {
-    fn new(window: Duration) -> Self {
+    fn new(window: Duration, sets: usize) -> Self {
+        assert!(sets.is_power_of_two() && sets <= ATTEMPT_SETS);
         Self {
-            slots: vec![None; ATTEMPT_SETS * ATTEMPT_SET_SLOTS].into_boxed_slice(),
+            slots: vec![None; sets * ATTEMPT_SET_SLOTS].into_boxed_slice(),
             window,
         }
     }
 
     fn set(&mut self, key: &AttemptKey) -> &mut [Option<AttemptWindow>] {
-        let set = usize::from(u16::from_le_bytes([key[0], key[1]])) % ATTEMPT_SETS;
+        let sets = self.slots.len() / ATTEMPT_SET_SLOTS;
+        let set = usize::from(u16::from_le_bytes([key[0], key[1]])) % sets;
         &mut self.slots[set * ATTEMPT_SET_SLOTS..][..ATTEMPT_SET_SLOTS]
     }
 
@@ -527,6 +606,14 @@ impl AttemptTable {
         counter.attempts = counter.attempts.saturating_add(1);
         set[index] = Some(counter);
         counter
+    }
+
+    fn forget(&mut self, key: &AttemptKey) {
+        for slot in self.set(key) {
+            if slot.is_some_and(|counter| counter.key == *key) {
+                *slot = None;
+            }
+        }
     }
 
     /// Counts the attempt under each key in turn, up to the first one whose
@@ -612,6 +699,32 @@ mod tests {
     fn ipv6(network: [u16; 4]) -> IpAddr {
         let [a, b, c, d] = network;
         Ipv6Addr::new(a, b, c, d, 0, 0, 0, 1).into()
+    }
+
+    #[test]
+    fn uses_are_counted_by_kind_and_name_until_the_window_ends() {
+        let uses = super::UseCounter::small(Duration::from_millis(80));
+        let first = uses.count(0, b"one");
+        assert_eq!(first.count, 1);
+        assert!(first.window_left <= Duration::from_millis(80));
+        assert_eq!(uses.count(0, b"one").count, 2);
+        assert_eq!(uses.count(1, b"one").count, 1);
+        assert_eq!(uses.count(0, b"two").count, 1);
+        assert!(uses.is_known(0, b"one") && !uses.is_known(0, b"three"));
+
+        uses.give_back(0, b"one", first.started_at);
+        assert_eq!(uses.count(0, b"one").count, 2);
+        uses.forget(0, b"one");
+        assert!(!uses.is_known(0, b"one"));
+        assert_eq!(uses.count(0, b"one").count, 1);
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!uses.is_known(0, b"two"));
+        // What an ended window counted cannot be taken from the next one.
+        let next = uses.count(0, b"one");
+        assert_eq!(next.count, 1);
+        uses.give_back(0, b"one", first.started_at);
+        assert_eq!(uses.count(0, b"one").count, 2);
     }
 
     #[actix_web::test]
@@ -854,7 +967,7 @@ mod tests {
     fn a_result_from_an_earlier_window_leaves_the_running_one_alone() {
         let started = Instant::now();
         let later = started + WINDOW;
-        let mut table = AttemptTable::new(WINDOW);
+        let mut table = AttemptTable::new(WINDOW, ATTEMPT_SETS);
         let key = [7; 16];
 
         let earlier = table.count(key, started).started_at;
@@ -1002,7 +1115,7 @@ mod tests {
     #[test]
     fn a_full_set_gives_up_its_smallest_counter() {
         let now = Instant::now();
-        let mut table = AttemptTable::new(WINDOW);
+        let mut table = AttemptTable::new(WINDOW, ATTEMPT_SETS);
         let key = |index: u8| {
             let mut key = [0; 16];
             key[15] = index;

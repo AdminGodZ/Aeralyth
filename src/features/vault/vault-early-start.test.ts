@@ -123,7 +123,7 @@ describe("startVaultForDashboard", () => {
 
   it("leaves the dashboard a worker and the material", async () => {
     const { worker, started } = signInPage();
-    const discard = startVaultForDashboard(MATERIAL);
+    const dashboard = startVaultForDashboard();
 
     expect(started).toEqual([
       {
@@ -131,17 +131,22 @@ describe("startVaultForDashboard", () => {
         options: { type: "module", name: "aeralyth-vault" },
       },
     ]);
+    // It compiles while the sign-in is still on its way.
+    expect(takeEarlyVaultWorker()).toBeNull();
+    dashboard.handOver(MATERIAL);
     expect(takeEarlyVaultWorker()).toBe(worker);
     expect(await takeEarlyUnlockMaterial()).toBe(MATERIAL);
 
     // Once the dashboard runs the worker, the sign-in page has no say in it.
-    discard();
+    dashboard.discard();
     expect(worker.terminate).not.toHaveBeenCalled();
   });
 
   it("takes both back when the sign-in does not complete", async () => {
     const { worker } = signInPage();
-    startVaultForDashboard(MATERIAL)();
+    const dashboard = startVaultForDashboard();
+    dashboard.handOver(MATERIAL);
+    dashboard.discard();
 
     expect(worker.terminate).toHaveBeenCalled();
     expect(takeEarlyVaultWorker()).toBeNull();

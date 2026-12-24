@@ -2,7 +2,8 @@ use actix_web::{Result, error};
 use deadpool_postgres::GenericClient;
 
 use crate::db::query_one_cached;
-use crate::pipeline::{Statement, pipeline, statement};
+use crate::e2ee::UPLOAD_PART_BYTES;
+use crate::pipeline::{Outcome, Statement, pipeline, statement};
 
 pub const MAX_PENDING_UPLOADS: i64 = 20;
 // Share-link editors draw on the owner's pending slots, so bound each link and all
@@ -19,12 +20,31 @@ const _: () = assert!(UNTOUCHED_SHARE_LINK_UPLOAD_SECONDS < PENDING_UPLOAD_SECON
 
 const PENDING_UPLOADS_FULL: &str = "too many uploads are pending";
 const RESERVATION_CHANGED: &str = "storage reservation changed; retry the upload";
+const SPACE_IS_RELEASED: &str = "deleted files are being removed from storage; retry the upload";
 
-/// True when a reservation lost only to the owner's other uploads in flight,
-/// so the same reservation can succeed as soon as one of them completes.
+/// Deleted objects count until they are gone, and one whose upload address is
+/// still valid stays that long. An account that is almost full may have this
+/// much of them, so that canceling, retrying and saving go on without a wait.
+const RELEASE_ALLOWANCE_BYTES: i64 = 4 * UPLOAD_PART_BYTES as i64;
+
+fn release_allowance(quota_bytes: i64) -> i64 {
+    RELEASE_ALLOWANCE_BYTES.min(quota_bytes / 20)
+}
+
+/// True when a reservation lost only to the owner's other uploads in flight or
+/// to objects that are just being deleted, so the same reservation can succeed
+/// as soon as one of them completes.
 pub fn is_reservation_contention(failure: &actix_web::Error) -> bool {
     let message = failure.to_string();
-    message == PENDING_UPLOADS_FULL || message == RESERVATION_CHANGED
+    message == PENDING_UPLOADS_FULL
+        || message == RESERVATION_CHANGED
+        || message == SPACE_IS_RELEASED
+}
+
+/// True when the reservation fits as soon as the clean-up that is already due
+/// has run.
+pub fn waits_for_deletion(failure: &actix_web::Error) -> bool {
+    failure.to_string() == SPACE_IS_RELEASED
 }
 
 pub fn initial_pending_upload_seconds(share_link_id: Option<&str>) -> i64 {
@@ -41,8 +61,40 @@ pub struct ReservationAmount {
     pub quota_delta: i64,
 }
 
-/// Takes one pending slot and the reserved bytes from the owner's ledger. It
-/// affects no row when either does not fit; `reservation_refusal` says why.
+/// Locks the owner's ledger. A statement that follows in the same transaction
+/// sees every upload that ended before it, together with the object it left.
+pub fn usage_lock(owner_id: &str) -> Statement<'_> {
+    statement("SELECT 1 FROM user_storage_usage WHERE owner_id = $1 FOR UPDATE").bind(owner_id)
+}
+
+/// The owner's ledger and what their deleted objects still take, for
+/// `PendingUsage::read`.
+pub fn owner_usage(owner_id: &str) -> Statement<'_> {
+    statement(
+        "
+            SELECT usage.used_bytes, usage.reserved_bytes, usage.pending_uploads,
+                   held.held_bytes, held.due_bytes, held.release_minutes
+            FROM user_storage_usage AS usage
+            CROSS JOIN (
+              SELECT COALESCE(sum(held_bytes), 0)::bigint AS held_bytes,
+                     COALESCE(
+                       sum(held_bytes) FILTER (WHERE available_at <= now()), 0
+                     )::bigint AS due_bytes,
+                     COALESCE(
+                       ceil(extract(epoch FROM max(available_at) - now()) / 60), 0
+                     )::bigint AS release_minutes
+              FROM storage_deletion_jobs
+              WHERE owner_id = $1 AND held_bytes > 0 AND dead_lettered_at IS NULL
+            ) AS held
+            WHERE usage.owner_id = $1
+        ",
+    )
+    .bind(owner_id)
+}
+
+/// Takes one pending slot and the reserved bytes from the owner's ledger, which
+/// `usage_lock` has to lock first. It affects no row when either does not fit;
+/// `reservation_refusal` says why.
 pub fn reservation_write(
     owner_id: &str,
     amount: ReservationAmount,
@@ -64,6 +116,12 @@ pub fn reservation_write(
             WHERE owner_id = $1::text
               AND pending_uploads < $3::bigint
               AND used_bytes::numeric + reserved_bytes::numeric + $5::bigint
+                    + GREATEST(0, (
+                        SELECT COALESCE(sum(held_bytes), 0)
+                        FROM storage_deletion_jobs
+                        WHERE owner_id = $1::text AND held_bytes > 0
+                          AND dead_lettered_at IS NULL
+                      ) - $6::bigint)
                     <= $4::bigint
         ",
     )
@@ -71,7 +129,8 @@ pub fn reservation_write(
     .bind(amount.ledger_bytes)
     .bind(MAX_PENDING_UPLOADS)
     .bind(quota_bytes)
-    .bind(amount.quota_delta))
+    .bind(amount.quota_delta)
+    .bind(release_allowance(quota_bytes)))
 }
 
 /// Why `reservation_write` changed nothing.
@@ -84,28 +143,14 @@ pub async fn reservation_refusal<Client>(
 where
     Client: GenericClient,
 {
-    let usage = query_one_cached(
-        client,
-        "
-            SELECT used_bytes, reserved_bytes, pending_uploads
-            FROM user_storage_usage
-            WHERE owner_id = $1
-        ",
-        &[&owner_id],
-    )
-    .await;
-    let usage = match usage {
-        Ok(usage) => usage,
+    let usage = match pipeline(client, [owner_usage(owner_id)]).await {
+        Ok([usage]) => PendingUsage::read(&usage),
         Err(failure) => return error::ErrorInternalServerError(failure),
     };
-    PendingUsage {
-        used_bytes: usage.get("used_bytes"),
-        reserved_bytes: usage.get("reserved_bytes"),
-        pending_uploads: usage.get("pending_uploads"),
-    }
-    .reserve(amount, storage_quota_bytes)
-    .err()
-    .unwrap_or_else(|| error::ErrorConflict(RESERVATION_CHANGED))
+    usage
+        .and_then(|mut usage| usage.reserve(amount, storage_quota_bytes))
+        .err()
+        .unwrap_or_else(|| error::ErrorConflict(RESERVATION_CHANGED))
 }
 
 pub async fn reserve_upload_capacity<Client>(
@@ -118,9 +163,12 @@ pub async fn reserve_upload_capacity<Client>(
 where
     Client: GenericClient,
 {
-    let [reserved] = pipeline(
+    let [_, reserved] = pipeline(
         client,
-        [reservation_write(owner_id, amount, storage_quota_bytes)?],
+        [
+            usage_lock(owner_id),
+            reservation_write(owner_id, amount, storage_quota_bytes)?,
+        ],
     )
     .await
     .map_err(error::ErrorInternalServerError)?;
@@ -137,14 +185,34 @@ where
 
 /// An owner's reservation ledger, read under its row lock so several
 /// reservations can be admitted in order and written back at once.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PendingUsage {
     pub used_bytes: i64,
     pub reserved_bytes: i64,
     pub pending_uploads: i64,
+    /// What deleted objects still take, and how much of it is due for deletion.
+    pub held_bytes: i64,
+    pub due_bytes: i64,
+    /// Until the last of them is due.
+    pub release_minutes: i64,
 }
 
 impl PendingUsage {
+    /// From the outcome of `owner_usage`.
+    pub fn read(usage: &Outcome) -> Result<Self> {
+        let usage = usage
+            .first()
+            .ok_or_else(|| error::ErrorInternalServerError("storage usage ledger is missing"))?;
+        Ok(Self {
+            used_bytes: usage.get("used_bytes"),
+            reserved_bytes: usage.get("reserved_bytes"),
+            pending_uploads: usage.get("pending_uploads"),
+            held_bytes: usage.get("held_bytes"),
+            due_bytes: usage.get("due_bytes"),
+            release_minutes: usage.get("release_minutes"),
+        })
+    }
+
     /// Admits one reservation under the conditions `reserve_upload_capacity`
     /// writes with, or returns the error it reports for the same ledger.
     pub fn reserve(&mut self, amount: ReservationAmount, storage_quota_bytes: u64) -> Result<()> {
@@ -163,6 +231,21 @@ impl PendingUsage {
             + i128::from(amount.quota_delta);
         if quota_total > i128::from(quota_bytes) {
             return Err(error::ErrorPayloadTooLarge("storage quota exceeded"));
+        }
+        let fits = |held_bytes: i64| {
+            let counted = held_bytes - release_allowance(quota_bytes);
+            quota_total + i128::from(counted.max(0)) <= i128::from(quota_bytes)
+        };
+        if !fits(self.held_bytes) {
+            return Err(if fits(self.held_bytes - self.due_bytes) {
+                error::ErrorTooManyRequests(SPACE_IS_RELEASED)
+            } else {
+                error::ErrorPayloadTooLarge(format!(
+                    "storage is full until canceled and replaced uploads are removed, \
+                     which takes up to {} more minutes",
+                    self.release_minutes.max(1)
+                ))
+            });
         }
         self.reserved_bytes = self
             .reserved_bytes
@@ -240,7 +323,7 @@ mod tests {
         PENDING_UPLOAD_SECONDS, PENDING_UPLOADS_FULL, PendingUsage, RESERVATION_CHANGED,
         ReservationAmount, UNTOUCHED_SHARE_LINK_UPLOAD_SECONDS, initial_pending_upload_seconds,
         is_reservation_contention, reservation_amount, reserve_upload_capacity,
-        share_link_pending_limit_error,
+        share_link_pending_limit_error, waits_for_deletion,
     };
     use actix_web::error;
     use actix_web::http::StatusCode;
@@ -269,6 +352,7 @@ mod tests {
             used_bytes: 60,
             reserved_bytes: 20,
             pending_uploads: MAX_PENDING_UPLOADS - 2,
+            ..PendingUsage::default()
         };
         usage
             .reserve(reservation_amount(10, 0).unwrap(), 100)
@@ -284,6 +368,7 @@ mod tests {
                 used_bytes: 60,
                 reserved_bytes: 30,
                 pending_uploads: MAX_PENDING_UPLOADS,
+                ..PendingUsage::default()
             }
         );
         let full = usage
@@ -299,6 +384,7 @@ mod tests {
             used_bytes: 60,
             reserved_bytes: 30,
             pending_uploads: 0,
+            ..PendingUsage::default()
         };
         let quota = usage
             .reserve(reservation_amount(11, 0).unwrap(), 100)
@@ -312,6 +398,38 @@ mod tests {
             .reserve(reservation_amount(10, 0).unwrap(), 100)
             .unwrap();
         assert_eq!(usage.reserved_bytes, 40);
+    }
+
+    #[test]
+    fn deleted_objects_count_until_they_are_gone() {
+        let refusal = |held_bytes, due_bytes| {
+            PendingUsage {
+                used_bytes: 800,
+                held_bytes,
+                due_bytes,
+                release_minutes: 12,
+                ..PendingUsage::default()
+            }
+            .reserve(reservation_amount(100, 0).unwrap(), 1_000)
+            .err()
+        };
+        // Up to a twentieth of the quota does not make anybody wait.
+        assert!(refusal(150, 0).is_none());
+        // What the clean-up removes right now is worth another attempt.
+        let releasing = refusal(5_000, 4_850).unwrap();
+        assert_eq!(
+            releasing.as_response_error().status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(is_reservation_contention(&releasing) && waits_for_deletion(&releasing));
+        // What an upload address keeps is not.
+        let waiting = refusal(5_000, 4_849).unwrap();
+        assert_eq!(
+            waiting.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(!is_reservation_contention(&waiting));
+        assert!(waiting.to_string().contains("12 more minutes"), "{waiting}");
     }
 
     #[test]

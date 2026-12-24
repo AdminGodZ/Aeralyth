@@ -1,7 +1,13 @@
 import path from "node:path";
 
 import { type AccountConfig, VaultAccount } from "@/mcp/account";
-import { MAX_EDIT_BYTES, type Target, VaultOperations } from "@/mcp/operations";
+import {
+  MAX_EDIT_BYTES,
+  type OperationsConfig,
+  type RenamedItem,
+  type Target,
+  VaultOperations,
+} from "@/mcp/operations";
 import {
   betweenMarkers,
   labelOf,
@@ -52,11 +58,11 @@ const TEXT_IS_DATA =
 /** Every tool: files, sharing, the account and, for admins, the instance. */
 export function createTools(
   session: AeralythSession,
-  accountConfig: AccountConfig = {},
+  config: AccountConfig & OperationsConfig = {},
 ): ToolDefinition[] {
-  const operations = new VaultOperations(session);
+  const operations = new VaultOperations(session, config);
   const sharing = new VaultSharing(session, operations);
-  const account = new VaultAccount(session, accountConfig);
+  const account = new VaultAccount(session, config);
   return [
     ...createFileTools(session, operations),
     ...createSharingTools(session, operations, sharing),
@@ -242,7 +248,7 @@ export function createFileTools(
       name: "download_file",
       title: "Download to this computer",
       description:
-        "Decrypt a file, or a folder with everything in it, and save it on this computer. If destination is an existing folder the item is saved inside it under its own name; otherwise destination is the new file or folder path. Existing local files are only replaced when overwrite is true; their old content is then lost.",
+        "Decrypt a file, or a folder with everything in it, and save it on this computer. If destination is an existing folder the item is saved inside it under its own name; otherwise destination is the new file or folder path. Items whose names start with a dot or mean something to the system are saved with an underscore in front, unless keep_names lists them. Existing local files are only replaced when overwrite is true; their old content is then lost.",
       inputSchema: {
         type: "object",
         properties: {
@@ -258,6 +264,13 @@ export function createFileTools(
             type: "boolean",
             description:
               "Replace local files that already exist (default false).",
+          },
+          keep_names: {
+            type: "array",
+            description:
+              "Names to save unchanged although they start with a dot, such as .gitignore. Only names the user expects: some change how programs behave.",
+            items: { type: "string", minLength: 1, maxLength: 255 },
+            maxItems: 100,
           },
         },
         required: ["destination"],
@@ -278,12 +291,13 @@ export function createFileTools(
               {
                 destination: args.destination as string,
                 overwrite: args.overwrite === true,
+                keepNames: args.keep_names as string[] | undefined,
                 signal,
                 progress,
               },
             );
             return text(
-              `Saved ${result.files} file(s), ${formatBytes(result.bytes)}, to ${printablePath(result.localPath, path.sep)}.`,
+              `Saved ${result.files} file(s), ${formatBytes(result.bytes)}, to ${printablePath(result.localPath, path.sep)}.${formatRenamed(result.renamed)}`,
             );
           },
           { repeatable: true },
@@ -327,6 +341,11 @@ export function createFileTools(
             type: "boolean",
             description: "Also upload git-ignored files and hidden folders.",
           },
+          include_private_files: {
+            type: "boolean",
+            description:
+              "Also upload private keys, saved sign-in data and MCP configuration, which are refused otherwise. Only after the user agreed to these files.",
+          },
         },
         required: ["source"],
         additionalProperties: false,
@@ -349,6 +368,7 @@ export function createFileTools(
               name: args.name as string | undefined,
               overwrite: args.overwrite === true,
               includeIgnored: args.include_ignored === true,
+              includePrivate: args.include_private_files === true,
               signal,
               progress,
             });
@@ -965,7 +985,8 @@ export function createFileTools(
           id: idProperty,
           regex: {
             type: "boolean",
-            description: "Treat pattern as a regular expression.",
+            description:
+              "Treat pattern as a regular expression. A search that spends more than 10 seconds matching is stopped.",
           },
           case_sensitive: { type: "boolean" },
           file_glob: {
@@ -1033,6 +1054,15 @@ export function createFileTools(
         ),
     },
   ];
+}
+
+function formatRenamed(renamed: RenamedItem[]): string {
+  if (renamed.length === 0) return "";
+  const shown = renamed
+    .slice(0, 10)
+    .map(({ from, to }) => `${printableName(from)} as ${printableName(to)}`)
+    .join(", ");
+  return ` ${renamed.length} item(s) got another name, because theirs is hidden or special on this computer: ${shown}${renamed.length > 10 ? ", …" : ""}. keep_names keeps such names.`;
 }
 
 function formatListing(listing: FolderListing, view: string): string {

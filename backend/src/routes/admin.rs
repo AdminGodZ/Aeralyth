@@ -4,9 +4,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    AuthUser, is_valid_username, normalize_username, parse_json_body, require_admin,
-    require_admin_user, require_csrf,
+    AuthUser, ControlForm, SessionPrincipal, SessionRecheck, is_valid_username, normalize_username,
+    parse_json_body, require_admin, require_admin_user, require_csrf, require_header_csrf,
 };
+use crate::credentials::NewCredential;
+use crate::pipeline::{Outcome, Statement, pipeline_all, statement};
 use crate::state::AppState;
 use crate::timestamps;
 
@@ -53,12 +55,15 @@ const CREATE_INVITATION_QUERY: &str = r#"
            EXISTS (SELECT 1 FROM inserted) AS inserted
     FROM decision
 "#;
+// The admin knows this password, so the account's owner has to choose another
+// one before it gets a vault.
 const CREATE_ONE_PASSWORD_USER_QUERY: &str = r#"
     WITH inserted AS (
       INSERT INTO users (
-        id, username, password_hash, role, status, auth_version, auth_kdf_salt
+        id, username, password_hash, role, status, auth_version, auth_kdf_salt,
+        password_salt, password_change_required
       )
-      VALUES (gen_random_uuid()::text, $1, $2, $3, 'active', 1, $4)
+      VALUES (gen_random_uuid()::text, $1, $2, $3, 'active', $4, $5, $6, TRUE)
       ON CONFLICT DO NOTHING
       RETURNING username
     ), accepted_invitations AS (
@@ -76,32 +81,16 @@ const CREATE_ONE_PASSWORD_USER_QUERY: &str = r#"
 // take the admin role or the account away therefore also revoke what that admin
 // has pending, and accepting an invitation checks its sender again.
 const UPDATE_USER_ROLE_QUERY: &str = "
-    WITH mutation_lock AS MATERIALIZED (
-      SELECT pg_advisory_xact_lock($1)
-    ), authorized AS MATERIALIZED (
-      SELECT sessions.id
-      FROM mutation_lock
-      CROSS JOIN sessions
-      INNER JOIN users ON users.id = sessions.user_id
-      WHERE sessions.id = $2
-        AND sessions.csrf_token = $3
-        AND sessions.expires_at > now()
-        AND users.id = $4
-        AND users.role = 'admin'
-        AND users.status = 'active'
-      LIMIT 1
-      FOR SHARE OF sessions
-    ), target AS MATERIALIZED (
+    WITH target AS MATERIALIZED (
       SELECT users.id, users.role, users.status
       FROM users
-      WHERE users.id = $5
-        AND EXISTS (SELECT 1 FROM authorized)
+      WHERE users.id = $1
       FOR UPDATE
     ), decision AS MATERIALIZED (
       SELECT target.*,
              target.role = 'admin'
              AND target.status = 'active'
-             AND $6::text <> 'admin'
+             AND $2::text <> 'admin'
              AND (
                SELECT count(*) FROM users
                WHERE role = 'admin' AND status = 'active'
@@ -109,7 +98,7 @@ const UPDATE_USER_ROLE_QUERY: &str = "
       FROM target
     ), updated AS (
       UPDATE users
-      SET role = $6, updated_at = now()
+      SET role = $2, updated_at = now()
       FROM decision
       WHERE users.id = decision.id
         AND NOT decision.last_admin_blocked
@@ -119,44 +108,25 @@ const UPDATE_USER_ROLE_QUERY: &str = "
       SET status = 'revoked'
       WHERE created_by IN (SELECT id FROM updated)
         AND status = 'pending'
-        AND $6::text <> 'admin'
+        AND $2::text <> 'admin'
       RETURNING id
     )
-    SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
-           EXISTS (SELECT 1 FROM target) AS target_exists,
+    SELECT EXISTS (SELECT 1 FROM target) AS target_exists,
            COALESCE((SELECT last_admin_blocked FROM decision), FALSE)
              AS last_admin_blocked,
            EXISTS (SELECT 1 FROM updated) AS updated
 ";
-// Disabling an account also ends its sessions. Otherwise a session taken before
-// the account was disabled would work again the moment it is re-enabled.
 const UPDATE_USER_STATUS_QUERY: &str = "
-    WITH mutation_lock AS MATERIALIZED (
-      SELECT pg_advisory_xact_lock($1)
-    ), authorized AS MATERIALIZED (
-      SELECT sessions.id
-      FROM mutation_lock
-      CROSS JOIN sessions
-      INNER JOIN users ON users.id = sessions.user_id
-      WHERE sessions.id = $2
-        AND sessions.csrf_token = $3
-        AND sessions.expires_at > now()
-        AND users.id = $4
-        AND users.role = 'admin'
-        AND users.status = 'active'
-      LIMIT 1
-      FOR SHARE OF sessions
-    ), target AS MATERIALIZED (
+    WITH target AS MATERIALIZED (
       SELECT users.id, users.role, users.status
       FROM users
-      WHERE users.id = $5
-        AND EXISTS (SELECT 1 FROM authorized)
+      WHERE users.id = $1
       FOR UPDATE
     ), decision AS MATERIALIZED (
       SELECT target.*,
              target.role = 'admin'
              AND target.status = 'active'
-             AND $6::text = 'disabled'
+             AND $2::text = 'disabled'
              AND (
                SELECT count(*) FROM users
                WHERE role = 'admin' AND status = 'active'
@@ -164,121 +134,130 @@ const UPDATE_USER_STATUS_QUERY: &str = "
       FROM target
     ), updated AS (
       UPDATE users
-      SET status = $6, updated_at = now()
+      SET status = $2, updated_at = now()
       FROM decision
       WHERE users.id = decision.id
         AND NOT decision.last_admin_blocked
       RETURNING users.id
-    ), revoked_sessions AS (
-      DELETE FROM sessions
-      WHERE user_id IN (SELECT id FROM updated)
-        AND $6::text = 'disabled'
-      RETURNING user_id
     ), revoked_invitations AS (
       UPDATE invitations
       SET status = 'revoked'
       WHERE created_by IN (SELECT id FROM updated)
         AND status = 'pending'
-        AND $6::text = 'disabled'
+        AND $2::text = 'disabled'
       RETURNING id
     )
-    SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
-           EXISTS (SELECT 1 FROM target) AS target_exists,
+    SELECT EXISTS (SELECT 1 FROM target) AS target_exists,
            COALESCE((SELECT last_admin_blocked FROM decision), FALSE)
              AS last_admin_blocked,
            EXISTS (SELECT 1 FROM updated) AS updated
 ";
+// With sign-in version 1 the credential contains the name, so under another
+// name the right password would no longer be accepted.
 const UPDATE_USER_QUERY: &str = "
-    WITH mutation_lock AS MATERIALIZED (
-      SELECT pg_advisory_xact_lock($1)
-    ), authorized AS MATERIALIZED (
-      SELECT sessions.id
-      FROM mutation_lock
-      CROSS JOIN sessions
-      INNER JOIN users ON users.id = sessions.user_id
-      WHERE sessions.id = $2
-        AND sessions.csrf_token = $3
-        AND sessions.expires_at > now()
-        AND users.id = $4
-        AND users.role = 'admin'
-        AND users.status = 'active'
-      LIMIT 1
-      FOR SHARE OF sessions
-    ), target AS MATERIALIZED (
-      SELECT users.id, users.role, users.status
+    WITH target AS MATERIALIZED (
+      SELECT users.id, users.username, users.role, users.status, users.auth_version
       FROM users
-      WHERE users.id = $5
-        AND EXISTS (SELECT 1 FROM authorized)
+      WHERE users.id = $1
       FOR UPDATE
     ), decision AS MATERIALIZED (
       SELECT target.*,
+             target.auth_version = 1
+             AND lower(target.username) <> lower($2) AS username_in_password,
              target.role = 'admin'
              AND target.status = 'active'
-             AND ($8::text <> 'admin' OR $9::text <> 'active')
+             AND ($4::text <> 'admin' OR $5::text <> 'active')
              AND (
                SELECT count(*) FROM users
                WHERE role = 'admin' AND status = 'active'
              ) <= 1 AS last_admin_blocked,
              EXISTS (
                SELECT 1 FROM users AS existing
-               WHERE lower(existing.username) = lower($6)
+               WHERE lower(existing.username) = lower($2)
                  AND existing.id <> target.id
              ) AS username_in_use
       FROM target
     ), updated AS (
       UPDATE users
-      SET username = $6,
-          display_name = $7,
-          role = $8,
-          status = $9,
+      SET username = $2,
+          display_name = $3,
+          role = $4,
+          status = $5,
           updated_at = now()
       FROM decision
       WHERE users.id = decision.id
         AND NOT decision.last_admin_blocked
         AND NOT decision.username_in_use
+        AND NOT decision.username_in_password
       RETURNING users.id
-    ), revoked_sessions AS (
-      DELETE FROM sessions
-      WHERE user_id IN (SELECT id FROM updated)
-        AND $9::text = 'disabled'
-      RETURNING user_id
     ), revoked_invitations AS (
       UPDATE invitations
       SET status = 'revoked'
       WHERE created_by IN (SELECT id FROM updated)
         AND status = 'pending'
-        AND ($8::text <> 'admin' OR $9::text <> 'active')
+        AND ($4::text <> 'admin' OR $5::text <> 'active')
       RETURNING id
     )
-    SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
-           EXISTS (SELECT 1 FROM target) AS target_exists,
+    SELECT EXISTS (SELECT 1 FROM target) AS target_exists,
            COALESCE((SELECT last_admin_blocked FROM decision), FALSE)
              AS last_admin_blocked,
            COALESCE((SELECT username_in_use FROM decision), FALSE)
              AS username_in_use,
+           COALESCE((SELECT username_in_password FROM decision), FALSE)
+             AS username_in_password,
            EXISTS (SELECT 1 FROM updated) AS updated
 ";
+// Disabling an account also ends its sessions. Otherwise a session taken before
+// the account was disabled would work again the moment it is re-enabled. This
+// runs after the statement that disables it, which may have waited for a sign-in
+// whose session it cannot see.
+const END_SESSIONS_OF_INACTIVE_USER_QUERY: &str = "
+    DELETE FROM sessions
+    WHERE user_id = $1
+      AND EXISTS (SELECT 1 FROM users WHERE id = $1 AND status <> 'active')
+";
+const EXPIRE_INVITATIONS_QUERY: &str = "
+    UPDATE invitations
+    SET status = 'expired'
+    WHERE status = 'pending'
+      AND expires_at <= now()
+      AND lower(invited_username) = (
+        SELECT lower(invited_username)
+        FROM invitations
+        WHERE id = $1
+      )
+";
+// The new link comes from the admin who asked for it, and stays valid as long
+// as that one is an admin.
+const ROTATE_INVITATION_QUERY: &str = "
+    UPDATE invitations AS target
+    SET token_hash = encode(digest($1::text, 'sha256'), 'hex'),
+        status = 'pending',
+        created_by = $4,
+        expires_at = now() + ($2::bigint * interval '1 day'),
+        accepted_at = NULL
+    WHERE target.id = $3
+      AND target.status <> 'accepted'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM invitations AS existing
+        WHERE existing.id <> target.id
+          AND lower(existing.invited_username) = lower(target.invited_username)
+          AND existing.status = 'pending'
+          AND existing.expires_at > now()
+      )
+";
+const REVOKE_INVITATION_QUERY: &str = "
+    UPDATE invitations
+    SET status = 'revoked'
+    WHERE id = $1
+      AND status = 'pending'
+";
 const DELETE_USER_QUERY: &str = "
-    WITH mutation_lock AS MATERIALIZED (
-      SELECT pg_advisory_xact_lock($1)
-    ), authorized AS MATERIALIZED (
-      SELECT sessions.id
-      FROM mutation_lock
-      CROSS JOIN sessions
-      INNER JOIN users ON users.id = sessions.user_id
-      WHERE sessions.id = $2
-        AND sessions.csrf_token = $3
-        AND sessions.expires_at > now()
-        AND users.id = $4
-        AND users.role = 'admin'
-        AND users.status = 'active'
-      LIMIT 1
-      FOR SHARE OF sessions
-    ), target AS MATERIALIZED (
+    WITH target AS MATERIALIZED (
       SELECT users.id, users.role, users.status
       FROM users
-      WHERE users.id = $5
-        AND EXISTS (SELECT 1 FROM authorized)
+      WHERE users.id = $1
       FOR UPDATE
     ), decision AS MATERIALIZED (
       SELECT target.*,
@@ -296,10 +275,6 @@ const DELETE_USER_QUERY: &str = "
       WHERE users.id = decision.id
         AND NOT decision.last_admin_blocked
       RETURNING users.id
-    ), deleted_sessions AS (
-      DELETE FROM sessions
-      WHERE user_id IN (SELECT id FROM updated)
-      RETURNING user_id
     ), revoked_invitations AS (
       UPDATE invitations
       SET status = 'revoked'
@@ -317,12 +292,10 @@ const DELETE_USER_QUERY: &str = "
         updated_at = now()
       RETURNING user_id
     )
-    SELECT EXISTS (SELECT 1 FROM authorized) AS authorized,
-           EXISTS (SELECT 1 FROM target) AS target_exists,
+    SELECT EXISTS (SELECT 1 FROM target) AS target_exists,
            COALESCE((SELECT last_admin_blocked FROM decision), FALSE)
              AS last_admin_blocked,
            EXISTS (SELECT 1 FROM updated) AS updated,
-           (SELECT count(*) FROM deleted_sessions) AS deleted_sessions,
            EXISTS (SELECT 1 FROM queued) AS queued
 ";
 
@@ -412,6 +385,7 @@ pub(crate) struct CreateOnePasswordUserRequest {
     username: String,
     credential: String,
     salt: String,
+    auth_version: Option<i16>,
     role: String,
 }
 
@@ -442,10 +416,10 @@ pub(crate) struct CsrfForm {
 }
 
 struct AdminMutationOutcome {
-    authorized: bool,
     target_exists: bool,
     last_admin_blocked: bool,
     username_in_use: bool,
+    username_in_password: bool,
     updated: bool,
     queued: bool,
 }
@@ -505,7 +479,7 @@ pub async fn users(
 pub async fn create_invitation(
     state: web::Data<AppState>,
     request: HttpRequest,
-    form: web::Form<InvitationForm>,
+    form: ControlForm<InvitationForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -522,20 +496,21 @@ pub async fn create_invitation(
 
     let token = create_token()?;
     let expires_after_days = INVITATION_LIFETIME_DAYS;
-    let outcome = state
-        .db
-        .query_one(
-            CREATE_INVITATION_QUERY,
-            &[
-                &username,
-                &role,
-                &token,
-                &current_user.id,
-                &expires_after_days,
-            ],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(CREATE_INVITATION_QUERY)
+                .bind(username)
+                .bind(role)
+                .bind(token.as_str())
+                .bind(current_user.id.as_str())
+                .bind(expires_after_days),
+        ],
+    )
+    .await?;
+    let outcome = only_row(&outcomes)?;
     if outcome.get("user_exists") {
         return Ok(redirect("/users?invite=user-exists"));
     }
@@ -551,13 +526,8 @@ pub async fn create_one_password_user(
     request: HttpRequest,
     body: web::Payload,
 ) -> Result<HttpResponse> {
-    require_admin(&state, &request).await?;
-    let csrf_token = request
-        .headers()
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| error::ErrorForbidden("csrf token required"))?;
-    require_csrf(&state, &request, csrf_token).await?;
+    let current_user = require_admin(&state, &request).await?;
+    require_header_csrf(&state, &request).await?;
     let body = parse_json_body::<CreateOnePasswordUserRequest>(&request, body, 2 * 1024).await?;
     let username = normalize_username(&body.username);
     let Some(role) = normalize_role(&body.role) else {
@@ -566,24 +536,28 @@ pub async fn create_one_password_user(
     if !is_valid_username(&username) {
         return Ok(HttpResponse::BadRequest().body("username is invalid"));
     }
-    if !super::auth::valid_credential(&body.credential) {
-        return Ok(HttpResponse::BadRequest().body("authentication credential is invalid"));
-    }
-    let salt = super::auth::decode_fixed_auth_value::<16>(&body.salt, "authentication salt")?;
+    let new = NewCredential::new(body.credential, &body.salt, body.auth_version)?;
     state.db.release_request_connection().await;
     let password_hash =
-        state.passwords.hash(&body.credential).await.map_err(|_| {
+        state.passwords.hash(&new.credential).await.map_err(|_| {
             error::ErrorServiceUnavailable("password service temporarily unavailable")
         })?;
-    let outcome = state
-        .db
-        .query_one(
-            CREATE_ONE_PASSWORD_USER_QUERY,
-            &[&username, &password_hash, &role, &salt.as_slice()],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    if !outcome.get::<_, bool>("inserted") {
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(CREATE_ONE_PASSWORD_USER_QUERY)
+                .bind(username)
+                .bind(password_hash)
+                .bind(role)
+                .bind(new.version)
+                .bind(new.first_salt())
+                .bind(new.second_salt()),
+        ],
+    )
+    .await?;
+    if !only_row(&outcomes)?.get::<_, bool>("inserted") {
         return Ok(HttpResponse::Conflict().body("username already exists"));
     }
     Ok(HttpResponse::Created().finish())
@@ -593,7 +567,7 @@ pub async fn update_user_role(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<RoleForm>,
+    form: ControlForm<RoleForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -606,22 +580,18 @@ pub async fn update_user_role(
         return Ok(redirect("/users?user=self-protected"));
     }
 
-    let outcome = state
-        .db
-        .query_one(
-            UPDATE_USER_ROLE_QUERY,
-            &[
-                &ADMIN_USER_MUTATION_LOCK_ID,
-                &current_user.session_id,
-                &form.csrf_token.trim(),
-                &current_user.id,
-                &target_user_id,
-                &role,
-            ],
-        )
-        .await
-        .map(admin_mutation_outcome)
-        .map_err(crate::db::http_error)?;
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(UPDATE_USER_ROLE_QUERY)
+                .bind(target_user_id)
+                .bind(role),
+        ],
+    )
+    .await?;
+    let outcome = admin_mutation_outcome(only_row(&outcomes)?);
     if let Some(response) = admin_mutation_failure(&outcome)? {
         return Ok(response);
     }
@@ -637,7 +607,7 @@ pub async fn update_user_status(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<StatusForm>,
+    form: ControlForm<StatusForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -650,22 +620,19 @@ pub async fn update_user_status(
         return Ok(redirect("/users?user=self-protected"));
     }
 
-    let outcome = state
-        .db
-        .query_one(
-            UPDATE_USER_STATUS_QUERY,
-            &[
-                &ADMIN_USER_MUTATION_LOCK_ID,
-                &current_user.session_id,
-                &form.csrf_token.trim(),
-                &current_user.id,
-                &target_user_id,
-                &status,
-            ],
-        )
-        .await
-        .map(admin_mutation_outcome)
-        .map_err(crate::db::http_error)?;
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(UPDATE_USER_STATUS_QUERY)
+                .bind(target_user_id.as_str())
+                .bind(status),
+            statement(END_SESSIONS_OF_INACTIVE_USER_QUERY).bind(target_user_id.as_str()),
+        ],
+    )
+    .await?;
+    let outcome = admin_mutation_outcome(only_row(&outcomes)?);
     if let Some(response) = admin_mutation_failure(&outcome)? {
         return Ok(response);
     }
@@ -681,7 +648,7 @@ pub async fn update_user(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<UpdateUserForm>,
+    form: ControlForm<UpdateUserForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -703,30 +670,30 @@ pub async fn update_user(
         return Ok(redirect("/users?user=self-protected"));
     }
 
-    let outcome = state
-        .db
-        .query_one(
-            UPDATE_USER_QUERY,
-            &[
-                &ADMIN_USER_MUTATION_LOCK_ID,
-                &current_user.session_id,
-                &form.csrf_token.trim(),
-                &current_user.id,
-                &target_user_id,
-                &username,
-                &display_name,
-                &role,
-                &status,
-            ],
-        )
-        .await
-        .map(admin_mutation_outcome)
-        .map_err(crate::db::http_error)?;
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(UPDATE_USER_QUERY)
+                .bind(target_user_id.as_str())
+                .bind(username)
+                .bind(display_name)
+                .bind(role)
+                .bind(status),
+            statement(END_SESSIONS_OF_INACTIVE_USER_QUERY).bind(target_user_id.as_str()),
+        ],
+    )
+    .await?;
+    let outcome = admin_mutation_outcome(only_row(&outcomes)?);
     if let Some(response) = admin_mutation_failure(&outcome)? {
         return Ok(response);
     }
     if outcome.username_in_use {
         return Ok(redirect("/users?user=user-exists"));
+    }
+    if outcome.username_in_password {
+        return Ok(redirect("/users?user=sign-in-first"));
     }
     if !outcome.updated {
         return Err(error::ErrorInternalServerError(
@@ -740,7 +707,7 @@ pub async fn delete_user(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
@@ -750,21 +717,17 @@ pub async fn delete_user(
         return Ok(redirect("/users?user=self-protected"));
     }
 
-    let row = state
-        .db
-        .query_one(
-            DELETE_USER_QUERY,
-            &[
-                &ADMIN_USER_MUTATION_LOCK_ID,
-                &current_user.session_id,
-                &form.csrf_token.trim(),
-                &current_user.id,
-                &target_user_id,
-            ],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-    let outcome = admin_mutation_outcome(row);
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(DELETE_USER_QUERY).bind(target_user_id.as_str()),
+            statement(END_SESSIONS_OF_INACTIVE_USER_QUERY).bind(target_user_id.as_str()),
+        ],
+    )
+    .await?;
+    let outcome = admin_mutation_outcome(only_row(&outcomes)?);
     if let Some(response) = admin_mutation_failure(&outcome)? {
         return Ok(response);
     }
@@ -791,48 +754,28 @@ pub async fn rotate_invitation(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
     let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
     let invitation_id = path.into_inner();
-    expire_invitations_for_id(&state, &invitation_id).await?;
     let token = create_token()?;
-    let expires_after_days = INVITATION_LIFETIME_DAYS;
-    // The new link comes from the admin who asked for it, and stays valid as long
-    // as that one is an admin.
-    let updated = state
-        .db
-        .execute(
-            "
-                UPDATE invitations AS target
-                SET token_hash = encode(digest($1::text, 'sha256'), 'hex'),
-                    status = 'pending',
-                    created_by = $4,
-                    expires_at = now() + ($2::bigint * interval '1 day'),
-                    accepted_at = NULL
-                WHERE target.id = $3
-                  AND target.status <> 'accepted'
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM invitations AS existing
-                    WHERE existing.id <> target.id
-                      AND lower(existing.invited_username) = lower(target.invited_username)
-                      AND existing.status = 'pending'
-                      AND existing.expires_at > now()
-                  )
-            ",
-            &[
-                &token,
-                &expires_after_days,
-                &invitation_id,
-                &current_user.id,
-            ],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
+    let outcomes = mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![
+            statement(EXPIRE_INVITATIONS_QUERY).bind(invitation_id.as_str()),
+            statement(ROTATE_INVITATION_QUERY)
+                .bind(token.as_str())
+                .bind(INVITATION_LIFETIME_DAYS)
+                .bind(invitation_id.as_str())
+                .bind(current_user.id.as_str()),
+        ],
+    )
+    .await?;
 
-    if updated == 0 {
+    if outcomes.last().is_none_or(|rotated| rotated.affected == 0) {
         return Ok(redirect("/users?invite=missing"));
     }
 
@@ -843,27 +786,65 @@ pub async fn revoke_invitation(
     state: web::Data<AppState>,
     request: HttpRequest,
     path: web::Path<String>,
-    form: web::Form<CsrfForm>,
+    form: ControlForm<CsrfForm>,
 ) -> Result<HttpResponse> {
-    require_admin(&state, &request).await?;
+    let current_user = require_admin(&state, &request).await?;
     require_csrf(&state, &request, &form.csrf_token).await?;
-    let invitation_id = path.into_inner();
-
-    state
-        .db
-        .execute(
-            "
-                UPDATE invitations
-                SET status = 'revoked'
-                WHERE id = $1
-                  AND status = 'pending'
-            ",
-            &[&invitation_id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
+    mutate(
+        &state,
+        &request,
+        &current_user,
+        vec![statement(REVOKE_INVITATION_QUERY).bind(path.into_inner())],
+    )
+    .await?;
 
     Ok(redirect("/users?invite=revoked"))
+}
+
+/// Runs the statements of an admin's change in one transaction and answers their
+/// outcomes, in order.
+///
+/// The lock comes first and in a statement of its own. A statement goes by what
+/// was stored when it began, even if it then waits, so only the ones after the
+/// lock see what the change before this one did. One of them checks that whoever
+/// asks is still signed in as an admin, and nothing is kept unless that holds.
+async fn mutate(
+    state: &AppState,
+    request: &HttpRequest,
+    admin: &SessionPrincipal,
+    changes: Vec<Statement<'_>>,
+) -> Result<Vec<Outcome>> {
+    let recheck = SessionRecheck::new(state, request, admin)?;
+    let mut statements = vec![
+        statement("SELECT pg_advisory_xact_lock($1)").bind(ADMIN_USER_MUTATION_LOCK_ID),
+        recheck.statement(),
+    ];
+    statements.extend(changes);
+
+    state.db.release_request_connection().await;
+    let mut client = state.db.get().await.map_err(crate::db::http_error)?;
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(error::ErrorInternalServerError)?;
+    let mut outcomes = pipeline_all(&transaction, &statements)
+        .await
+        .map_err(error::ErrorInternalServerError)?;
+    let changed = outcomes.split_off(2);
+    recheck.confirm(&outcomes[1])?;
+    transaction
+        .commit()
+        .await
+        .map_err(error::ErrorInternalServerError)?;
+    Ok(changed)
+}
+
+/// The row of a change that answers what it decided.
+fn only_row(outcomes: &[Outcome]) -> Result<&tokio_postgres::Row> {
+    outcomes
+        .first()
+        .and_then(Outcome::first)
+        .ok_or_else(|| error::ErrorInternalServerError("admin mutation gave no answer"))
 }
 
 async fn list_users(
@@ -1214,21 +1195,18 @@ fn encode_admin_cursor(cursor: &AdminCursor) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn admin_mutation_outcome(row: tokio_postgres::Row) -> AdminMutationOutcome {
+fn admin_mutation_outcome(row: &tokio_postgres::Row) -> AdminMutationOutcome {
     AdminMutationOutcome {
-        authorized: row.get("authorized"),
         target_exists: row.get("target_exists"),
         last_admin_blocked: row.get("last_admin_blocked"),
         username_in_use: row.try_get("username_in_use").unwrap_or(false),
+        username_in_password: row.try_get("username_in_password").unwrap_or(false),
         updated: row.get("updated"),
         queued: row.try_get("queued").unwrap_or(false),
     }
 }
 
 fn admin_mutation_failure(outcome: &AdminMutationOutcome) -> Result<Option<HttpResponse>> {
-    if !outcome.authorized {
-        return Err(error::ErrorForbidden("admin access required"));
-    }
     if !outcome.target_exists {
         return Ok(Some(redirect("/users?user=missing")));
     }
@@ -1237,29 +1215,6 @@ fn admin_mutation_failure(outcome: &AdminMutationOutcome) -> Result<Option<HttpR
     }
 
     Ok(None)
-}
-
-async fn expire_invitations_for_id(state: &AppState, invitation_id: &str) -> Result<()> {
-    state
-        .db
-        .execute(
-            "
-                UPDATE invitations
-                SET status = 'expired'
-                WHERE status = 'pending'
-                  AND expires_at <= now()
-                  AND lower(invited_username) = (
-                    SELECT lower(invited_username)
-                    FROM invitations
-                    WHERE id = $1
-                  )
-            ",
-            &[&invitation_id],
-        )
-        .await
-        .map_err(crate::db::http_error)?;
-
-    Ok(())
 }
 
 fn normalize_display_name(display_name: &str) -> Option<String> {
@@ -1312,11 +1267,14 @@ fn redirect(location: impl AsRef<str>) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
     use super::{
         ADMIN_USER_MUTATION_LOCK_ID, CREATE_INVITATION_QUERY, CREATE_ONE_PASSWORD_USER_QUERY,
-        DELETE_USER_QUERY, INVITATION_LIFETIME_DAYS, UPDATE_USER_QUERY, UPDATE_USER_ROLE_QUERY,
-        UPDATE_USER_STATUS_QUERY, admin_mutation_outcome, invitation_created_location,
-        literal_ilike_pattern,
+        DELETE_USER_QUERY, END_SESSIONS_OF_INACTIVE_USER_QUERY, EXPIRE_INVITATIONS_QUERY,
+        INVITATION_LIFETIME_DAYS, REVOKE_INVITATION_QUERY, ROTATE_INVITATION_QUERY,
+        UPDATE_USER_QUERY, UPDATE_USER_ROLE_QUERY, UPDATE_USER_STATUS_QUERY,
+        admin_mutation_outcome, invitation_created_location, literal_ilike_pattern,
     };
 
     #[test]
@@ -1351,25 +1309,25 @@ mod tests {
     }
 
     #[test]
-    fn admin_mutations_keep_invariants_in_one_statement_each() {
+    fn admin_mutations_decide_after_the_lock_and_revoke_what_they_must() {
         for query in [
             UPDATE_USER_ROLE_QUERY,
             UPDATE_USER_STATUS_QUERY,
             UPDATE_USER_QUERY,
             DELETE_USER_QUERY,
         ] {
-            assert!(query.contains("pg_advisory_xact_lock"));
-            assert!(query.contains("authorized AS MATERIALIZED"));
+            // A lock inside the statement would be waited for with old data.
+            assert!(!query.contains("pg_advisory_xact_lock"));
             assert!(query.contains("target AS MATERIALIZED"));
             assert_eq!(query.matches("UPDATE users").count(), 1);
             assert!(query.contains("RETURNING users.id"));
         }
         for (query, condition) in [
-            (UPDATE_USER_ROLE_QUERY, "AND $6::text <> 'admin'"),
-            (UPDATE_USER_STATUS_QUERY, "AND $6::text = 'disabled'"),
+            (UPDATE_USER_ROLE_QUERY, "AND $2::text <> 'admin'"),
+            (UPDATE_USER_STATUS_QUERY, "AND $2::text = 'disabled'"),
             (
                 UPDATE_USER_QUERY,
-                "AND ($8::text <> 'admin' OR $9::text <> 'active')",
+                "AND ($4::text <> 'admin' OR $5::text <> 'active')",
             ),
             (DELETE_USER_QUERY, ""),
         ] {
@@ -1385,45 +1343,71 @@ mod tests {
         }
 
         assert!(UPDATE_USER_QUERY.contains("username_in_use"));
-        assert!(DELETE_USER_QUERY.contains("DELETE FROM sessions"));
         assert!(DELETE_USER_QUERY.contains("INSERT INTO user_deletion_jobs"));
-        for (query, status_parameter) in [
-            (UPDATE_USER_STATUS_QUERY, "$6::text = 'disabled'"),
-            (UPDATE_USER_QUERY, "$9::text = 'disabled'"),
-        ] {
-            let revocation = query
-                .split_once("revoked_sessions AS (")
-                .expect("disabling an account must revoke its sessions")
-                .1;
-            assert!(revocation.contains("DELETE FROM sessions"));
-            assert!(revocation.contains("user_id IN (SELECT id FROM updated)"));
-            assert!(revocation.contains(status_parameter));
-        }
 
         let source = include_str!("admin.rs");
-        for (start, end) in [
+        for (start, end, ends_sessions) in [
+            (
+                "pub async fn create_invitation(",
+                "pub async fn create_one_password_user(",
+                false,
+            ),
+            (
+                "pub async fn create_one_password_user(",
+                "pub async fn update_user_role(",
+                false,
+            ),
             (
                 "pub async fn update_user_role(",
                 "pub async fn update_user_status(",
+                false,
             ),
             (
                 "pub async fn update_user_status(",
                 "pub async fn update_user(",
+                true,
             ),
-            ("pub async fn update_user(", "pub async fn delete_user("),
-            ("pub async fn delete_user(", "pub async fn user_avatar("),
+            (
+                "pub async fn update_user(",
+                "pub async fn delete_user(",
+                true,
+            ),
+            (
+                "pub async fn delete_user(",
+                "pub async fn user_avatar(",
+                true,
+            ),
+            (
+                "pub async fn rotate_invitation(",
+                "pub async fn revoke_invitation(",
+                false,
+            ),
+            ("pub async fn revoke_invitation(", "async fn mutate(", false),
         ] {
             let handler = source
                 .split_once(start)
                 .and_then(|(_, tail)| tail.split_once(end))
                 .map(|(handler, _)| handler)
                 .expect("admin mutation handler should remain inspectable");
-            assert_eq!(handler.matches(".query_one(").count(), 1);
-            assert!(!handler.contains(".transaction()"));
-            assert!(!handler.contains(".commit()"));
-            assert!(!handler.contains("get_target_user"));
-            assert!(!handler.contains("active_admin_count"));
+            assert_eq!(handler.matches("mutate(").count(), 1, "{start}");
+            assert!(!handler.contains(".db\n"), "{start}");
+            assert_eq!(
+                handler.contains("END_SESSIONS_OF_INACTIVE_USER_QUERY"),
+                ends_sessions,
+                "{start}"
+            );
         }
+        let mutate = source
+            .split_once("async fn mutate(")
+            .and_then(|(_, tail)| tail.split_once("fn only_row("))
+            .map(|(helper, _)| helper)
+            .expect("the shared mutation should remain inspectable");
+        let lock = mutate.find("pg_advisory_xact_lock").unwrap();
+        let recheck = mutate.find("recheck.statement()").unwrap();
+        let changes = mutate.find("statements.extend(changes)").unwrap();
+        let confirm = mutate.find("recheck.confirm(").unwrap();
+        let commit = mutate.find(".commit()").unwrap();
+        assert!(lock < recheck && recheck < changes && changes < confirm && confirm < commit);
     }
 
     #[test]
@@ -1460,7 +1444,7 @@ mod tests {
                 .and_then(|(_, tail)| tail.split_once(end))
                 .map(|(handler, _)| handler)
                 .expect("admin creation handler should remain inspectable");
-            assert_eq!(handler.matches(".query_one(").count(), 1);
+            assert_eq!(handler.matches("statement(").count(), 1);
             assert!(handler.contains(query_name));
             assert!(!handler.contains(".query_opt("));
             assert!(!handler.contains(".execute("));
@@ -1487,6 +1471,10 @@ mod tests {
             UPDATE_USER_STATUS_QUERY,
             UPDATE_USER_QUERY,
             DELETE_USER_QUERY,
+            END_SESSIONS_OF_INACTIVE_USER_QUERY,
+            EXPIRE_INVITATIONS_QUERY,
+            ROTATE_INVITATION_QUERY,
+            REVOKE_INVITATION_QUERY,
         ] {
             client
                 .prepare(query)
@@ -1595,10 +1583,23 @@ mod tests {
 
         let auth_salt_a = [1_u8; 16];
         let auth_salt_b = [2_u8; 16];
-        let user_params_a: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
-            [&user_username, &"hash-a", &role, &&auth_salt_a[..]];
-        let user_params_b: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
-            [&user_username, &"hash-b", &role, &&auth_salt_b[..]];
+        let no_salt = None::<&[u8]>;
+        let user_params_a: [&(dyn tokio_postgres::types::ToSql + Sync); 6] = [
+            &user_username,
+            &"hash-a",
+            &role,
+            &1_i16,
+            &&auth_salt_a[..],
+            &no_salt,
+        ];
+        let user_params_b: [&(dyn tokio_postgres::types::ToSql + Sync); 6] = [
+            &user_username,
+            &"hash-b",
+            &role,
+            &2_i16,
+            &no_salt,
+            &&auth_salt_b[..],
+        ];
         let (user_a, user_b) = futures_util::try_join!(
             client_a.query_one(CREATE_ONE_PASSWORD_USER_QUERY, &user_params_a),
             client_b.query_one(CREATE_ONE_PASSWORD_USER_QUERY, &user_params_b),
@@ -1680,22 +1681,19 @@ mod tests {
             .expect("admin mutation fixtures should insert");
 
         let role = transaction
-            .query_one(
-                UPDATE_USER_ROLE_QUERY,
-                &[
-                    &ADMIN_USER_MUTATION_LOCK_ID,
-                    &"ses_perf_admin",
-                    &"csrf-perf-admin",
-                    &"usr_perf_admin",
-                    &"usr_perf_target",
-                    &"admin",
-                ],
-            )
+            .query_one(UPDATE_USER_ROLE_QUERY, &[&"usr_perf_target", &"admin"])
             .await
-            .map(admin_mutation_outcome)
+            .map(|row| admin_mutation_outcome(&row))
             .expect("one-statement role update should execute");
-        assert!(role.authorized && role.target_exists && role.updated);
+        assert!(role.target_exists && role.updated);
         assert!(!role.last_admin_blocked);
+        async fn end_sessions(transaction: &tokio_postgres::Transaction<'_>, user_id: &str) {
+            transaction
+                .execute(END_SESSIONS_OF_INACTIVE_USER_QUERY, &[&user_id])
+                .await
+                .expect("sessions of an inactive account should end");
+        }
+        end_sessions(&transaction, "usr_perf_target").await;
         async fn session_count(
             transaction: &tokio_postgres::Transaction<'_>,
             user_id: &str,
@@ -1716,21 +1714,13 @@ mod tests {
         );
 
         let status = transaction
-            .query_one(
-                UPDATE_USER_STATUS_QUERY,
-                &[
-                    &ADMIN_USER_MUTATION_LOCK_ID,
-                    &"ses_perf_admin",
-                    &"csrf-perf-admin",
-                    &"usr_perf_admin",
-                    &"usr_perf_target",
-                    &"disabled",
-                ],
-            )
+            .query_one(UPDATE_USER_STATUS_QUERY, &[&"usr_perf_target", &"disabled"])
             .await
-            .map(admin_mutation_outcome)
+            .map(|row| admin_mutation_outcome(&row))
             .expect("one-statement status update should execute");
-        assert!(status.authorized && status.target_exists && status.updated);
+        assert!(status.target_exists && status.updated);
+        end_sessions(&transaction, "usr_perf_target").await;
+        end_sessions(&transaction, "usr_perf_admin").await;
         assert_eq!(
             session_count(&transaction, "usr_perf_target").await,
             0,
@@ -1758,10 +1748,6 @@ mod tests {
             .query_one(
                 UPDATE_USER_QUERY,
                 &[
-                    &ADMIN_USER_MUTATION_LOCK_ID,
-                    &"ses_perf_admin",
-                    &"csrf-perf-admin",
-                    &"usr_perf_admin",
                     &"usr_perf_target",
                     &"perf_target_updated",
                     &display_name,
@@ -1770,10 +1756,11 @@ mod tests {
                 ],
             )
             .await
-            .map(admin_mutation_outcome)
+            .map(|row| admin_mutation_outcome(&row))
             .expect("one-statement full update should execute");
-        assert!(update.authorized && update.target_exists && update.updated);
+        assert!(update.target_exists && update.updated);
         assert!(!update.username_in_use);
+        end_sessions(&transaction, "usr_perf_target").await;
         assert_eq!(
             session_count(&transaction, "usr_perf_target").await,
             1,
@@ -1783,10 +1770,6 @@ mod tests {
             .query_one(
                 UPDATE_USER_QUERY,
                 &[
-                    &ADMIN_USER_MUTATION_LOCK_ID,
-                    &"ses_perf_admin",
-                    &"csrf-perf-admin",
-                    &"usr_perf_admin",
                     &"usr_perf_target",
                     &"perf_target_updated",
                     &display_name,
@@ -1795,9 +1778,10 @@ mod tests {
                 ],
             )
             .await
-            .map(admin_mutation_outcome)
+            .map(|row| admin_mutation_outcome(&row))
             .expect("one-statement disabling update should execute");
         assert!(disabling_update.updated);
+        end_sessions(&transaction, "usr_perf_target").await;
         assert_eq!(
             session_count(&transaction, "usr_perf_target").await,
             0,
@@ -1805,20 +1789,11 @@ mod tests {
         );
 
         let deletion = transaction
-            .query_one(
-                DELETE_USER_QUERY,
-                &[
-                    &ADMIN_USER_MUTATION_LOCK_ID,
-                    &"ses_perf_admin",
-                    &"csrf-perf-admin",
-                    &"usr_perf_admin",
-                    &"usr_perf_target",
-                ],
-            )
+            .query_one(DELETE_USER_QUERY, &[&"usr_perf_target"])
             .await
-            .map(admin_mutation_outcome)
+            .map(|row| admin_mutation_outcome(&row))
             .expect("one-statement deletion handoff should execute");
-        assert!(deletion.authorized && deletion.target_exists && deletion.updated);
+        assert!(deletion.target_exists && deletion.updated);
         assert!(deletion.queued);
         transaction
             .rollback()
@@ -1860,9 +1835,6 @@ mod tests {
 
         let username = "removal_target";
         let no_display_name: Option<&str> = None;
-        let lock = ADMIN_USER_MUTATION_LOCK_ID;
-        let session = "ses_removal_actor";
-        let csrf = "csrf-removal-actor";
         let role = |role: &'static str| (UPDATE_USER_ROLE_QUERY, vec![role]);
         let status = |status: &'static str| (UPDATE_USER_STATUS_QUERY, vec![status]);
         let edit =
@@ -1907,8 +1879,7 @@ mod tests {
             let before = pending(&transaction).await;
             assert_eq!((before.0, before.1), (2, 2));
 
-            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                vec![&lock, &session, &csrf, &ACTOR, &TARGET];
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&TARGET];
             if query == UPDATE_USER_QUERY {
                 params.push(&username);
                 params.push(&no_display_name);
@@ -1921,9 +1892,9 @@ mod tests {
             let outcome = transaction
                 .query_one(query, &params)
                 .await
-                .map(admin_mutation_outcome)
+                .map(|row| admin_mutation_outcome(&row))
                 .expect("admin mutation should execute");
-            assert!(outcome.authorized && outcome.updated);
+            assert!(outcome.updated);
 
             let revoked = if keeps_invitations { 0 } else { 2 };
             assert_eq!(
@@ -1946,5 +1917,200 @@ mod tests {
                 .await
                 .expect("invitation fixtures should roll back");
         }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_change_that_waited_for_another_goes_by_what_that_one_left() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(4).await;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure),
+        )
+        .await;
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let first = format!("race-a-{suffix}");
+        let second = format!("race-b-{suffix}");
+        let guest = format!("race-c-{suffix}");
+        let salt: &[u8] = &[7; 16];
+        for admin in [&first, &second] {
+            state
+                .db
+                .execute(
+                    "INSERT INTO users (id, username, password_hash, role, status)
+                     VALUES ($1, $1, 'not-a-login-hash', 'admin', 'active')",
+                    &[admin],
+                )
+                .await
+                .unwrap();
+            let token = crate::auth::hash_session_token(admin);
+            state
+                .db
+                .execute(
+                    "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                     VALUES ($1, $1, $2, 'csrf-race', now() + interval '1 hour')",
+                    &[admin, &token.as_slice()],
+                )
+                .await
+                .unwrap();
+        }
+        let post = |admin: &str, path: &str, form: &[(&str, &str)]| {
+            let mut fields = vec![("csrf_token", "csrf-race")];
+            fields.extend_from_slice(form);
+            actix_web::test::TestRequest::post()
+                .uri(&format!("/api/admin{path}"))
+                .insert_header(("cookie", format!("{}={admin}", crate::auth::SESSION_COOKIE)))
+                .set_form(fields)
+        };
+        let lock = ADMIN_USER_MUTATION_LOCK_ID;
+        let role_path = format!("/users/{first}/role");
+        let credential = URL_SAFE_NO_PAD.encode([3_u8; 32]);
+        let account = serde_json::json!({
+            "username": guest, "credential": credential,
+            "salt": URL_SAFE_NO_PAD.encode(salt), "role": "admin",
+        });
+
+        // While these wait for the lock, the first admin is demoted.
+        let mut holder = state.db.get().await.unwrap();
+        let demotion = holder.transaction().await.unwrap();
+        demotion
+            .execute("SELECT pg_advisory_xact_lock($1)", &[&lock])
+            .await
+            .unwrap();
+        demotion
+            .execute("UPDATE users SET role = 'user' WHERE id = $1", &[&first])
+            .await
+            .unwrap();
+        let waiting = async {
+            let promote = post(&first, &role_path, &[("role", "admin")]);
+            let invite = post(
+                &first,
+                "/invitations",
+                &[("username", guest.as_str()), ("role", "admin")],
+            );
+            let create = actix_web::test::TestRequest::post()
+                .uri("/api/admin/users/one-password")
+                .insert_header(("cookie", format!("{}={first}", crate::auth::SESSION_COOKIE)))
+                .insert_header(("x-csrf-token", "csrf-race"))
+                .set_json(&account);
+            futures_util::join!(
+                actix_web::test::call_service(&app, promote.to_request()),
+                actix_web::test::call_service(&app, invite.to_request()),
+                actix_web::test::call_service(&app, create.to_request()),
+            )
+        };
+        let release = async {
+            loop {
+                let row = demotion
+                    .query_one(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+                           AND objid = ($1::bigint & 4294967295)::oid AND NOT granted
+                           AND database = (SELECT oid FROM pg_database
+                                           WHERE datname = current_database())",
+                        &[&lock],
+                    )
+                    .await
+                    .unwrap();
+                if row.get::<_, i64>(0) == 3 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            demotion.commit().await.unwrap();
+        };
+        let ((promoted, invited, created), ()) = futures_util::join!(waiting, release);
+        for response in [promoted, invited, created] {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        let row = state
+            .db
+            .query_one(
+                "SELECT (SELECT role FROM users WHERE id = $1) AS role,
+                        (SELECT count(*) FROM users WHERE username = $2) AS accounts,
+                        (SELECT count(*) FROM invitations WHERE invited_username = $2) AS invitations",
+                &[&first, &guest],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>("role"), "user");
+        assert_eq!(row.get::<_, i64>("accounts"), 0);
+        assert_eq!(row.get::<_, i64>("invitations"), 0);
+
+        // Two admins who remove each other at once leave one of them.
+        state
+            .db
+            .execute("UPDATE users SET role = 'admin' WHERE id = $1", &[&first])
+            .await
+            .unwrap();
+        for path in ["role", "status"] {
+            let field: (&str, &str) = if path == "role" {
+                ("role", "user")
+            } else {
+                ("status", "disabled")
+            };
+            let of_first = format!("/users/{first}/{path}");
+            let of_second = format!("/users/{second}/{path}");
+            let (left, right) = futures_util::join!(
+                actix_web::test::call_service(
+                    &app,
+                    post(&second, &of_first, &[field]).to_request()
+                ),
+                actix_web::test::call_service(
+                    &app,
+                    post(&first, &of_second, &[field]).to_request()
+                ),
+            );
+            let mut statuses = [left.status().as_u16(), right.status().as_u16()];
+            statuses.sort_unstable();
+            assert_eq!(statuses, [303, 401], "{path}");
+            let admins: i64 = state
+                .db
+                .query_one(
+                    "SELECT count(*) FROM users
+                     WHERE id = ANY($1) AND role = 'admin' AND status = 'active'",
+                    &[&vec![first.as_str(), second.as_str()]],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(admins, 1, "{path}");
+            for admin in [&first, &second] {
+                state
+                    .db
+                    .execute(
+                        "UPDATE users SET role = 'admin', status = 'active' WHERE id = $1",
+                        &[admin],
+                    )
+                    .await
+                    .unwrap();
+                let token = crate::auth::hash_session_token(admin);
+                state
+                    .db
+                    .execute(
+                        "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+                         VALUES ($1, $1, $2, 'csrf-race', now() + interval '1 hour')
+                         ON CONFLICT DO NOTHING",
+                        &[admin, &token.as_slice()],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        state
+            .db
+            .execute(
+                "DELETE FROM users WHERE id = ANY($1)",
+                &[&vec![first.as_str(), second.as_str()]],
+            )
+            .await
+            .unwrap();
     }
 }

@@ -48,6 +48,7 @@ describe("createApiFetch", () => {
       origin: "https://vault.example.com",
       userAgent: "test-agent",
       fetch,
+      storageFetch: fetch,
     });
 
     await api.fetch("/api/auth/login-json", { method: "POST" });
@@ -77,6 +78,7 @@ describe("createApiFetch", () => {
       origin: "https://vault.example.com",
       userAgent: "test-agent",
       fetch,
+      storageFetch: fetch,
     });
     await api.fetch("/api/auth/login-json");
     await api.fetch("https://bucket.example.net/object?signature=1", {
@@ -102,6 +104,7 @@ describe("createApiFetch", () => {
       origin: "https://vault.example.com",
       userAgent: "test-agent",
       fetch,
+      storageFetch: fetch,
       onApiResponse: (status, path) => statuses.push([status, path]),
     });
     await api.fetch("/api/auth/login-json");
@@ -114,12 +117,101 @@ describe("createApiFetch", () => {
     ]);
   });
 
+  it("signs in again without the session that other calls still use", async () => {
+    const cookies = (session: string) => {
+      const headers = new Headers();
+      headers.append("Set-Cookie", `${session}; Path=/; HttpOnly`);
+      headers.append("Set-Cookie", "aeralyth_device=known; Path=/; HttpOnly");
+      return { headers };
+    };
+    for (const name of ["aeralyth_session", "__Host-aeralyth_session"]) {
+      const { calls, fetch } = recordingFetch([
+        Response.json({ csrfToken: "1" }, cookies(`${name}=first`)),
+        Response.json({ csrfToken: "2" }, cookies(`${name}=second`)),
+      ]);
+      const api = createApiFetch({
+        origin: "https://vault.example.com",
+        userAgent: "test-agent",
+        fetch,
+        storageFetch: fetch,
+      });
+      await api.fetch("/api/auth/login-json", { method: "POST" });
+      await api.fetch("/api/auth/login-json", { method: "POST" });
+      await api.fetch("/api/files");
+      expect(
+        calls.map(({ init }) => new Headers(init?.headers).get("cookie")),
+      ).toEqual([
+        null,
+        "aeralyth_device=known",
+        `${name}=second; aeralyth_device=known`,
+      ]);
+    }
+  });
+
+  it("sends each session's own token with its cookie", async () => {
+    const signIn = (name: string) =>
+      Response.json(
+        { csrfToken: `token-${name}` },
+        { headers: { "Set-Cookie": `aeralyth_session=${name}; Path=/` } },
+      );
+    const { calls, fetch } = recordingFetch([
+      signIn("first"),
+      new Response("{}"),
+      signIn("second"),
+    ]);
+    const api = createApiFetch({
+      origin: "https://vault.example.com",
+      userAgent: "test-agent",
+      fetch,
+      storageFetch: fetch,
+    });
+    // A long call goes on with the token it began with.
+    const send = (body?: BodyInit) =>
+      api.fetch("/api/files/operations", {
+        method: "POST",
+        headers: { "X-CSRF-Token": "token-first" },
+        body,
+      });
+    const login = await api.fetch("/api/auth/login-json", { method: "POST" });
+    expect(await login.json()).toEqual({ csrfToken: "token-first" });
+    await send();
+    await api.fetch("/api/auth/login-json", { method: "POST" });
+    const form = new FormData();
+    form.append("csrf_token", "token-first");
+    form.append("display_name", "x");
+    await send();
+    await send(new URLSearchParams({ csrf_token: "token-first", id: "1" }));
+    await send(form);
+    await api.fetch("/api/files");
+
+    const sent = [1, 3, 4, 5, 6].map((index) => {
+      const headers = new Headers(calls[index].init?.headers);
+      return [headers.get("cookie"), headers.get("x-csrf-token")];
+    });
+    expect(sent).toEqual([
+      ["aeralyth_session=first", "token-first"],
+      ["aeralyth_session=second", "token-second"],
+      ["aeralyth_session=second", "token-second"],
+      ["aeralyth_session=second", "token-second"],
+      ["aeralyth_session=second", null],
+    ]);
+    expect(String(calls[4].init?.body)).toBe("csrf_token=token-second&id=1");
+    // The API reads the token before the other fields.
+    const sentForm = calls[5].init?.body;
+    expect(sentForm).toBeInstanceOf(FormData);
+    expect([...(sentForm as FormData)]).toEqual([
+      ["csrf_token", "token-second"],
+      ["display_name", "x"],
+    ]);
+  });
+
   it("refuses protocol-relative URLs", async () => {
     const { fetch } = recordingFetch([]);
     const api = createApiFetch({
       origin: "https://vault.example.com",
       userAgent: "test-agent",
       fetch,
+      storageFetch: fetch,
     });
     await expect(api.fetch("//evil.example/api")).rejects.toThrow(
       /Protocol-relative/,
@@ -128,16 +220,18 @@ describe("createApiFetch", () => {
 
   it("announces requests that may change the vault, before and after", async () => {
     const events: string[] = [];
+    const fetch = (async (input: RequestInfo | URL) => {
+      const { pathname } = new URL(String(input));
+      events.push(pathname);
+      if (pathname === "/api/lost") throw new TypeError("fetch failed");
+      return new Response("{}");
+    }) as typeof globalThis.fetch;
     const send = createApiFetch({
       origin: "https://vault.example.com",
       userAgent: "test",
       onApiChange: () => events.push("change"),
-      fetch: (async (input: RequestInfo | URL) => {
-        const { pathname } = new URL(String(input));
-        events.push(pathname);
-        if (pathname === "/api/lost") throw new TypeError("fetch failed");
-        return new Response("{}");
-      }) as typeof fetch,
+      fetch,
+      storageFetch: fetch,
     }).fetch;
     await send("/api/files");
     await send("/api/vault/nodes/download-plans", { method: "POST" });

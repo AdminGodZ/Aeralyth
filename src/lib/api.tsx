@@ -25,8 +25,10 @@ export type CurrentUser = {
   trashRetentionDays: number;
   trashRetentionMinutes: number;
   onePasswordEnabled: boolean;
+  /** An administrator typed the password this account has. */
+  passwordChangeRequired?: boolean;
   profileImageUrl: string | null;
-  e2eeMode: "off" | "migrate" | "required";
+  e2eeMode: "migrate" | "required";
   vaultConfigured: boolean;
 };
 
@@ -115,24 +117,6 @@ export type AdminUsersState =
   | {
       status: "unavailable";
       retryable?: boolean;
-    };
-
-export type InvitationDetails = {
-  username: string;
-  role: "admin" | "user";
-  expiresAt: string;
-};
-
-export type InvitationState =
-  | {
-      status: "ready";
-      invitation: InvitationDetails;
-    }
-  | {
-      status: "invalid";
-    }
-  | {
-      status: "unavailable";
     };
 
 export type SharedLinkEntry = {
@@ -511,37 +495,6 @@ export async function getAdminUsersState(options?: {
           status: "ready",
           data: (await response.json()) as AdminUsersData,
           ...snapshotCursor(response),
-        };
-      },
-    );
-  } catch {
-    return { status: "unavailable" };
-  }
-}
-
-export async function getInvitationState(
-  token: string,
-): Promise<InvitationState> {
-  try {
-    return await requestApi<InvitationState>(
-      `${getApiOrigin()}/api/invitations/${encodeURIComponent(token)}`,
-      {
-        cache: "no-store",
-      },
-      async (response) => {
-        if (response.status === 404 || response.status === 410) {
-          return { status: "invalid" };
-        }
-
-        if (!response.ok) {
-          return { status: "unavailable" };
-        }
-
-        return {
-          status: "ready",
-          invitation: (
-            (await response.json()) as { invitation: InvitationDetails }
-          ).invitation,
         };
       },
     );

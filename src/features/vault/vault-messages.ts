@@ -31,7 +31,21 @@ export type VaultWorkerRequest =
       password: string;
       salt: string;
     }
-  | { id: number; type: "setup"; password: string }
+  | {
+      id: number;
+      type: "derivePasswordCredential";
+      password: string;
+      salt: string;
+      /** Hold the calculation for the vault step that follows. */
+      keep: boolean;
+    }
+  | {
+      id: number;
+      type: "setup";
+      password: string;
+      /** The account's own salt, so one calculation serves both. */
+      salt?: string;
+    }
   | {
       id: number;
       type: "unlock";
@@ -65,6 +79,7 @@ export type VaultWorkerRequest =
       recoveryCode: string;
       newPassword: string;
       material: VaultUnlockMaterial;
+      newSalt?: string;
     }
   | {
       id: number;
@@ -72,6 +87,7 @@ export type VaultWorkerRequest =
       currentPassword: string;
       newPassword: string;
       material: VaultUnlockMaterial;
+      newSalt?: string;
     }
   | { id: number; type: "lock" }
   | {
@@ -133,6 +149,17 @@ export type VaultWorkerRequest =
       id: number;
       type: "moveNode";
       input: VaultMoveInput;
+    }
+  | {
+      id: number;
+      /** Asks which items an earlier listing showed in a newer version. */
+      type: "findOutdated";
+      references: VaultMetadataReference[];
+    }
+  | {
+      id: number;
+      type: "acceptOutdated";
+      nodeIds: string[];
     }
   | {
       id: number;
@@ -397,10 +424,11 @@ export type VaultShareLinkMaterialInput = {
 };
 
 /** The link key is the fragment; only `accessHash` is sent to the server. */
-export type VaultShareLinkMaterialResult = VaultShareMaterialResult & {
-  linkKey: Uint8Array;
-  accessHash: Uint8Array;
-};
+/** What an owner puts into a link: its key and their own signing key's mark. */
+export type VaultShareLinkSecret = { linkKey: Uint8Array; owner: string };
+
+export type VaultShareLinkMaterialResult = VaultShareMaterialResult &
+  VaultShareLinkSecret & { accessHash: Uint8Array };
 
 /** The owner's copy of a share key as stored, encrypted under the root key. */
 export type VaultShareOwnerKey = {
@@ -431,11 +459,14 @@ export type VaultLinkSessionInput = {
   shareId: string;
   epoch: number;
   linkKey: Uint8Array;
+  /** The mark of the owner's signing key; null for links made without it. */
+  owner: string | null;
 };
 
 export type VaultWorkerResult =
   | { type: "preflight"; supported: true }
   | { type: "deriveAuthCredential"; credential: string }
+  | { type: "derivePasswordCredential"; credential: string }
   | { type: "setup"; result: VaultSetupResult }
   | { type: "unlock"; result: VaultUnlockResult }
   | { type: "resume"; result: VaultResumeResult }
@@ -463,6 +494,8 @@ export type VaultWorkerResult =
   | { type: "createShareDirectory"; result: VaultShareDirectoryResult }
   | { type: "renameNode"; result: VaultRenameResult }
   | { type: "moveNode"; result: VaultRenameResult }
+  | { type: "findOutdated"; nodeIds: string[] }
+  | { type: "acceptOutdated" }
   | { type: "forgetMove" }
   | { type: "clearShareContextCache" }
   | { type: "startDecryption"; result: VaultDecryptionStart }
@@ -472,7 +505,7 @@ export type VaultWorkerResult =
   | { type: "createShareMaterial"; result: VaultShareMaterialResult }
   | { type: "rotateShareMaterial"; result: VaultShareMaterialResult }
   | { type: "createShareLinkMaterial"; result: VaultShareLinkMaterialResult }
-  | { type: "revealShareLinkKey"; result: { linkKey: Uint8Array } }
+  | { type: "revealShareLinkKey"; result: VaultShareLinkSecret }
   | { type: "bindShareKey"; result: VaultShareOwnerKey }
   | { type: "ownKeyFingerprint"; fingerprint: string }
   | { type: "acceptContact"; signature: string }

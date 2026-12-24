@@ -15,6 +15,7 @@ import {
   useTransition,
 } from "react";
 
+import { leaveSession, rememberDashboard } from "@/features/auth/leave-session";
 import {
   affectsFolder,
   affectsRoute,
@@ -208,8 +209,9 @@ export function RealtimeProvider({
     },
     [history],
   );
+  useEffect(rememberDashboard, []);
   const expireSession = useEffectEvent(() => {
-    void vault.lock().finally(() => router.replace("/login"));
+    void leaveSession(vault).catch(() => undefined);
   });
   const [summaryResource] = useState(
     () => new SummaryResource(() => expireSession()),

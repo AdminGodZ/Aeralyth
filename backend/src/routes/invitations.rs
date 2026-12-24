@@ -2,10 +2,9 @@ use actix_web::{HttpResponse, Result, error, web};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::parse_json_body;
+use crate::credentials::NewCredential;
 use crate::state::AppState;
 use crate::timestamps;
-
-use super::auth::{decode_fixed_auth_value, valid_credential};
 
 const ACCEPT_JSON_LIMIT: usize = 2 * 1024;
 
@@ -23,10 +22,18 @@ struct InvitationDetailsResponse {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct DetailsRequest {
+    token: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AcceptOnePasswordRequest {
+    /// Absent from pages that still send it in the address.
+    token: Option<String>,
     credential: String,
     salt: String,
+    auth_version: Option<i16>,
 }
 
 #[derive(Serialize)]
@@ -34,10 +41,14 @@ struct AcceptedInvitationResponse {
     username: String,
 }
 
-pub async fn details(state: web::Data<AppState>, path: web::Path<String>) -> Result<HttpResponse> {
-    let token = path.into_inner();
-
-    if !is_valid_token(&token) {
+/// The token arrives in the body, so no log of addresses along the way has it.
+pub async fn details(
+    state: web::Data<AppState>,
+    request: actix_web::HttpRequest,
+    body: web::Payload,
+) -> Result<HttpResponse> {
+    let body = parse_json_body::<DetailsRequest>(&request, body, ACCEPT_JSON_LIMIT).await?;
+    if !is_valid_token(&body.token) {
         return Ok(HttpResponse::NotFound().finish());
     }
 
@@ -62,7 +73,7 @@ pub async fn details(state: web::Data<AppState>, path: web::Path<String>) -> Res
                   )
                 LIMIT 1
             ",
-            &[&token],
+            &[&body.token],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -83,19 +94,35 @@ pub async fn details(state: web::Data<AppState>, path: web::Path<String>) -> Res
 pub async fn accept_one_password(
     state: web::Data<AppState>,
     request: actix_web::HttpRequest,
+    body: web::Payload,
+) -> Result<HttpResponse> {
+    let body =
+        parse_json_body::<AcceptOnePasswordRequest>(&request, body, ACCEPT_JSON_LIMIT).await?;
+    let token = body.token.clone().unwrap_or_default();
+    accept_invitation(&state, &token, body).await
+}
+
+/// For pages that were opened before the token moved into the body.
+pub async fn accept_one_password_by_address(
+    state: web::Data<AppState>,
+    request: actix_web::HttpRequest,
     path: web::Path<String>,
     body: web::Payload,
 ) -> Result<HttpResponse> {
-    let token = path.into_inner();
-    if !is_valid_token(&token) {
-        return Ok(HttpResponse::NotFound().finish());
-    }
     let body =
         parse_json_body::<AcceptOnePasswordRequest>(&request, body, ACCEPT_JSON_LIMIT).await?;
-    if !valid_credential(&body.credential) {
-        return Ok(HttpResponse::BadRequest().body("authentication credential is invalid"));
+    accept_invitation(&state, &path.into_inner(), body).await
+}
+
+async fn accept_invitation(
+    state: &AppState,
+    token: &str,
+    body: AcceptOnePasswordRequest,
+) -> Result<HttpResponse> {
+    if !is_valid_token(token) {
+        return Ok(HttpResponse::NotFound().finish());
     }
-    let salt = decode_fixed_auth_value::<16>(&body.salt, "authentication salt")?;
+    let new = NewCredential::new(body.credential, &body.salt, body.auth_version)?;
     let invitation_available = state
         .db
         .query_opt(
@@ -128,7 +155,7 @@ pub async fn accept_one_password(
     }
     state.db.release_request_connection().await;
     let password_hash =
-        state.passwords.hash(&body.credential).await.map_err(|_| {
+        state.passwords.hash(&new.credential).await.map_err(|_| {
             error::ErrorServiceUnavailable("password service temporarily unavailable")
         })?;
     let accepted_user = state
@@ -158,7 +185,7 @@ pub async fn accept_one_password(
                 )
                 INSERT INTO users (
                   id, username, password_hash, role, status,
-                  auth_version, auth_kdf_salt
+                  auth_version, auth_kdf_salt, password_salt
                 )
                 SELECT
                   gen_random_uuid()::text,
@@ -166,12 +193,19 @@ pub async fn accept_one_password(
                   $2,
                   role,
                   'active',
-                  1,
-                  $3
+                  $3,
+                  $4,
+                  $5
                 FROM accepted_invitation
                 RETURNING username
             ",
-            &[&token, &password_hash, &salt.as_slice()],
+            &[
+                &token,
+                &password_hash,
+                &new.version,
+                &new.first_salt(),
+                &new.second_salt(),
+            ],
         )
         .await
         .map_err(crate::db::http_error)?;
@@ -237,18 +271,28 @@ mod tests {
             .await
             .unwrap();
 
-        let accept = |token: &str| {
+        // Pages opened before the token moved into the body send it in the
+        // address.
+        let accept = |token: &str, in_address: bool| {
+            let mut body = serde_json::json!({
+                "credential": URL_SAFE_NO_PAD.encode([5_u8; 32]),
+                "salt": URL_SAFE_NO_PAD.encode([6_u8; 16]),
+            });
+            let address = if in_address {
+                format!("/api/invitations/{token}/accept-one-password")
+            } else {
+                body["token"] = token.into();
+                "/api/invitations/accept-one-password".to_owned()
+            };
             test::TestRequest::post()
-                .uri(&format!("/api/invitations/{token}/accept-one-password"))
-                .set_json(serde_json::json!({
-                    "credential": URL_SAFE_NO_PAD.encode([5_u8; 32]),
-                    "salt": URL_SAFE_NO_PAD.encode([6_u8; 16]),
-                }))
+                .uri(&address)
+                .set_json(body)
                 .to_request()
         };
         let look_up = |token: &str| {
-            test::TestRequest::get()
-                .uri(&format!("/api/invitations/{token}"))
+            test::TestRequest::post()
+                .uri("/api/invitations/details")
+                .set_json(serde_json::json!({ "token": token }))
                 .to_request()
         };
         for (index, (role, status, valid)) in [
@@ -287,7 +331,9 @@ mod tests {
                 .unwrap();
 
             let details = test::call_service(&app, look_up(&token)).await.status();
-            let accepted = test::call_service(&app, accept(&token)).await.status();
+            let accepted = test::call_service(&app, accept(&token, valid))
+                .await
+                .status();
             if valid {
                 assert_eq!((details, accepted), (StatusCode::OK, StatusCode::CREATED));
             } else {
@@ -320,7 +366,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("no new link in {location:?}"));
                 let details = test::call_service(&app, look_up(renewed_token)).await;
                 assert_eq!(details.status(), StatusCode::OK);
-                let accepted = test::call_service(&app, accept(renewed_token)).await;
+                let accepted = test::call_service(&app, accept(renewed_token, false)).await;
                 assert_eq!(accepted.status(), StatusCode::CREATED);
             }
             let accounts: i64 = state

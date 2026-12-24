@@ -5,6 +5,15 @@ import {
 } from "@/features/vault/bounded-async";
 
 export const VAULT_FORMAT_VERSION = 1;
+/**
+ * A node record whose manifest is padded and encrypted under a random nonce.
+ * Every client reads both node record formats.
+ */
+export const VAULT_PADDED_RECORD_VERSION = 2;
+/** The node record format this release writes. */
+export const VAULT_NODE_RECORD_VERSION: number = VAULT_FORMAT_VERSION;
+/** Padded manifests are a multiple of this, so a name's length stays private. */
+export const VAULT_MANIFEST_PADDING_BYTES = 256;
 export const VAULT_SHARE_ENVELOPE_VERSION = 2;
 export const VAULT_SHARE_DIRECTORY_VERSION = 1;
 export const MAX_SHARE_WRAPPERS = 100_000;
@@ -424,7 +433,10 @@ export function fromBase64Url(value: string): Uint8Array {
     }
   }
   const tail = length & 3;
-  if (tail === 1 || codes > 0x7f || values > 0x3f) {
+  // The last character of a value holds two or four bits that mean nothing.
+  // They have to be zero, so that every value has only one spelling.
+  const unused = tail === 2 ? pending & 0xf : tail === 3 ? pending & 3 : 0;
+  if (tail === 1 || codes > 0x7f || values > 0x3f || unused !== 0) {
     throw new Error("Invalid base64url value.");
   }
   if (tail === 2) {
@@ -574,6 +586,45 @@ export function chunkNonce(chunkIndex: number): Uint8Array {
 
 export function zeroNonce(): Uint8Array {
   return new Uint8Array(12);
+}
+
+/**
+ * Whether a node record's nonce fits its format. Format 1 always used zero,
+ * format 2 never does, so neither can be passed off as the other.
+ */
+export function validManifestNonce(
+  formatVersion: number,
+  manifestIv: Uint8Array,
+): boolean {
+  const zero = equalBytes(manifestIv, zeroNonce());
+  return formatVersion === VAULT_FORMAT_VERSION
+    ? zero
+    : formatVersion === VAULT_PADDED_RECORD_VERSION && !zero;
+}
+
+/** Appends 0x80 and zeros up to the next multiple of the padding size. */
+export function padManifest(plaintext: Uint8Array): Uint8Array {
+  const padded = new Uint8Array(
+    Math.ceil((plaintext.length + 1) / VAULT_MANIFEST_PADDING_BYTES) *
+      VAULT_MANIFEST_PADDING_BYTES,
+  );
+  padded.set(plaintext);
+  padded[plaintext.length] = 0x80;
+  return padded;
+}
+
+/** Returns a view of the manifest inside its padding. */
+export function unpadManifest(padded: Uint8Array): Uint8Array {
+  let end = padded.length - 1;
+  while (end >= 0 && padded[end] === 0) end -= 1;
+  if (
+    padded.length % VAULT_MANIFEST_PADDING_BYTES !== 0 ||
+    padded.length - end > VAULT_MANIFEST_PADDING_BYTES ||
+    padded[end] !== 0x80
+  ) {
+    throw new Error("The manifest padding is invalid.");
+  }
+  return padded.subarray(0, end);
 }
 
 export function encodeChunkAad(input: {

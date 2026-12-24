@@ -1,8 +1,11 @@
+mod accounts;
 mod auth;
 mod bucket_usage;
 mod collection_timestamps;
 mod config;
+mod credentials;
 mod db;
+mod db_tls;
 mod e2ee;
 mod observability;
 mod passwords;
@@ -16,6 +19,7 @@ mod test_allocations;
 mod timestamps;
 mod upload_completion;
 mod vault_wire;
+mod visitors;
 
 use actix_web::{App, HttpServer, web};
 use std::io;
@@ -24,8 +28,8 @@ use tokio::sync::watch;
 
 use config::E2eeMode;
 use state::{
-    AppState, AsyncOperationService, MutationLimiter, QueuedMutationLimiter, ReadinessCache,
-    VaultValidationService,
+    AppState, AsyncOperationService, BodyMemory, MutationLimiter, QueuedMutationLimiter,
+    ReadinessCache, VaultValidationService,
 };
 
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,6 +164,10 @@ async fn main() -> std::io::Result<()> {
         metrics: metrics.clone(),
         passwords,
         login_rate_limiter,
+        sign_in_version: credentials::SIGN_IN_VERSION,
+        visitors: visitors::VisitorBudget::new(config.visitor_requests_per_address_minute),
+        accounts: accounts::AccountLimits::new(),
+        session_use: accounts::SessionUse::default(),
         storage,
         bucket_usage: bucket_usage::BucketUsageCache::new(maintenance_db.clone()),
         realtime: realtime_hub.clone(),
@@ -168,6 +176,11 @@ async fn main() -> std::io::Result<()> {
             config.upload_control_concurrency,
             config.upload_control_per_user,
         ),
+        upload_control_waiting: AppState::upload_control_waiting(
+            config.upload_control_concurrency,
+            config.upload_control_per_user,
+        ),
+        body_memory: BodyMemory::new(config.upload_control_concurrency),
         recursive_operation_limiter,
         interactive_operation_limiter,
         link_operation_limiter,
@@ -203,6 +216,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::QueryConfig::default().error_handler(|_, _| malformed_request()))
             .app_data(web::FormConfig::default().error_handler(|_, _| malformed_request()))
             .app_data(web::PathConfig::default().error_handler(|_, _| malformed_request()))
+            .wrap(actix_web::middleware::from_fn(visitors::limit_visitors))
             .wrap(actix_web::middleware::from_fn(
                 observability::observe_request,
             ))

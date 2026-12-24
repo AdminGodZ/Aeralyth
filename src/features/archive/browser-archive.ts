@@ -6,6 +6,7 @@ import type {
   FolderZipSource,
   FolderZipWorkerResponse,
 } from "@/features/dashboard/folder-zip-messages";
+import { safeFileName, splitExtension } from "@/features/vault/file-names";
 import { FOLDER_ZIP_WORKER_URL } from "@/generated/worker-assets";
 import { abortReason } from "@/lib/abort";
 import { randomFileToken } from "@/lib/browser-download";
@@ -221,35 +222,46 @@ export function createBrowserZip({
 }
 
 export function normalizeArchiveSegment(value: string): string {
-  const forbidden = new Set(["<", ">", ":", '"', "/", "\\", "|", "?", "*"]);
-  const normalized = Array.from(value, (character) => {
-    const code = character.charCodeAt(0);
-    return code < 32 || code === 127 || forbidden.has(character)
-      ? "_"
-      : character;
-  })
-    .join("")
-    .trim()
-    .replace(/[. ]+$/u, "")
-    .slice(0, 180);
-  return normalized && normalized !== "." && normalized !== ".."
-    ? normalized
-    : "unnamed";
+  return safeFileName(value, { maximum: 180, fallback: "unnamed" });
 }
 
-export function claimArchivePath(paths: Set<string>, path: string): void {
-  const canonicalPath = path
-    .split("/")
-    .map((segment) =>
-      normalizeArchiveSegment(segment)
-        .normalize("NFC")
-        .toLocaleLowerCase("en-US"),
-    )
-    .join("/");
-  if (paths.has(canonicalPath)) {
-    throw new Error("Two entries resolve to the same ZIP extraction path.");
+/**
+ * Hands out the paths of one ZIP file. Two names that a system would unpack to
+ * the same file, such as "a.txt" and "A.txt", get different ones.
+ */
+export class ArchivePaths {
+  private readonly claimed = new Set<string>();
+  /** The last number tried for a path, so many equal names stay fast. */
+  private readonly suffixes = new Map<string, number>();
+
+  claim(parentPath: string | null, name: string): string {
+    const segment = normalizeArchiveSegment(name);
+    const pathOf = (value: string) =>
+      parentPath === null ? value : `${parentPath}/${value}`;
+    const path = pathOf(segment);
+    if (this.add(path)) return path;
+    const { stem, extension } = splitExtension(segment);
+    const key = canonicalPath(path);
+    let suffix = this.suffixes.get(key) ?? 1;
+    let next: string;
+    do {
+      suffix += 1;
+      next = pathOf(`${stem} (${suffix})${extension}`);
+    } while (!this.add(next));
+    this.suffixes.set(key, suffix);
+    return next;
   }
-  paths.add(canonicalPath);
+
+  private add(path: string): boolean {
+    const canonical = canonicalPath(path);
+    if (this.claimed.has(canonical)) return false;
+    this.claimed.add(canonical);
+    return true;
+  }
+}
+
+function canonicalPath(path: string): string {
+  return path.normalize("NFC").toLocaleLowerCase("en-US");
 }
 
 export function parseArchiveTimestamp(value: string): number {

@@ -1,6 +1,35 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+# Starts as root only to give the API, the frontend and the proxy a user of
+# their own each. None of them can change the files of the image or read the
+# variables of another; what a part reads has to be listed here.
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/production-common.sh
+source "${project_root}/scripts/production-common.sh"
+
+api_variables="
+  DATABASE_URL AWS_* BUCKET ENDPOINT ACCESS_KEY_ID SECRET_ACCESS_KEY REGION
+  RAILWAY_ENVIRONMENT_ID RAILWAY_PROJECT_ID
+  AERALYTH_API_HOST AERALYTH_API_PORT AERALYTH_COOKIE_SECURE AERALYTH_DB_*
+  AERALYTH_E2EE_MODE AERALYTH_ENV AERALYTH_LOGIN_* AERALYTH_METADATA_QUOTA_BYTES
+  AERALYTH_METRICS_TOKEN AERALYTH_MULTIPART_* AERALYTH_PASSWORD_*
+  AERALYTH_RECURSIVE_* AERALYTH_REQUEST_* AERALYTH_S3_*
+  AERALYTH_SHARE_LINK_SECRET AERALYTH_STORAGE_* AERALYTH_STRUCTURED_LOGS
+  AERALYTH_UPLOAD_* AERALYTH_VISITOR_*
+  RUST_LOG RUST_BACKTRACE MALLOC_* SSL_CERT_FILE SSL_CERT_DIR
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+"
+frontend_variables="
+  HOSTNAME PORT NODE_* NEXT_* KEEP_ALIVE_TIMEOUT UV_THREADPOOL_SIZE
+  AERALYTH_API_ORIGIN AERALYTH_API_TIMEOUT_MS AERALYTH_S3_CSP_ORIGIN
+"
+proxy_variables="
+  PORT GOGC GOMAXPROCS GOMEMLIMIT
+  AERALYTH_API_PORT AERALYTH_FRONTEND_PORT AERALYTH_TRUSTED_PROXY_RANGES
+  AERALYTH_ALLOWED_EDGE_RANGES AERALYTH_CLOUDFLARE_RANGES AERALYTH_EDGE_SECRET
+"
+
 api_pid=""
 frontend_pid=""
 proxy_pid=""
@@ -94,19 +123,72 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
   echo "DATABASE_URL is required in production" >&2
   exit 1
 fi
-if ! PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c client_min_messages=warning" \
-  psql "${DATABASE_URL}" -X -q -v ON_ERROR_STOP=1 \
-  -f /app/database/production/preflight.sql
-then
-  echo "Production data preflight failed; refusing to start" >&2
+if [[ -n "${AERALYTH_EDGE_SECRET:-}" && "${#AERALYTH_EDGE_SECRET}" -lt 32 ]]; then
+  echo "AERALYTH_EDGE_SECRET must contain at least 32 characters" >&2
   exit 1
 fi
+for name in AERALYTH_STORAGE_BACKEND AERALYTH_SHARE_LINK_SECRET AERALYTH_S3_CSP_ORIGIN; do
+  [[ -n "${!name:-}" ]] || echo "${name} is not set" >&2
+done
+read -r -d '' -a known_variables <<<"${owner_variables} ${api_variables} ${frontend_variables} ${proxy_variables}"
+for name in $(compgen -e AERALYTH_); do
+  is_listed "${name}" "${known_variables[@]}" || echo "No part of the server reads ${name}" >&2
+done
 
-/app/bin/aeralyth-api &
-api_pid=$!
-
-HOSTNAME=127.0.0.1 PORT="${frontend_port}" node /app/frontend/server.js &
+# The frontend takes longest and needs no database, so it starts first.
+(
+  export HOSTNAME=127.0.0.1 PORT="${frontend_port}"
+  exec_as aeralyth-web "${frontend_variables}" node /app/frontend/server.js
+) &
 frontend_pid=$!
+
+# shellcheck disable=SC2154 # sets the api_* variables read below
+if ! load_database_connection; then
+  stop_children
+  exit 1
+fi
+export PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c client_min_messages=warning"
+
+# Uses the API's own database role if the migration step could create it. An
+# address given for the API counts without a check. The other default for the
+# link secret is DATABASE_URL itself, which then has to stay the same.
+api_url="${DATABASE_URL}"
+role_check_pid=""
+role_error="$(mktemp)"
+if [[ -n "${AERALYTH_API_DATABASE_URL:-}" ]]; then
+  api_url="${api_database_url}"
+elif [[ -n "${api_role:-}" && -n "${AERALYTH_SHARE_LINK_SECRET:-}" ]]; then
+  (
+    export PGUSER="${api_role}" PGPASSWORD="${api_role_password}"
+    exec_as aeralyth-api "PG*" psql -X -q -v ON_ERROR_STOP=1 \
+      -f /app/database/production/api_role_check.sql
+  ) 2>"${role_error}" &
+  role_check_pid=$!
+fi
+
+if ! (
+  exec_as aeralyth "PG*" psql -X -q -v ON_ERROR_STOP=1 \
+    -f /app/database/production/preflight.sql
+)
+then
+  echo "Production data preflight failed; refusing to start" >&2
+  stop_children
+  exit 1
+fi
+if [[ -n "${role_check_pid}" ]]; then
+  if wait "${role_check_pid}"; then
+    api_url="${api_database_url}"
+  else
+    echo "The API's database role cannot be used; the API uses DATABASE_URL: $(head -n 1 "${role_error}")" >&2
+  fi
+fi
+rm -f -- "${role_error}"
+
+(
+  export DATABASE_URL="${api_url}"
+  exec_as aeralyth-api "${api_variables}" /app/bin/aeralyth-api
+) &
+api_pid=$!
 
 if ! wait_for_service "API" "${api_port}" /health/ready "${api_pid}"; then
   stop_children
@@ -117,7 +199,12 @@ if ! wait_for_service "frontend" "${frontend_port}" /login "${frontend_pid}"; th
   exit 1
 fi
 
-/usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
+(
+  # Binding a port below 1024 is the one thing that takes a capability.
+  ((public_port < 1024)) && kept_capability=",+net_bind_service"
+  exec_as aeralyth-proxy "${proxy_variables}" \
+    /usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+) &
 proxy_pid=$!
 
 wait -n "${api_pid}" "${frontend_pid}" "${proxy_pid}"

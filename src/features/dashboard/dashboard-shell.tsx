@@ -42,7 +42,6 @@ import type {
   FileSort,
   FileSortDirection,
   FilesState,
-  FolderBreadcrumb,
 } from "@/lib/api";
 import { getInitials } from "@/lib/format";
 
@@ -98,7 +97,6 @@ export function DashboardFrame({
       />
       <VaultProvider
         csrfToken={csrfToken}
-        e2eeMode={currentUser.e2eeMode}
         vaultConfigured={currentUser.vaultConfigured}
         autoLockMinutes={currentUser.vaultAutoLockMinutes}
         onePasswordEnabled={currentUser.onePasswordEnabled}
@@ -328,7 +326,6 @@ function DashboardContent({
       filesState={filesState}
       csrfToken={csrfToken}
       folderZipPromptEnabled={currentUser.folderZipPromptEnabled !== false}
-      e2eeMode={currentUser.e2eeMode}
       currentUserId={currentUser.id}
       fileSort={fileSort}
       fileSortDirection={fileSortDirection}
@@ -357,7 +354,6 @@ function FileContent({
   filesState,
   csrfToken,
   folderZipPromptEnabled,
-  e2eeMode,
   currentUserId,
   fileSort,
   fileSortDirection,
@@ -366,7 +362,6 @@ function FileContent({
   filesState: FilesState;
   csrfToken: string;
   folderZipPromptEnabled: boolean;
-  e2eeMode: "off" | "migrate" | "required";
   currentUserId: string;
   fileSort?: FileSort;
   fileSortDirection?: FileSortDirection;
@@ -406,26 +401,16 @@ function FileContent({
         <section className="dashboard-card flex min-h-0 min-w-0 flex-1 flex-col">
           {section.key === "files" || section.key === "shared" ? (
             <div className="flex min-h-16 shrink-0 flex-col justify-center gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              {e2eeMode === "off" ? (
-                <FolderBreadcrumbs
-                  breadcrumbs={breadcrumbs}
-                  sort={fileSort}
-                  direction={fileSortDirection}
-                  basePath={section.key === "shared" ? "/shared" : "/files"}
-                />
-              ) : (
-                <VaultBreadcrumbs
-                  breadcrumbs={breadcrumbs}
-                  metadataPlans={metadataPlans}
-                  sort={fileSort}
-                  direction={fileSortDirection}
-                  basePath={section.key === "shared" ? "/shared" : "/files"}
-                />
-              )}
+              <VaultBreadcrumbs
+                breadcrumbs={breadcrumbs}
+                metadataPlans={metadataPlans}
+                sort={fileSort}
+                direction={fileSortDirection}
+                basePath={section.key === "shared" ? "/shared" : "/files"}
+              />
               {section.key === "files" ? (
                 <UploadPanel
                   csrfToken={csrfToken}
-                  e2eeMode={e2eeMode}
                   parentFolderId={currentFolderId}
                   folderZipPromptEnabled={folderZipPromptEnabled}
                 />
@@ -479,69 +464,6 @@ function FileContent({
         </section>
       </div>
     </RealtimeFolderScope>
-  );
-}
-
-function FolderBreadcrumbs({
-  breadcrumbs,
-  sort,
-  direction,
-  basePath,
-}: {
-  breadcrumbs: FolderBreadcrumb[];
-  sort?: FileSort;
-  direction?: FileSortDirection;
-  basePath: "/files" | "/shared";
-}) {
-  const isRoot = breadcrumbs.length === 0;
-
-  return (
-    <nav
-      aria-label="Folder path"
-      className="flex min-h-8 min-w-0 items-center gap-1 overflow-x-auto text-sm"
-    >
-      <Link
-        href={{ pathname: basePath, query: getSortQuery(sort, direction) }}
-        aria-current={isRoot ? "page" : undefined}
-        className={
-          isRoot
-            ? "shrink-0 font-medium text-foreground"
-            : "shrink-0 text-muted-foreground transition-colors hover:text-foreground"
-        }
-      >
-        {basePath === "/shared" ? "Shared" : "Files"}
-      </Link>
-      {breadcrumbs.map((breadcrumb, index) => {
-        const isCurrent = index === breadcrumbs.length - 1;
-
-        return (
-          <span key={breadcrumb.id} className="flex min-w-0 items-center gap-1">
-            <ChevronRight
-              className="size-4 shrink-0 text-muted-foreground/60"
-              aria-hidden="true"
-            />
-            {isCurrent ? (
-              <span className="max-w-52 truncate font-medium">
-                {breadcrumb.name}
-              </span>
-            ) : (
-              <Link
-                href={{
-                  pathname: basePath,
-                  query: {
-                    folder: breadcrumb.id,
-                    ...getSortQuery(sort, direction),
-                  },
-                }}
-                className="max-w-52 truncate text-muted-foreground transition-colors hover:text-foreground"
-              >
-                {breadcrumb.name}
-              </Link>
-            )}
-          </span>
-        );
-      })}
-    </nav>
   );
 }
 

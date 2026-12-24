@@ -240,11 +240,7 @@ function useVaultShareDialogController({
           wrappers: material.wrappers,
           ownerEpochKey: material.ownerEpochKey,
         });
-        const url = shareLinkUrl(
-          window.location.origin,
-          shareId,
-          material.linkKey,
-        );
+        const url = shareLinkUrl(window.location.origin, shareId, material);
         if (shareRequestRef.current !== requestId) return;
         setCreatedUrl(url);
         await copyText(url)
@@ -271,10 +267,10 @@ function useVaultShareDialogController({
   }
 
   async function copyLink(link: VaultOwnedShareLink): Promise<void> {
-    if (!vault.client) return;
+    if (!vault.client || !link.ownerEpochKey) return;
     setError(null);
     try {
-      const linkKey = await vault.client.revealShareLinkKey({
+      const secret = await vault.client.revealShareLinkKey({
         shareId: link.shareId,
         epoch: link.epoch,
         rootNodeId: nodeId,
@@ -283,10 +279,10 @@ function useVaultShareDialogController({
       });
       try {
         await copyText(
-          shareLinkUrl(window.location.origin, link.shareId, linkKey),
+          shareLinkUrl(window.location.origin, link.shareId, secret),
         );
       } finally {
-        linkKey.fill(0);
+        secret.linkKey.fill(0);
       }
       markCopied(link.shareId);
     } catch (failure) {
@@ -967,7 +963,7 @@ function ShareLinkRow({
           </p>
           <p className="truncate text-xs text-muted-foreground">
             {expired
-              ? "Expired"
+              ? "Expired. Create a new link instead."
               : link.expiresAt
                 ? `Expires ${formatShareDateTime(link.expiresAt)}`
                 : "Never expires"}

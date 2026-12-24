@@ -9,22 +9,39 @@
  *   AERALYTH_USERNAME          account name
  *   AERALYTH_PASSWORD_COMMAND  command that prints the password (preferred), or
  *   AERALYTH_PASSWORD          the password itself
+ *
+ * Optional:
  *   AERALYTH_PASSWORD_STORE_COMMAND
- *                              optional: command that reads a new password on
- *                              stdin and saves it where the password command
- *                              reads it, so change_password survives restarts
+ *                              command that reads a new password on stdin and
+ *                              saves it where the password command reads it;
+ *                              change_password needs it to make one itself
+ *   AERALYTH_PASSWORD_FOLDER   folder for the passwords of accounts made with
+ *                              admin_create_user (default
+ *                              ~/.aeralyth-mcp/passwords)
+ *   AERALYTH_LOCAL_FOLDERS     the only folders uploads and downloads may use,
+ *                              separated like PATH (default: any)
+ *   AERALYTH_STORAGE_URL       the only storage address file data may go to
+ *                              (default: the first one Aeralyth names)
  */
-import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 import { createApiFetch, normalizeOrigin } from "@/mcp/api-fetch";
 import { createKeepAliveFetch } from "@/mcp/keep-alive";
+import { LocalAccess, parseLocalFolders } from "@/mcp/local-access";
+import { resolveLocalPath } from "@/mcp/local-files";
 import { startNodeVaultWorker } from "@/mcp/node-worker-port";
+import { PasswordStore, passwordSourceFrom } from "@/mcp/password-store";
 import { AeralythSession, messageOf } from "@/mcp/session";
 import { StdioMcpServer } from "@/mcp/stdio-server";
+import { parseStorageOrigins, StorageGuard } from "@/mcp/storage-address";
+import { removeLeftovers, temporaryFiles } from "@/mcp/temporary-files";
 import { createTools, SERVER_INSTRUCTIONS } from "@/mcp/tools";
 
 const VERSION = "0.1.0";
-const PASSWORD_COMMAND_TIMEOUT_MS = 60_000;
+/** How long calls that were stopped may take to clean up after themselves. */
+const SETTLE_MS = 2_000;
 
 function log(message: string): void {
   process.stderr.write(`[aeralyth-mcp] ${message}\n`);
@@ -41,89 +58,58 @@ function requiredEnv(name: string): string {
   return value;
 }
 
-function passwordSource(): () => Promise<string> {
-  const command = process.env.AERALYTH_PASSWORD_COMMAND?.trim();
-  if (command) {
-    return () =>
-      new Promise((resolve, reject) => {
-        execFile(
-          "/bin/sh",
-          ["-c", command],
-          { timeout: PASSWORD_COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 },
-          (error, stdout) => {
-            if (error) {
-              reject(
-                new Error(
-                  `AERALYTH_PASSWORD_COMMAND failed (${error.code ?? error.message}).`,
-                ),
-              );
-              return;
-            }
-            const password = stdout.replace(/\r?\n$/, "");
-            if (!password) {
-              reject(new Error("AERALYTH_PASSWORD_COMMAND printed nothing."));
-              return;
-            }
-            resolve(password);
-          },
-        );
-      });
-  }
-  const password = process.env.AERALYTH_PASSWORD;
-  if (password) return async () => password;
-  throw new Error(
-    "Set AERALYTH_PASSWORD_COMMAND (preferred) or AERALYTH_PASSWORD in the MCP server's environment.",
-  );
-}
-
-function passwordStore(): ((password: string) => Promise<void>) | undefined {
-  const command = process.env.AERALYTH_PASSWORD_STORE_COMMAND?.trim();
-  if (!command) return undefined;
-  return (password) =>
-    new Promise((resolve, reject) => {
-      const child = execFile(
-        "/bin/sh",
-        ["-c", command],
-        { timeout: PASSWORD_COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 },
-        (error) => {
-          if (error) {
-            reject(
-              new Error(
-                `AERALYTH_PASSWORD_STORE_COMMAND failed (${error.code ?? error.message}).`,
-              ),
-            );
-            return;
-          }
-          resolve();
-        },
-      );
-      child.stdin?.end(password);
-    });
-}
-
 async function main(): Promise<void> {
-  const origin = requiredEnv("AERALYTH_URL");
+  // However the process ends, decrypted files do not stay behind.
+  process.on("exit", () => temporaryFiles.removeAllNow());
+  const origin = normalizeOrigin(requiredEnv("AERALYTH_URL"));
   const username = requiredEnv("AERALYTH_USERNAME");
-  const password = passwordSource();
+  const ownFolder = path.join(homedir(), ".aeralyth-mcp");
+  const passwordStore = new PasswordStore(
+    passwordSourceFrom(process.env),
+    ownFolder,
+    `${origin}\n${username.toLowerCase()}`,
+  );
+  const newPasswordsFolder = resolveLocalPath(
+    process.env.AERALYTH_PASSWORD_FOLDER?.trim() ||
+      path.join(ownFolder, "passwords"),
+  );
+  const localAccess = new LocalAccess({
+    folders: parseLocalFolders(process.env.AERALYTH_LOCAL_FOLDERS),
+    privateFolders: [ownFolder, newPasswordsFolder],
+  });
+  const storage = new StorageGuard({
+    apiOrigin: origin,
+    allowedOrigins: parseStorageOrigins(process.env.AERALYTH_STORAGE_URL),
+    log,
+  });
   const workerUrl = new URL("./aeralyth-vault-worker.mjs", import.meta.url);
+  const patternWorkerUrl = new URL(
+    "./aeralyth-pattern-worker.mjs",
+    import.meta.url,
+  );
 
   // Loads Node's fetch while the password command runs, so that sign-in
   // already uses the connections the first tool call will want.
   void fetch("data:,").catch(() => undefined);
   let session: AeralythSession | null = null;
+  const send = createKeepAliveFetch({
+    createAgent: () => storage.createAgent(),
+  });
   const api = createApiFetch({
     origin,
     userAgent: `aeralyth-mcp/${VERSION}`,
-    fetch: createKeepAliveFetch(),
+    fetch: send,
+    storageFetch: storage.fetchThrough(send),
     onApiResponse: (status, path) => session?.noteApiResponse(status, path),
     onApiChange: () => session?.noteApiChange(),
   });
   globalThis.fetch = api.fetch;
 
   session = new AeralythSession({
-    origin: normalizeOrigin(origin),
+    origin,
     username,
-    password,
+    password: () => passwordStore.read(),
+    passwordStore,
     startWorker: () => startNodeVaultWorker(workerUrl),
     log,
   });
@@ -134,20 +120,47 @@ async function main(): Promise<void> {
     title: "Aeralyth",
     version: VERSION,
     instructions: SERVER_INSTRUCTIONS,
-    tools: createTools(activeSession, { storePassword: passwordStore() }),
+    tools: createTools(activeSession, {
+      passwordStore,
+      newPasswordsFolder,
+      localAccess,
+      startPatternWorker: (search) =>
+        new Worker(patternWorkerUrl, {
+          name: "aeralyth-pattern",
+          workerData: search,
+        }),
+    }),
     write: (line) => process.stdout.write(line),
     log,
   });
 
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk: string) => server.receive(chunk));
+  let stopping = false;
   const shutdown = () => {
+    // Clients close the pipe and send signals shortly after one another.
+    if (stopping) return;
+    stopping = true;
     server.abortAll("The MCP client disconnected.");
-    void activeSession.close().finally(() => process.exit(0));
+    // First, because a client that is in a hurry kills the process soon.
+    temporaryFiles.removeAllNow();
+    const settled = new Promise<void>((resolve) => {
+      setTimeout(resolve, SETTLE_MS);
+      void server.settled().then(resolve);
+    });
+    void settled
+      .then(() => activeSession.close())
+      .finally(() => process.exit(0));
   };
   process.stdin.on("end", shutdown);
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  process.stdout.on("error", shutdown);
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+    process.on(signal, shutdown);
+  }
+  // This process has created nothing yet, so what it finds is not its own.
+  removeLeftovers().catch((failure: unknown) => {
+    log(`Older temporary files were not removed: ${messageOf(failure)}`);
+  });
 
   // Sign in and unlock ahead of the first tool call; Argon2id takes a moment.
   activeSession.connect().catch((failure: unknown) => {

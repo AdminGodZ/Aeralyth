@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use crate::collection_timestamps::touch_ancestor_collections;
 use crate::db::{Database, execute_cached, query_cached, query_one_cached, query_opt_cached};
-use crate::storage::ObjectMetadata;
+use crate::storage::{ObjectMetadata, stored_object_key};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FileUploadRecord {
@@ -362,11 +362,7 @@ pub(crate) async fn finalize_file_upload_record(
         (replacement, upload.replacement_file_id.as_deref())
     {
         let previous_storage_name: String = target.get("storage_name");
-        let previous_object_key = if previous_storage_name.contains('/') {
-            previous_storage_name
-        } else {
-            format!("{}/{}", upload.owner_id, previous_storage_name)
-        };
+        let previous_object_key = stored_object_key(&upload.owner_id, &previous_storage_name);
         let presign_seconds = i64::try_from(presign_seconds)
             .map_err(|_| io::Error::other("invalid signature lifetime"))?;
         execute_cached(

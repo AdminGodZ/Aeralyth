@@ -1,7 +1,7 @@
 import { BlobReader, TextWriter, ZipReader } from "@zip.js/zip.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  claimArchivePath,
+  ArchivePaths,
   createBrowserZip,
   createStreamingZipDestination,
   MAX_IN_MEMORY_ARCHIVE_SOURCE_BYTES,
@@ -226,21 +226,30 @@ describe("streaming ZIP destination", () => {
 });
 
 describe("portable archive paths", () => {
-  it("rejects case-insensitive extraction collisions", () => {
-    const paths = new Set<string>();
-    claimArchivePath(paths, "Project/Foo.txt");
-
-    expect(() => claimArchivePath(paths, "project/foo.TXT")).toThrow(
-      "same ZIP extraction path",
+  it("gives names that unpack to the same file different paths", () => {
+    const paths = new ArchivePaths();
+    const root = paths.claim(null, "Project");
+    expect(root).toBe("Project");
+    expect(paths.claim(root, "Foo.txt")).toBe("Project/Foo.txt");
+    expect(paths.claim(root, "foo.TXT")).toBe("Project/foo (2).TXT");
+    expect(paths.claim(root, "FOO.txt")).toBe("Project/FOO (3).txt");
+    expect(paths.claim(root, "Café.txt")).toBe("Project/Café.txt");
+    expect(paths.claim(root, "Cafe\u0301.txt")).toBe(
+      "Project/Cafe\u0301 (2).txt",
     );
+    // A name that already looks like a renamed one is not overwritten.
+    expect(paths.claim(root, "a (2).txt")).toBe("Project/a (2).txt");
+    expect(paths.claim(root, "a.txt")).toBe("Project/a.txt");
+    expect(paths.claim(root, "a.txt")).toBe("Project/a (3).txt");
   });
 
-  it("rejects canonically equivalent Unicode extraction collisions", () => {
-    const paths = new Set<string>();
-    claimArchivePath(paths, "Project/Café.txt");
-
-    expect(() => claimArchivePath(paths, "Project/Cafe\u0301.txt")).toThrow(
-      "same ZIP extraction path",
-    );
+  it("keeps equal names in different folders", () => {
+    const paths = new ArchivePaths();
+    const root = paths.claim(null, "Project");
+    const first = paths.claim(root, "Photos");
+    const second = paths.claim(root, "photos");
+    expect(second).toBe("Project/photos (2)");
+    expect(paths.claim(first, "a.jpg")).toBe("Project/Photos/a.jpg");
+    expect(paths.claim(second, "a.jpg")).toBe("Project/photos (2)/a.jpg");
   });
 });

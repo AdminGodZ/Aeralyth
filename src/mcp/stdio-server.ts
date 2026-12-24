@@ -101,6 +101,8 @@ class RpcError extends Error {
 export class StdioMcpServer {
   private readonly tools: Map<string, ToolDefinition>;
   private readonly running = new Map<string, AbortController>();
+  /** Every line being handled, so that ending the process can wait for it. */
+  private readonly handling = new Set<Promise<void>>();
   private buffered = "";
 
   constructor(private readonly options: StdioServerOptions) {
@@ -115,8 +117,17 @@ export class StdioMcpServer {
       if (newline < 0) return;
       const line = this.buffered.slice(0, newline).trim();
       this.buffered = this.buffered.slice(newline + 1);
-      if (line) void this.handleLine(line);
+      if (!line) continue;
+      const handled = this.handleLine(line).finally(() =>
+        this.handling.delete(handled),
+      );
+      this.handling.add(handled);
     }
+  }
+
+  /** Resolves once every call that has begun is over. */
+  async settled(): Promise<void> {
+    await Promise.allSettled(this.handling);
   }
 
   /** Aborts every tool call still running, as when stdin closes. */

@@ -1,3 +1,4 @@
+import type { PasswordProof } from "@/features/auth/account-credentials";
 import { WeightedSemaphore } from "@/features/vault/bounded-async";
 import type {
   VaultAccountStateManifest,
@@ -39,7 +40,7 @@ import {
 } from "@/features/vault/vault-wire";
 
 export type VaultStatus = {
-  mode: "off" | "migrate" | "required";
+  mode: "migrate" | "required";
   configured: boolean;
   vaultVersion: number | null;
   migration: {
@@ -528,21 +529,23 @@ export async function getVaultAccountState(
 }
 
 /**
- * Proof that the caller knows the account password. The API refuses to create
- * a vault for a session that cannot give one.
+ * Creates the vault. The API refuses that for a session that cannot prove the
+ * account password.
  */
-export type AccountPasswordProof = { currentCredential: string };
-
 export function setupVault(
   csrfToken: string,
   payload: VaultSetupPayload,
-  proof?: AccountPasswordProof,
+  proof?: PasswordProof,
   signal?: AbortSignal,
 ): Promise<{ vaultVersion: number }> {
   return vaultMutation(
     "/api/vault/setup",
     csrfToken,
-    { ...payload, ...proof },
+    {
+      ...payload,
+      currentCredential: proof?.credential,
+      currentPasswordCredential: proof?.passwordCredential,
+    },
     signal,
   );
 }
@@ -1189,10 +1192,13 @@ export type VaultShareLinkSummary = {
   status: "active" | "expired";
 };
 
-/** A link as listed for its owner, with the owner's copy of its key. */
+/**
+ * A link as listed for its owner, with the owner's copy of its key. An expired
+ * link has none: its keys are deleted, and it cannot be extended any more.
+ */
 export type VaultOwnedShareLink = VaultShareLinkSummary & {
   epoch: number;
-  ownerEpochKey: { wrapperId: string; ciphertext: string };
+  ownerEpochKey: { wrapperId: string; ciphertext: string } | null;
 };
 
 export function createVaultShareLink(

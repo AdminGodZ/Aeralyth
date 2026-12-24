@@ -1,8 +1,14 @@
 import {
+  type PasswordProof,
+  provePassword,
+} from "@/features/auth/account-credentials";
+import {
+  type AccountLoginResult,
   getAccountAuthInfo,
   INVALID_CREDENTIALS_MESSAGE,
   loginAccount,
 } from "@/features/auth/auth-api";
+import { needsFirstPassword } from "@/features/auth/first-password";
 import { WeightedSemaphore } from "@/features/vault/bounded-async";
 import { BoundedLruCache } from "@/features/vault/bounded-lru-cache";
 import {
@@ -30,6 +36,7 @@ import {
 } from "@/features/vault/vault-client";
 import { VaultMetadataResolver } from "@/features/vault/vault-metadata-resolver";
 import type { CurrentUser, FileEntry, FolderBreadcrumb } from "@/lib/api";
+import { postForm } from "@/mcp/api-calls";
 import {
   CallScope,
   type FolderPage,
@@ -37,6 +44,7 @@ import {
   MAX_FOLDER_ENTRIES,
 } from "@/mcp/call-scope";
 import { ContentCache } from "@/mcp/content-cache";
+import type { PasswordStore } from "@/mcp/password-store";
 import { printable, printableMessage, printableName } from "@/mcp/printable";
 
 /** A file or folder as the tools present it, with its decrypted name. */
@@ -84,6 +92,8 @@ export type SessionConfig = {
   origin: string;
   username: string;
   password(): Promise<string>;
+  /** Knows what a password change that was interrupted left behind. */
+  passwordStore?: Pick<PasswordStore, "previous" | "settle">;
   startWorker(): VaultWorkerPort;
   log(message: string): void;
 };
@@ -116,8 +126,13 @@ type FilesPage = {
 
 const PAGE_SIZE = 100;
 const DEFAULT_MAX_ENTRIES = 2_000;
-// Sessions signed in with "remember" last 30 days; sign in again well before.
-const SESSION_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+// A session lasts 24 hours, so that one a killed process could not end is soon
+// gone. It is renewed in the background, also under calls that take longer.
+const SESSION_RENEW_MS = 22 * 60 * 60 * 1000;
+const SESSION_RENEW_RETRY_MS = 10 * 60 * 1000;
+const SESSION_USE_MS = 23.5 * 60 * 60 * 1000;
+/** Ending the process never waits longer for a server that does not answer. */
+const SIGN_OUT_MS = 1_500;
 const API_RETRY_ATTEMPTS = 4;
 // The API admits sixteen listings per account and works on two at a time. This
 // leaves room for the browser.
@@ -162,6 +177,12 @@ export class AeralythSession {
   private unlocked = false;
   private sessionExpired = false;
   private passwordOverride: string | null = null;
+  /** What the last sign-in sent. It also renews the session. */
+  private proof: PasswordProof | null = null;
+  private renewal: ReturnType<typeof setTimeout> | null = null;
+  /** Sign-ins the server has not answered yet. */
+  private readonly signingIn = new Set<Promise<unknown>>();
+  private closed = false;
   private fingerprint: string | null = null;
 
   constructor(private readonly config: SessionConfig) {}
@@ -189,7 +210,23 @@ export class AeralythSession {
    */
   adoptPassword(password: string): void {
     this.passwordOverride = password;
-    this.sessionExpired = true;
+    this.signInAgain();
+  }
+
+  /** Has the next call sign in with the password, not with this session. */
+  signInAgain(): void {
+    this.proof = null;
+    this.connection = null;
+  }
+
+  /**
+   * Whether the account accepts a password's proof, after a password change whose
+   * answer was lost. If so, the session is a new one that signed in with it.
+   */
+  async accepts(proof: PasswordProof): Promise<boolean> {
+    const current = this.connection;
+    if (!current) throw new Error("The vault is not open.");
+    return (await this.signIn(current.client, proof)) !== null;
   }
 
   /** Called by the API fetch for every response; a 401 ends the session. */
@@ -211,7 +248,7 @@ export class AeralythSession {
       current &&
       this.unlocked &&
       !this.sessionExpired &&
-      Date.now() - current.signedInAt < SESSION_REFRESH_MS
+      Date.now() - current.signedInAt < SESSION_USE_MS
     ) {
       return current;
     }
@@ -253,13 +290,35 @@ export class AeralythSession {
     }
   }
 
+  /** Signs out, if the server answers soon, and forgets the vault. */
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.renewal) clearTimeout(this.renewal);
+    const signal = AbortSignal.timeout(SIGN_OUT_MS);
+    const timeout = new Promise<void>((resolve) => {
+      signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    await Promise.race([this.signOut(signal), timeout]).catch(() => undefined);
     const client = this.client;
     this.client = null;
     this.connection = null;
     this.unlocked = false;
     this.forgetMetadata();
     await client?.close().catch(() => undefined);
+  }
+
+  /** Ends this process's own session; others of the account go on. */
+  private async signOut(signal: AbortSignal): Promise<void> {
+    // A sign-in that is under way would leave a session behind as well.
+    await Promise.allSettled(this.signingIn);
+    await this.endSession(signal);
+  }
+
+  private async endSession(signal: AbortSignal): Promise<void> {
+    const { connection } = this;
+    if (!connection || this.sessionExpired) return;
+    this.sessionExpired = true;
+    await postForm("/api/auth/logout", connection.csrfToken, {}, signal);
   }
 
   private getClient(): VaultCryptoClient {
@@ -279,54 +338,120 @@ export class AeralythSession {
 
   private async establish(): Promise<SignedIn> {
     const client = this.getClient();
-    const password = await this.password();
+    if (this.unlocked && this.proof) {
+      const signedIn = await this.signIn(client, this.proof);
+      if (signedIn) return signedIn;
+      // The password was changed elsewhere, so read it again.
+      this.proof = null;
+    }
     const username = this.config.username.trim();
-    // The password also unlocks the vault, so the server only ever gets the
-    // credential derived from it, whatever sign-in it says the account uses.
-    const { salt } = await getAccountAuthInfo(username);
-    const credential = await client.deriveAuthCredential(
-      username,
-      password,
-      salt,
-    );
-    let login: Awaited<ReturnType<typeof loginAccount>>;
+    for await (const { password, origin } of this.passwords()) {
+      // The password also unlocks the vault, so the server only ever gets the
+      // credentials derived from it, whatever sign-in it says the account uses.
+      const proof = await provePassword(
+        client,
+        username,
+        password,
+        await getAccountAuthInfo(username),
+        { keep: !this.unlocked },
+      );
+      const signedIn = await this.signIn(client, proof);
+      if (!signedIn) continue;
+      if (!this.unlocked) {
+        try {
+          await this.unlock(client, password, signedIn);
+        } catch (failure) {
+          // The next call starts over, and would leave this session behind.
+          await this.endSession(AbortSignal.timeout(SIGN_OUT_MS)).catch(
+            () => undefined,
+          );
+          throw failure;
+        }
+      }
+      await this.settlePassword(password, origin);
+      return signedIn;
+    }
+    throw this.signInFailure(SIGN_IN_REFUSED);
+  }
+
+  /**
+   * The passwords that may be right, the likeliest first: one changed here,
+   * the configured one, and the one before a change that was interrupted.
+   */
+  private async *passwords(): AsyncGenerator<{
+    password: string;
+    origin: "changed" | "saved" | "previous";
+  }> {
+    const changed = this.passwordOverride;
+    if (changed !== null) yield { password: changed, origin: "changed" };
+    const saved = await this.config.password();
+    if (saved !== changed) yield { password: saved, origin: "saved" };
+    const previous = await this.config.passwordStore?.previous(saved);
+    if (previous && previous !== changed) {
+      yield { password: previous, origin: "previous" };
+    }
+  }
+
+  private async settlePassword(
+    password: string,
+    origin: "changed" | "saved" | "previous",
+  ): Promise<void> {
+    if (origin === "changed") return;
+    this.passwordOverride = origin === "previous" ? password : null;
     try {
-      login = await loginAccount({ username, credential, remember: true });
+      await this.config.passwordStore?.settle(origin, password);
+    } catch (failure) {
+      this.config.log(messageOf(failure));
+    }
+  }
+
+  /** Starts a session, or returns null when the password is not accepted. */
+  private async signIn(
+    client: VaultCryptoClient,
+    proof: PasswordProof,
+    isStillWanted: () => boolean = () => true,
+  ): Promise<SignedIn | null> {
+    const signingIn = this.login(proof).then((login) =>
+      login && isStillWanted() ? this.startSession(client, proof, login) : null,
+    );
+    this.signingIn.add(signingIn);
+    try {
+      return await signingIn;
+    } finally {
+      this.signingIn.delete(signingIn);
+    }
+  }
+
+  private async login(
+    proof: PasswordProof,
+  ): Promise<AccountLoginResult | null> {
+    if (this.closed) throw new Error("The server is stopping.");
+    try {
+      return await loginAccount({
+        ...proof,
+        username: this.config.username.trim(),
+        remember: false,
+      });
     } catch (failure) {
       const reason = messageOf(failure);
-      throw new Error(
-        `Signing in to Aeralyth as “${username}” failed: ${
-          reason === INVALID_CREDENTIALS_MESSAGE ? SIGN_IN_REFUSED : reason
-        }`,
-      );
+      if (reason === INVALID_CREDENTIALS_MESSAGE) return null;
+      throw this.signInFailure(reason);
     }
+  }
+
+  private signInFailure(reason: string): Error {
+    return new Error(
+      `Signing in to Aeralyth as “${this.config.username.trim()}” failed: ${reason}`,
+    );
+  }
+
+  private startSession(
+    client: VaultCryptoClient,
+    proof: PasswordProof,
+    login: AccountLoginResult,
+  ): SignedIn {
     this.sessionExpired = false;
-    if (!login.user.vaultConfigured) {
-      throw new Error(
-        "This account has no vault yet. Sign in to Aeralyth in a browser once to create it and save the recovery key, then try again.",
-      );
-    }
-    if (!this.unlocked) {
-      const material = await getUnlockMaterial();
-      try {
-        await client.unlock(password, material);
-      } catch (failure) {
-        if (
-          failure instanceof VaultWorkerError &&
-          failure.code === "INVALID_PASSWORD"
-        ) {
-          throw new Error(
-            "Signed in, but the vault did not unlock with this password. If the vault still has a separate password, sign in once in the browser to finish moving to one password.",
-          );
-        }
-        throw failure;
-      }
-      this.unlocked = true;
-      this.fingerprint = material.identity.fingerprintSha256;
-      this.config.log(
-        `Signed in as ${printable(login.user.username)}; vault unlocked.`,
-      );
-    }
+    this.proof = proof;
     this.connection = {
       client,
       csrfToken: login.csrfToken,
@@ -334,7 +459,65 @@ export class AeralythSession {
       user: login.user,
       signedInAt: Date.now(),
     };
+    this.renewAfter(SESSION_RENEW_MS);
     return this.connection;
+  }
+
+  private renewAfter(milliseconds: number): void {
+    if (this.renewal) clearTimeout(this.renewal);
+    this.renewal = setTimeout(() => void this.renew(), milliseconds);
+    this.renewal.unref();
+  }
+
+  /** Replaces the session before it ends, without asking for the password. */
+  private async renew(): Promise<void> {
+    const { connection, proof } = this;
+    if (this.closed || this.sessionExpired || !connection || !proof) {
+      return;
+    }
+    // The password may change while the answer is on its way.
+    const isStillWanted = () => !this.sessionExpired && this.proof === proof;
+    try {
+      const { client } = connection;
+      const signedIn = await this.signIn(client, proof, isStillWanted);
+      if (!signedIn && isStillWanted()) this.signInAgain();
+    } catch (failure) {
+      this.config.log(`The session was not renewed: ${messageOf(failure)}`);
+      if (!this.closed) this.renewAfter(SESSION_RENEW_RETRY_MS);
+    }
+  }
+
+  private async unlock(
+    client: VaultCryptoClient,
+    password: string,
+    { user }: SignedIn,
+  ): Promise<void> {
+    if (!user.vaultConfigured) {
+      throw new Error(
+        needsFirstPassword(user)
+          ? "An administrator set the password of this account. Sign in to Aeralyth in a browser once to choose your own and create the vault, then give this server the new password."
+          : "This account has no vault yet. Sign in to Aeralyth in a browser once to create it and save the recovery key, then try again.",
+      );
+    }
+    const material = await getUnlockMaterial();
+    try {
+      await client.unlock(password, material);
+    } catch (failure) {
+      if (
+        failure instanceof VaultWorkerError &&
+        failure.code === "INVALID_PASSWORD"
+      ) {
+        throw new Error(
+          "Signed in, but the vault did not unlock with this password. If the vault still has a separate password, sign in once in the browser to finish moving to one password.",
+        );
+      }
+      throw failure;
+    }
+    this.unlocked = true;
+    this.fingerprint = material.identity.fingerprintSha256;
+    this.config.log(
+      `Signed in as ${printable(user.username)}; vault unlocked.`,
+    );
   }
 
   /** Opens a node's signed record, unlocking ancestors it is wrapped by. */

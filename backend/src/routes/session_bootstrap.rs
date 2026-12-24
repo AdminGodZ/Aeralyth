@@ -5,7 +5,10 @@ use actix_web::middleware::Next;
 use actix_web::{HttpRequest, HttpResponse, Result, web};
 use serde::Serialize;
 
-use crate::auth::{AuthUser, auth_user_from_row, hash_session_token, request_session_cookie};
+use crate::auth::{
+    AuthUser, accept_principal, auth_user_from_row, hash_session_token, request_session_cookie,
+    session_principal_from_row,
+};
 use crate::state::AppState;
 
 const SESSION_BOOTSTRAP_QUERY: &str = "
@@ -26,6 +29,9 @@ const SESSION_BOOTSTRAP_QUERY: &str = "
       COALESCE(users.auth_version, 0::smallint) AS auth_version,
       users.profile_image_bytes IS NOT NULL AS has_profile_image,
       COALESCE(users.profile_image_updated_at, users.updated_at) AS profile_image_version_at,
+      users.password_change_required,
+      COALESCE(sessions.last_used_at, sessions.created_at) < now() - interval '1 hour'
+        AS use_unrecorded,
       EXISTS (SELECT 1 FROM user_vaults WHERE user_id = users.id) AS vault_configured,
       COALESCE((SELECT head FROM realtime_stream_state WHERE singleton), 0::bigint)
         AS realtime_cursor
@@ -88,6 +94,7 @@ pub async fn bootstrap(state: web::Data<AppState>, request: HttpRequest) -> Resu
         updated.get("csrf_token")
     };
     let realtime_cursor = row.get::<_, i64>("realtime_cursor").to_string();
+    accept_principal(&state, &request, session_principal_from_row(&row));
     let user = auth_user_from_row(row, state.config.e2ee_mode.as_str());
     state.db.release_request_connection().await;
 
@@ -158,11 +165,13 @@ mod tests {
                   vault_auto_lock_minutes INTEGER, trash_retention_days INTEGER,
                   trash_retention_minutes INTEGER, auth_version SMALLINT,
                   profile_image_bytes BYTEA, profile_image_updated_at TIMESTAMPTZ,
-                  updated_at TIMESTAMPTZ DEFAULT now()
+                  updated_at TIMESTAMPTZ DEFAULT now(),
+                  password_change_required BOOLEAN DEFAULT FALSE
                 ) ON COMMIT DROP;
                 CREATE TEMP TABLE sessions (
                   id TEXT PRIMARY KEY, user_id TEXT, token_hash BYTEA,
-                  csrf_token TEXT, expires_at TIMESTAMPTZ
+                  csrf_token TEXT, expires_at TIMESTAMPTZ,
+                  created_at TIMESTAMPTZ DEFAULT now(), last_used_at TIMESTAMPTZ
                 ) ON COMMIT DROP;
                 CREATE TEMP TABLE user_vaults (user_id TEXT) ON COMMIT DROP;
                 CREATE TEMP TABLE realtime_stream_state (singleton BOOLEAN, head BIGINT)

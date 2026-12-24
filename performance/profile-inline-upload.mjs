@@ -405,9 +405,10 @@ try {
 } finally {
   if (seeded) {
     await sql(`BEGIN;
-      INSERT INTO storage_deletion_jobs (object_key, available_at)
-      SELECT object_key, now() FROM vault_uploads WHERE owner_id = ${quote(owner)} AND object_key IS NOT NULL
-      ON CONFLICT (object_key) DO UPDATE SET available_at = LEAST(storage_deletion_jobs.available_at, EXCLUDED.available_at);
+      UPDATE vault_uploads SET write_expires_at = NULL WHERE owner_id = ${quote(owner)};
+      INSERT INTO storage_deletion_jobs (object_key)
+      SELECT object_key FROM vault_uploads WHERE owner_id = ${quote(owner)} AND object_key IS NOT NULL
+      ON CONFLICT (object_key) DO UPDATE SET available_at = now(), recheck_at = NULL;
       DELETE FROM users WHERE id = ${quote(owner)};
       DELETE FROM realtime_outbox WHERE user_id = ${quote(owner)};
       DELETE FROM realtime_events WHERE user_id = ${quote(owner)};

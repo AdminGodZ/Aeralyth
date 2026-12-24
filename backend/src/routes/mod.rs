@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod account_tests;
 mod admin;
 #[cfg(test)]
 mod admission_contention_tests;
@@ -13,13 +15,16 @@ mod metrics;
 mod pagination;
 mod profile;
 mod session_bootstrap;
+mod sessions;
 mod share_links;
 pub(crate) mod tree_jobs;
 mod tree_walk;
 mod upload_reservations;
 mod vault;
 
-use actix_web::{guard, web};
+use actix_web::web;
+
+pub(crate) use auth::client_network;
 
 /// A dashboard snapshot route: its response carries the realtime cursor read
 /// before the snapshot, so the web server needn't wait for bootstrap first.
@@ -47,12 +52,7 @@ pub fn configure(config: &mut web::ServiceConfig) {
                     web::scope("/auth")
                         .route("/info", web::get().to(auth::info))
                         .route("/bootstrap", web::get().to(session_bootstrap::bootstrap))
-                        .service(
-                            web::resource("/login")
-                                .guard(guard::Post())
-                                .app_data(auth::login_form_config())
-                                .route(web::post().to(auth::login)),
-                        )
+                        .route("/login", web::post().to(auth::login))
                         .route("/login-json", web::post().to(auth::login_json))
                         .route(
                             "/enroll-one-password",
@@ -60,7 +60,10 @@ pub fn configure(config: &mut web::ServiceConfig) {
                         )
                         .route("/logout", web::post().to(auth::logout))
                         .route("/csrf", web::get().to(auth::csrf))
-                        .route("/me", web::get().to(auth::me)),
+                        .route("/me", web::get().to(auth::me))
+                        .route("/sessions", web::get().to(sessions::list))
+                        .route("/sessions/end-others", web::post().to(sessions::end_others))
+                        .route("/sessions/{id}", web::delete().to(sessions::end)),
                 )
                 .service(
                     web::scope("/profile")
@@ -95,29 +98,27 @@ pub fn configure(config: &mut web::ServiceConfig) {
                             web::post().to(admin::update_user_status),
                         ),
                 )
-                .route("/invitations/{token}", web::get().to(invitations::details))
+                .route("/invitations/details", web::post().to(invitations::details))
                 .route(
-                    "/invitations/{token}/accept-one-password",
+                    "/invitations/accept-one-password",
                     web::post().to(invitations::accept_one_password),
                 )
-                .route("/share-links", web::get().to(share_links::list_owned))
-                .route("/share-links", web::post().to(share_links::create))
                 .route(
-                    "/share-links/{id}/rotate",
-                    web::post().to(share_links::rotate),
+                    "/invitations/{token}/accept-one-password",
+                    web::post().to(invitations::accept_one_password_by_address),
                 )
-                .route("/share-links/{id}", web::delete().to(share_links::revoke))
-                .route(
-                    "/share-links/access/{token}",
-                    web::get().to(share_links::access),
-                )
-                .route(
-                    "/share-links/access/{token}/files/{file_id}/download",
-                    web::get().to(share_links::download),
-                )
-                .route(
-                    "/share-links/access/{token}/files/{file_id}",
-                    web::delete().to(share_links::remove_entry),
+                .service(
+                    web::scope("/share-links")
+                        .wrap(actix_web::middleware::from_fn(share_links::migration_only))
+                        .route("", web::get().to(share_links::list_owned))
+                        .route("", web::post().to(share_links::create))
+                        .route("/{id}/rotate", web::post().to(share_links::rotate))
+                        .route("/{id}", web::delete().to(share_links::revoke))
+                        .route("/access/{token}", web::get().to(share_links::access))
+                        .route(
+                            "/access/{token}/files/{file_id}/download",
+                            web::get().to(share_links::download),
+                        ),
                 )
                 .route("/vault-links/{share_id}", web::get().to(vault::link_root))
                 .route(

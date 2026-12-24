@@ -116,8 +116,10 @@ async function putStorageObjectWithFetch({
       body: asBufferSource(body),
       signal,
     });
-  } catch {
+  } catch (failure) {
     if (signal.aborted) throw abortReason(signal, ABORT_MESSAGE);
+    // The MCP server's fetch says so when it refuses a storage address.
+    if (failure instanceof UploadRequestError) throw failure;
     throw new UploadRequestError({
       message: "The storage service could not be reached.",
       networkFailure: true,

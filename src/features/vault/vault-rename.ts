@@ -86,6 +86,7 @@ export async function renameVaultNode(
     try {
       renamed = await client.renameNode({ plan, name: normalized });
     } catch (failure) {
+      if (attempt === 0 && isStaleHead(failure)) continue;
       const parentId = requiredParentId(failure);
       if (!parentId) throw failure;
       await openNode(parentId, undefined, signal);
@@ -127,7 +128,11 @@ export function requiredParentId(error: unknown): string | null {
   return parentId || null;
 }
 
+/** Whether the item changed after its plan was read; a fresh plan helps. */
 export function isStaleHead(error: unknown): boolean {
+  if (error instanceof VaultWorkerError) {
+    return error.code === "OUTDATED_RECORD";
+  }
   return (
     error instanceof VaultApiError &&
     error.status === 409 &&

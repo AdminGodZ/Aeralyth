@@ -14,7 +14,6 @@ const vaultMock = vi.hoisted(() => ({
 
 vi.mock("@/features/vault/vault-provider", () => ({
   useVault: () => ({
-    enabled: true,
     state: vaultMock.state,
     client: null,
     requestUnlock: vi.fn(),
