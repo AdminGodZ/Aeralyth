@@ -13,5 +13,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Many tests derive keys with the real Argon2id cost, which takes several
+    // seconds each on a slow or busy machine. The default of 5 s is too short.
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 });
