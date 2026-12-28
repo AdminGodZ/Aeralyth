@@ -5,8 +5,7 @@ import { describe } from "@/mcp/stdio-server";
 
 export type PatternRequest = { text: string; maxMatches: number };
 export type PatternAnswer =
-  | "ready"
-  | { found: LineMatch[]; milliseconds: number };
+  "ready" | { found: LineMatch[]; milliseconds: number };
 
 export type StartPatternWorker = (search: LineSearch) => Worker;
 

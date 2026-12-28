@@ -6,8 +6,7 @@ export const ZIP_METHOD_STORE = 0;
 export const ZIP_METHOD_DEFLATE = 8;
 
 export type ZipCompressionMethod =
-  | typeof ZIP_METHOD_STORE
-  | typeof ZIP_METHOD_DEFLATE;
+  typeof ZIP_METHOD_STORE | typeof ZIP_METHOD_DEFLATE;
 
 export type ZipEntryHeader = {
   /** UTF-8 entry path; directories end with "/". */

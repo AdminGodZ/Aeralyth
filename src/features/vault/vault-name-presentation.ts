@@ -5,8 +5,7 @@ export type VaultNamedNode = {
 };
 
 export type VaultNameResolution =
-  | { status: "ready"; name: string }
-  | { status: "unavailable" };
+  { status: "ready"; name: string } | { status: "unavailable" };
 
 export type VaultNamePresentation =
   | { status: "ready" | "locked" | "unavailable"; name: string }

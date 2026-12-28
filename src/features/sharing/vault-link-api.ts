@@ -31,11 +31,7 @@ export type VaultLinkChildrenPage = {
 };
 
 export type VaultLinkFailure =
-  | "not-found"
-  | "expired"
-  | "sign-in"
-  | "preparing"
-  | "unavailable";
+  "not-found" | "expired" | "sign-in" | "preparing" | "unavailable";
 
 export class VaultLinkError extends Error {
   constructor(
