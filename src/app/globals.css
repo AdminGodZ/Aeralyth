@@ -317,11 +317,22 @@ body:has(.dashboard-frame) {
   mask-composite: exclude;
 }
 
+.login-page h1,
+.login-page h1 + p,
 .login-card h2,
 .login-card h2 + p,
 .login-card form > * {
   animation: login-rise 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
   animation-delay: 520ms;
+}
+
+/* The headline is what the page shows first, so it does not wait. */
+.login-page h1 {
+  animation-delay: 0ms;
+}
+
+.login-page h1 + p {
+  animation-delay: 80ms;
 }
 
 .login-card h2 + p {
@@ -362,6 +373,12 @@ body:has(.dashboard-frame) {
   }
 }
 
+@keyframes login-fade {
+  from {
+    opacity: 0;
+  }
+}
+
 @keyframes login-rise {
   from {
     opacity: 0;
@@ -370,6 +387,127 @@ body:has(.dashboard-frame) {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+/*
+ * Signing in opens the dashboard behind a front of fire that runs out from the
+ * mark on the wall. The front lights up single cells like the wall's, and the
+ * dashboard fills in behind it. See sign-in-transition.tsx for the two halves.
+ */
+@property --sign-in-front {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 0%;
+}
+
+:root {
+  --sign-in-cells: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Crect x='1' y='1' width='8' height='8' rx='1.8'/%3E%3C/svg%3E");
+  /* Where the wall draws the mark: at the top, or beside the sign-in card. */
+  --sign-in-origin: 50vw 10vh;
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --sign-in-origin: calc(50vw - (min(100vw, 72rem) - 4rem) / 2 + 18rem)
+      calc(50vh - 5rem);
+  }
+}
+
+/* The card leaves by itself, before the front gets to it. */
+:root:active-view-transition-type(sign-in) .login-card {
+  view-transition-name: sign-in-card;
+}
+
+/* The dashboard takes clicks from the start. */
+:root:active-view-transition-type(sign-in)::view-transition {
+  pointer-events: none;
+}
+
+/* The browser copies the card's glass onto its group, where it would stay. */
+::view-transition-group(sign-in-card) {
+  backdrop-filter: none;
+}
+
+::view-transition-old(sign-in-card) {
+  animation: sign-in-card-out 320ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+::view-transition-old(.sign-in-departure) {
+  animation: sign-in-wall-out 850ms cubic-bezier(0.45, 0, 0.6, 1) both;
+}
+
+/* The glow around the front. Everything inside inherits how far it has come. */
+::view-transition-group(.sign-in-arrival) {
+  background: radial-gradient(
+    circle farthest-corner at var(--sign-in-origin),
+    transparent calc(var(--sign-in-front) - 26%),
+    rgb(255 68 22 / 42%) calc(var(--sign-in-front) - 7%),
+    transparent calc(var(--sign-in-front) + 9%)
+  );
+  animation: sign-in-front 850ms cubic-bezier(0.45, 0, 0.6, 1) both;
+}
+
+/* The front itself, in the colors of the wall and cut into its cells. */
+::view-transition-image-pair(.sign-in-arrival) {
+  background: radial-gradient(
+    circle farthest-corner at var(--sign-in-origin),
+    transparent calc(var(--sign-in-front) - 27%),
+    rgb(58 3 2) calc(var(--sign-in-front) - 21%),
+    rgb(158 12 3) calc(var(--sign-in-front) - 16%),
+    rgb(238 38 6) calc(var(--sign-in-front) - 11%),
+    rgb(255 84 20) calc(var(--sign-in-front) - 7%),
+    rgb(255 168 112) calc(var(--sign-in-front) - 4%),
+    rgb(255 236 214) calc(var(--sign-in-front) - 2%)
+  );
+  mask-image:
+    radial-gradient(
+      circle farthest-corner at var(--sign-in-origin),
+      #000 calc(var(--sign-in-front) - 32%),
+      transparent calc(var(--sign-in-front) - 18%)
+    ),
+    var(--sign-in-cells),
+    radial-gradient(
+      circle farthest-corner at var(--sign-in-origin),
+      #000 calc(var(--sign-in-front) - 5%),
+      transparent var(--sign-in-front)
+    );
+  mask-size:
+    auto,
+    10px 10px,
+    auto;
+  mask-composite: add, intersect;
+}
+
+::view-transition-new(.sign-in-arrival) {
+  mask-image: radial-gradient(
+    circle farthest-corner at var(--sign-in-origin),
+    #000 calc(var(--sign-in-front) - 28%),
+    transparent calc(var(--sign-in-front) - 12%)
+  );
+  animation: none;
+}
+
+@keyframes sign-in-front {
+  from {
+    --sign-in-front: 0%;
+  }
+  to {
+    --sign-in-front: 132%;
+  }
+}
+
+@keyframes sign-in-card-out {
+  to {
+    opacity: 0;
+    filter: blur(6px);
+    transform: scale(0.94);
+  }
+}
+
+@keyframes sign-in-wall-out {
+  to {
+    transform: scale(1.05);
   }
 }
 
@@ -1067,6 +1205,8 @@ body:has(.dashboard-frame) {
   .ghost-mascot-face,
   .ghost-mascot-shadow,
   .ghost-loader-dots span,
+  .login-page h1,
+  .login-page h1 + p,
   .login-card,
   .login-card h2,
   .login-card h2 + p,
@@ -1081,6 +1221,24 @@ body:has(.dashboard-frame) {
 
   .upload-edge-spark {
     display: none;
+  }
+
+  /* No front crosses the page: the dashboard fades in where it is. */
+  ::view-transition-old(sign-in-card),
+  ::view-transition-old(.sign-in-departure),
+  ::view-transition-group(.sign-in-arrival) {
+    background: none;
+    animation: none;
+  }
+
+  ::view-transition-image-pair(.sign-in-arrival) {
+    background: none;
+    mask-image: none;
+  }
+
+  ::view-transition-new(.sign-in-arrival) {
+    mask-image: none;
+    animation: login-fade 240ms ease both;
   }
 }
 

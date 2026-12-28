@@ -1,5 +1,6 @@
 import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
+import { SignInArrival } from "@/features/auth/sign-in-transition";
 import { getDashboardSession } from "@/features/dashboard/dashboard-session";
 import { DashboardFrame } from "@/features/dashboard/dashboard-shell";
 import { VaultEarlyStartScript } from "@/features/vault/vault-early-start-script";
@@ -30,22 +31,24 @@ export default async function DashboardLayout({
     cookieStore.get("aeralyth_sidebar_collapsed")?.value === "1";
 
   return (
-    <DashboardFrame
-      earlyStart={
-        currentUser.vaultConfigured ? (
-          <VaultEarlyStartScript
-            material={unlockMaterial}
-            nonce={headerList.get("x-nonce") ?? undefined}
-          />
-        ) : null
-      }
-      currentUser={currentUser}
-      csrfToken={csrfToken}
-      initialSidebarCollapsed={initialSidebarCollapsed}
-      realtimeCursor={realtimeCursor}
-      storageOrigin={getConfiguredStorageOrigin()}
-    >
-      {children}
-    </DashboardFrame>
+    <SignInArrival>
+      <DashboardFrame
+        earlyStart={
+          currentUser.vaultConfigured ? (
+            <VaultEarlyStartScript
+              material={unlockMaterial}
+              nonce={headerList.get("x-nonce") ?? undefined}
+            />
+          ) : null
+        }
+        currentUser={currentUser}
+        csrfToken={csrfToken}
+        initialSidebarCollapsed={initialSidebarCollapsed}
+        realtimeCursor={realtimeCursor}
+        storageOrigin={getConfiguredStorageOrigin()}
+      >
+        {children}
+      </DashboardFrame>
+    </SignInArrival>
   );
 }
