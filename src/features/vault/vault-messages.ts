@@ -376,8 +376,7 @@ export type VaultUnlockResult = {
 };
 
 export type VaultResumeResult =
-  | { resumed: true; expiresAt: number }
-  | { resumed: false };
+  { resumed: true; expiresAt: number } | { resumed: false };
 
 export type VaultRecoveryResult = {
   payload: VaultRewrapPayload;

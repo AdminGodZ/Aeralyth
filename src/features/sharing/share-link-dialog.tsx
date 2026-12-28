@@ -54,12 +54,7 @@ import { cn } from "@/lib/utils";
 type AccessScope = "public" | "account";
 type Permission = "viewer" | "editor";
 type ExpirationChoice =
-  | "3600"
-  | "86400"
-  | "604800"
-  | "2592000"
-  | "custom"
-  | "never";
+  "3600" | "86400" | "604800" | "2592000" | "custom" | "never";
 
 type CustomExpirationValue = {
   date: Date;
