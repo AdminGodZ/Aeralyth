@@ -317,8 +317,6 @@ body:has(.dashboard-frame) {
   mask-composite: exclude;
 }
 
-.login-page h1,
-.login-page h1 + p,
 .login-card h2,
 .login-card h2 + p,
 .login-card form > * {
@@ -326,13 +324,13 @@ body:has(.dashboard-frame) {
   animation-delay: 520ms;
 }
 
-/* The headline is what the page shows first, so it does not wait. */
-.login-page h1 {
-  animation-delay: 0ms;
-}
-
+/*
+ * The headline is the first thing the page shows, so it only starts dimmed: a
+ * browser that gets it invisible has nothing to paint until the fade is over.
+ */
+.login-page h1,
 .login-page h1 + p {
-  animation-delay: 80ms;
+  animation: login-headline-in 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 
 .login-card h2 + p {
@@ -376,6 +374,13 @@ body:has(.dashboard-frame) {
 @keyframes login-fade {
   from {
     opacity: 0;
+  }
+}
+
+@keyframes login-headline-in {
+  from {
+    opacity: 0.3;
+    transform: translateY(8px);
   }
 }
 
