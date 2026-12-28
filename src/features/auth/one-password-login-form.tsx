@@ -448,6 +448,7 @@ export function OnePasswordLoginForm({
         <form
           method="post"
           className="space-y-5 px-7 pb-9 sm:px-9"
+          aria-busy={busy}
           onSubmit={submit}
         >
           <div className="space-y-2">

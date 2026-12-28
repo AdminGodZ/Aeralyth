@@ -1,7 +1,6 @@
 "use client";
 
-import { Cloud, HardDrive } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import { StorageMatrix } from "@/features/dashboard/storage-matrix";
 import {
   formatStorageBytes,
@@ -10,17 +9,8 @@ import {
   type StorageOverviewState,
   storagePercentage,
 } from "@/features/dashboard/storage-overview";
-import { cn } from "@/lib/utils";
 
-const measurementTime = new Intl.DateTimeFormat("en", {
-  year: "numeric",
-  month: "short",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  timeZone: "UTC",
-});
+const QUICK_STALE_CHECKS = 3;
 
 export function StorageContent({
   initialState,
@@ -29,8 +19,6 @@ export function StorageContent({
 }) {
   const [state, setState] = useState(initialState);
   const [refreshFailed, setRefreshFailed] = useState(false);
-  const [activeAccountKey, setActiveAccountKey] = useState<string | null>(null);
-  const [activeBucketKey, setActiveBucketKey] = useState<string | null>(null);
 
   useEffect(() => {
     setState(initialState);
@@ -39,6 +27,7 @@ export function StorageContent({
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
+    let staleChecks = 0;
 
     function schedule() {
       if (
@@ -49,9 +38,14 @@ export function StorageContent({
         return;
       const bucket =
         current.status === "ready" ? current.data.bucketUsage : null;
+      // Reading an old measurement is what starts a new one, which is usually
+      // done within seconds. One that keeps failing is not asked for as often.
+      const stale = bucket?.status === "ready" && bucket.stale;
+      staleChecks = stale ? staleChecks + 1 : 0;
       const pending =
         bucket?.status === "loading" ||
-        (bucket?.status === "ready" && bucket.refreshing);
+        (bucket?.status === "ready" && bucket.refreshing) ||
+        (stale && staleChecks <= QUICK_STALE_CHECKS);
       timer = setTimeout(refresh, pending ? 3_000 : 60_000);
     }
 
@@ -113,391 +107,156 @@ export function StorageContent({
 
   if (state.status !== "ready") {
     return (
-      <div className="storage-overview px-4 py-5 sm:px-6">
-        <section className="dashboard-card p-5 sm:p-6">
-          <h2 className={cardLabel}>Storage unavailable</h2>
-          <p className="mt-3 text-sm text-muted-foreground">
-            {state.status === "forbidden"
-              ? "Storage details are available to administrators."
-              : "Storage details could not be loaded. We’ll try again shortly."}
-          </p>
-        </section>
+      <div className="storage-overview">
+        <div className="storage-stage">
+          <section className="storage-card">
+            <h2 className="font-medium">Storage unavailable</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {state.status === "forbidden"
+                ? "Storage details are available to administrators."
+                : "Storage details could not be loaded. We’ll try again shortly."}
+            </p>
+          </section>
+        </div>
       </div>
     );
   }
 
-  const { account, provider, bucketName, region, bucketUsage } = state.data;
+  const { account, bucketUsage } = state.data;
+  const used = formatStorageBytes(account.aeralythUsedBytes);
+  const quotaKnown = account.totalBytes > 0;
   const percent = storagePercentage(
     account.aeralythUsedBytes,
     account.totalBytes,
   );
   const percentLabel = `${percent.toFixed(1)}%`;
-  const quotaKnown = account.totalBytes > 0;
-  const bucketReady = bucketUsage.status === "ready";
-  const bucketPending =
-    bucketUsage.status === "loading" ||
-    (bucketUsage.status === "ready" && bucketUsage.refreshing);
-  const bucketBytes = bucketReady ? bucketUsage.usage.usedBytes : 0;
-  // The two figures are measured separately, so the account can briefly lead the bucket.
-  const ownBucketBytes = Math.min(account.aeralythUsedBytes, bucketBytes);
-  const bucketNote =
-    bucketUsage.status === "loading"
-      ? "Measuring bucket usage…"
-      : bucketUsage.status === "unavailable"
-        ? "Bucket usage is temporarily unavailable. We’ll retry shortly."
-        : bucketReady && bucketUsage.stale
-          ? "Showing an older measurement."
-          : bucketReady && bucketUsage.refreshing
-            ? "Updating bucket measurement…"
-            : null;
-  const ProviderIcon = bucketName ? Cloud : HardDrive;
+  const share = Math.min(1, percent / 100);
 
   return (
-    <div className="storage-overview flex flex-1 flex-col gap-4 px-4 py-5 sm:px-6">
-      <dl className="grid gap-4 sm:grid-cols-3">
-        <StorageStatCard
-          label="Used"
-          value={formatStorageBytes(account.aeralythUsedBytes)}
-          note={quotaKnown ? `${percentLabel} of quota` : "no quota set"}
-        />
-        <StorageStatCard
-          label="Remaining"
-          value={quotaKnown ? formatStorageBytes(account.availableBytes) : "—"}
-          note="until the quota"
-        />
-        <StorageStatCard
-          label="Account quota"
-          value={
-            quotaKnown ? formatStorageBytes(account.totalBytes) : "Not set"
-          }
-          note="files and Trash"
-        />
-      </dl>
-
-      <section
-        className="dashboard-card p-5 sm:p-6"
-        aria-labelledby="account-storage-title"
+    <div className="storage-overview">
+      <div
+        className="storage-stage"
+        style={{ "--storage-share": share } as CSSProperties}
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 id="account-storage-title" className={cardLabel}>
-              Your account
-            </h2>
-            <StorageFigure
-              value={
-                quotaKnown
-                  ? percentLabel
-                  : formatStorageBytes(account.aeralythUsedBytes)
-              }
-              note={
-                quotaKnown
-                  ? `of ${formatStorageBytes(account.totalBytes)} used`
-                  : "used"
-              }
-            />
-          </div>
-          <p className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
-            <ProviderIcon className="size-3.5" aria-hidden="true" />
-            {provider}
-          </p>
-        </div>
-        {quotaKnown ? (
-          <>
-            <StorageMatrix
-              className="mt-6 h-28"
-              segments={[
-                {
-                  key: "used",
-                  value: account.aeralythUsedBytes,
-                  color: "var(--storage-tone-own)",
-                },
-              ]}
-              total={account.totalBytes}
-              restKey="free"
-              activeKey={activeAccountKey}
-              onActiveKeyChange={setActiveAccountKey}
-            />
-            <progress
-              className="sr-only"
-              value={Math.min(100, percent)}
-              max={100}
-              aria-label="Account quota used"
-              aria-valuetext={`${percentLabel} of your account quota used`}
-            />
-            <ul className="mt-5 flex flex-wrap gap-x-2 gap-y-1">
-              <StorageLegendItem
-                tone="var(--storage-tone-own)"
-                label="Used"
-                value={formatStorageBytes(account.aeralythUsedBytes)}
-                active={activeAccountKey === "used"}
-                onActiveChange={(active) =>
-                  setActiveAccountKey(active ? "used" : null)
-                }
-              />
-              <StorageLegendItem
-                label="Remaining"
-                value={formatStorageBytes(account.availableBytes)}
-                active={activeAccountKey === "free"}
-                onActiveChange={(active) =>
-                  setActiveAccountKey(active ? "free" : null)
-                }
-              />
-            </ul>
-          </>
-        ) : null}
-      </section>
-
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)]">
+        <div className="storage-glow" aria-hidden="true" />
         <section
-          className="dashboard-card p-5 sm:p-6"
-          aria-labelledby="bucket-storage-title"
+          className="storage-card"
+          aria-labelledby="account-storage-title"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h2 id="bucket-storage-title" className={cardLabel}>
-                Storage bucket
+          <div className="flex items-center gap-3.5 sm:gap-4">
+            <StorageGlyph />
+            <div className="min-w-0 flex-1">
+              <h2
+                id="account-storage-title"
+                className="truncate leading-6 font-medium"
+              >
+                Your storage
               </h2>
-              {bucketUsage.status === "notConfigured" ? null : (
-                <StorageFigure
-                  value={bucketReady ? formatStorageBytes(bucketBytes) : "—"}
-                  note="across all accounts"
-                />
-              )}
+              <p className="truncate text-sm text-muted-foreground">
+                Files and trash
+              </p>
             </div>
-            <BucketStatus bucketUsage={bucketUsage} />
-          </div>
-          {bucketUsage.status === "notConfigured" ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              This environment uses local storage. Bucket totals appear when S3
-              is configured.
+            <p className="shrink-0 font-mono text-2xl font-medium tracking-tight tabular-nums sm:text-3xl">
+              {quotaKnown ? percentLabel : used}
             </p>
-          ) : (
+          </div>
+          {quotaKnown ? (
             <>
-              <StorageMatrix
-                className="mt-6 h-20"
-                segments={[
-                  {
-                    key: "own",
-                    value: ownBucketBytes,
-                    color: "var(--storage-tone-own)",
-                  },
-                  {
-                    key: "rest",
-                    value: bucketBytes - ownBucketBytes,
-                    color: "var(--storage-tone-rest)",
-                  },
-                ]}
-                total={bucketBytes}
-                activeKey={activeBucketKey}
-                onActiveKeyChange={setActiveBucketKey}
-                scanning={bucketPending}
+              <StorageMatrix share={share} />
+              <progress
+                className="sr-only"
+                value={Math.min(100, percent)}
+                max={100}
+                aria-label="Account quota used"
+                aria-valuetext={`${percentLabel} of your account quota used`}
               />
-              <ul className="mt-5 flex flex-wrap gap-x-2 gap-y-1">
-                <StorageLegendItem
-                  tone="var(--storage-tone-own)"
-                  label="Your account"
-                  value={bucketReady ? formatStorageBytes(ownBucketBytes) : "—"}
-                  active={activeBucketKey === "own"}
-                  onActiveChange={(active) =>
-                    setActiveBucketKey(active ? "own" : null)
-                  }
-                />
-                <StorageLegendItem
-                  tone="var(--storage-tone-rest)"
-                  label="Rest of bucket"
-                  value={
-                    bucketReady
-                      ? formatStorageBytes(bucketBytes - ownBucketBytes)
-                      : "—"
-                  }
-                  active={activeBucketKey === "rest"}
-                  onActiveChange={(active) =>
-                    setActiveBucketKey(active ? "rest" : null)
-                  }
-                />
-              </ul>
-              {bucketNote ? (
-                <p
-                  className="mt-3 text-[13px] text-muted-foreground"
-                  role="status"
-                >
-                  {bucketNote}
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 font-mono text-[13px] tabular-nums">
+                <p>
+                  {used}{" "}
+                  <span className="text-muted-foreground">
+                    / {formatStorageBytes(account.totalBytes)}
+                  </span>
                 </p>
-              ) : null}
+                <p className="text-muted-foreground">
+                  {formatStorageBytes(account.availableBytes)} free
+                </p>
+              </div>
             </>
-          )}
+          ) : null}
         </section>
-
-        <section
-          className="dashboard-card p-5 sm:p-6"
-          aria-labelledby="storage-details-title"
-        >
-          <h2 id="storage-details-title" className={cardLabel}>
-            Details
-          </h2>
-          <dl className="mt-5 space-y-3.5">
-            <StorageDetail label="Provider" value={provider} />
-            <StorageDetail label="Bucket" value={bucketName ?? "—"} mono />
-            <StorageDetail
-              label="Region"
-              value={region ? region.toUpperCase() : "—"}
-            />
-            <StorageDetail
-              label="Objects"
-              value={
-                bucketReady
-                  ? bucketUsage.usage.objectCount.toLocaleString("en")
-                  : "—"
-              }
-            />
-            <StorageDetail
-              label="Last measured"
-              value={
-                bucketReady
-                  ? `${measurementTime.format(bucketUsage.usage.measuredAt)} UTC`
-                  : "—"
-              }
-            />
-            <StorageDetail label="Reconciles" value="Every 15 minutes" />
-          </dl>
-        </section>
+        <BucketTotal bucketUsage={bucketUsage} />
+        {refreshFailed ? (
+          <p
+            className="px-1 text-center text-[13px] text-muted-foreground"
+            role="status"
+          >
+            The latest refresh failed. These figures are from the last one that
+            worked.
+          </p>
+        ) : null}
       </div>
-      {refreshFailed ? (
-        <p className="px-1 text-sm text-muted-foreground" role="status">
-          The latest refresh failed. Displayed values are from the last
-          successful update.
-        </p>
-      ) : null}
     </div>
   );
 }
 
-const cardLabel = "text-[13px] font-medium text-muted-foreground";
-
-/** A card's headline figure with a quiet note beside it. */
-function StorageFigure({ value, note }: { value: string; note: string }) {
-  return (
-    <p className="mt-3 flex flex-wrap items-baseline gap-x-2">
-      <span
-        className={cn(
-          "text-[1.75rem] leading-9 font-semibold tracking-tight tabular-nums",
-          value === "—" && "text-muted-foreground",
-        )}
-      >
-        {value}
-      </span>
-      <span className="text-[13px] text-muted-foreground">{note}</span>
-    </p>
-  );
-}
-
-function StorageStatCard({
-  label,
-  value,
-  note,
-}: {
-  label: string;
-  value: string;
-  note: string;
-}) {
-  return (
-    <div className="dashboard-card p-5 sm:p-6">
-      <dt className={cardLabel}>{label}</dt>
-      <dd className="mt-5 flex flex-wrap items-baseline gap-x-2">
-        <span className="text-[1.625rem] leading-8 font-semibold tracking-tight tabular-nums">
-          {value}
-        </span>
-        <span className="text-[13px] text-muted-foreground">{note}</span>
-      </dd>
-    </div>
-  );
-}
-
-function BucketStatus({
+/** What every account together keeps in the bucket, in one line. */
+function BucketTotal({
   bucketUsage,
 }: {
   bucketUsage: StorageOverview["bucketUsage"];
 }) {
-  const [tone, label] =
-    bucketUsage.status === "ready"
-      ? bucketUsage.stale
-        ? (["warn", "Stale"] as const)
-        : bucketUsage.refreshing
-          ? (["busy", "Updating"] as const)
-          : (["ok", "Up to date"] as const)
-      : bucketUsage.status === "loading"
-        ? (["busy", "Measuring"] as const)
-        : bucketUsage.status === "unavailable"
-          ? (["error", "Unavailable"] as const)
-          : (["idle", "Local storage"] as const);
+  if (bucketUsage.status === "notConfigured") return null;
+  const note =
+    bucketUsage.status === "loading"
+      ? "Measuring…"
+      : bucketUsage.status === "unavailable"
+        ? "Not available right now"
+        : bucketUsage.status === "ready" && bucketUsage.stale
+          ? "Updating…"
+          : null;
   return (
-    <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
-      <span
-        className="storage-status-dot"
-        data-tone={tone}
-        aria-hidden="true"
-      />
-      {label}
-    </p>
-  );
-}
-
-function StorageLegendItem({
-  tone,
-  label,
-  value,
-  active,
-  onActiveChange,
-}: {
-  /** Omitted for the unused remainder of a bar. */
-  tone?: string;
-  label: string;
-  value: string;
-  active: boolean;
-  onActiveChange: (active: boolean) => void;
-}) {
-  return (
-    <li
-      className={cn(
-        "-ml-2 flex items-center gap-2 rounded-lg px-2 py-1 text-[13px] transition-colors duration-200",
-        active && "bg-white/[6%]",
-      )}
-      onPointerEnter={() => onActiveChange(true)}
-      onPointerLeave={() => onActiveChange(false)}
+    <section
+      className="storage-card storage-card-row"
+      aria-labelledby="bucket-storage-title"
     >
-      <span
-        className={cn("size-2 shrink-0 rounded-[2px]", !tone && "bg-white/15")}
-        style={tone ? { background: tone } : undefined}
-        aria-hidden="true"
-      />
-      <span>{label}</span>
-      <span className="text-muted-foreground tabular-nums">{value}</span>
-    </li>
+      <h2 id="bucket-storage-title" className="text-sm font-medium">
+        All accounts together
+      </h2>
+      <p className="flex flex-wrap items-baseline justify-end gap-x-3 font-mono text-[13px] tabular-nums">
+        <span className="font-sans text-muted-foreground" role="status">
+          {note}
+        </span>
+        {bucketUsage.status === "ready"
+          ? formatStorageBytes(bucketUsage.usage.usedBytes)
+          : null}
+      </p>
+    </section>
   );
 }
 
-function StorageDetail({
-  label,
-  value,
-  mono = false,
-}: {
-  label: string;
-  value: string;
-  mono?: boolean;
-}) {
+const GLYPH_PATH = [
+  "...###....",
+  "..#...##..",
+  ".#......#.",
+  "##.......#",
+  "#........#",
+  "#........#",
+  ".########.",
+]
+  .flatMap((row, y) =>
+    [...row].map((cell, x) =>
+      cell === "#" ? `M${x + 0.12} ${y + 0.12}h.76v.76h-.76z` : "",
+    ),
+  )
+  .join("");
+
+/** A cloud drawn in the same pixels as the bar. */
+function StorageGlyph() {
   return (
-    <div className="flex min-w-0 items-baseline justify-between gap-4 text-sm">
-      <dt className="shrink-0 text-muted-foreground">{label}</dt>
-      <dd
-        className={cn(
-          "min-w-0 text-right",
-          // Identifiers truncate; prose such as a timestamp wraps instead.
-          mono ? "truncate font-mono text-[13px]" : "text-balance",
-        )}
-        title={value}
-      >
-        {value}
-      </dd>
-    </div>
+    <span className="storage-glyph" aria-hidden="true">
+      <svg viewBox="0 0 10 7" className="w-7" role="presentation">
+        <path d={GLYPH_PATH} />
+      </svg>
+    </span>
   );
 }

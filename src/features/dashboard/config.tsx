@@ -108,7 +108,7 @@ export const dashboardSections: DashboardSection[] = [
     content: "system",
     icon: HardDrive,
     title: "Storage",
-    subtitle: "Account usage and storage bucket",
+    subtitle: "How much of your space is in use",
   },
   {
     key: "users",

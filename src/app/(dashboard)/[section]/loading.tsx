@@ -6,8 +6,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { getDashboardSection } from "@/features/dashboard/config";
 
 const DASHBOARD_CARD_SKELETONS = [
-  "storage-used",
-  "storage-free",
+  "used",
+  "free",
   "files",
   "folders",
   "shared",
@@ -40,6 +40,8 @@ export default function SectionLoading() {
 
       {section.key === "settings" ? (
         <SettingsLoading />
+      ) : section.key === "storage" ? (
+        <StorageLoading />
       ) : (
         <DashboardDataLoading />
       )}
@@ -66,6 +68,31 @@ function SettingsLoading() {
             <Skeleton className="h-9 w-full" />
             <Skeleton className="h-9 w-3/4" />
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StorageLoading() {
+  return (
+    <div className="storage-overview" aria-busy="true">
+      <div className="storage-stage">
+        <div className="storage-card">
+          <div className="flex items-center gap-3.5 sm:gap-4">
+            <Skeleton className="size-12 shrink-0 rounded-[0.875rem]" />
+            <div className="flex-1 space-y-2">
+              <Skeleton className="h-4 w-28" />
+              <Skeleton className="h-3.5 w-24" />
+            </div>
+            <Skeleton className="h-8 w-20" />
+          </div>
+          <Skeleton className="storage-matrix rounded-md" />
+          <Skeleton className="h-5 w-40" />
+        </div>
+        <div className="storage-card storage-card-row">
+          <Skeleton className="h-5 w-36" />
+          <Skeleton className="h-5 w-20" />
         </div>
       </div>
     </div>

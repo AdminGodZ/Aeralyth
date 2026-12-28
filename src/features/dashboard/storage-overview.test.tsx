@@ -41,11 +41,51 @@ describe("storage overview", () => {
     );
     expect(html).toContain("0.1%");
     expect(html).toContain(`value="${percentage}"`);
-    expect(html).toContain("Your account");
-    expect(html).toContain("Storage bucket");
+    expect(html).toContain("Your storage");
+    expect(html).toContain("13.6 MB");
+    expect(html).toContain("10.7 GB");
+    expect(html).toContain("All accounts together");
     expect(html).toContain("332.8 MB");
-    expect(html).toContain("319.2 MB");
-    expect(html).toContain("350");
+  });
+
+  it("leaves out how the bucket is run", () => {
+    const html = renderToStaticMarkup(
+      <StorageContent initialState={{ status: "ready", data: overview }} />,
+    );
+    for (const detail of ["Railway S3", "example-bucket", "ams", "350"])
+      expect(html).not.toContain(detail);
+  });
+
+  it("shows the used bytes when the account has no quota", () => {
+    const html = renderToStaticMarkup(
+      <StorageContent
+        initialState={{
+          status: "ready",
+          data: {
+            ...overview,
+            account: { ...overview.account, totalBytes: 0, availableBytes: 0 },
+          },
+        }}
+      />,
+    );
+    expect(html).toContain("13.6 MB");
+    expect(html).not.toContain("%<");
+    expect(html).not.toContain("<progress");
+  });
+
+  it("says when the bucket total is an old one", () => {
+    const { bucketUsage } = overview;
+    if (bucketUsage.status !== "ready") throw new Error("not ready");
+    const html = renderToStaticMarkup(
+      <StorageContent
+        initialState={{
+          status: "ready",
+          data: { ...overview, bucketUsage: { ...bucketUsage, stale: true } },
+        }}
+      />,
+    );
+    expect(html).toContain("Updating…");
+    expect(html).toContain("332.8 MB");
   });
 
   it("uses decimal byte units matching the provider and handles invalid totals", () => {
@@ -68,9 +108,10 @@ describe("storage overview", () => {
         />,
       );
       expect(html).not.toContain("332.8 MB");
-      expect(html).not.toContain("319.2 MB");
-      expect(html).not.toContain("Bucket capacity");
       expect(html).toContain("0.1%");
+      expect(html.includes("All accounts together")).toBe(
+        status !== "notConfigured",
+      );
     }
   });
 

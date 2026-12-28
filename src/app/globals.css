@@ -386,7 +386,8 @@ body:has(.dashboard-frame) {
   top: 0;
   left: 0;
   opacity: 0;
-  transition: opacity 900ms ease;
+  /* The wall fades in by itself: it starts dark and ignites. */
+  transition: opacity 200ms ease;
 }
 
 .led-matrix[data-ready] canvas {
@@ -428,19 +429,137 @@ body:has(.dashboard-frame) {
   );
 }
 
-/* The usage bars are the one place the accent preference still shows. */
+/* The storage page is the one place the accent preference still shows. */
 .storage-overview {
-  --storage-tone-own: var(--dashboard-accent);
-  --storage-tone-rest: oklch(0.74 0.11 232);
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 1.25rem 1rem 2.5rem;
 }
 
-@supports (color: oklch(from red l c h)) {
+.storage-stage {
+  position: relative;
+  z-index: 0;
+  display: flex;
+  width: 100%;
+  max-width: 54rem;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-inline: auto;
+}
+
+@media (min-width: 40rem) {
   .storage-overview {
-    /* Sits opposite the accent on the hue wheel, whichever accent is chosen. */
-    --storage-tone-rest: oklch(
-      from var(--dashboard-accent) 0.74 0.12 calc(h + 150)
-    );
+    padding-inline: 1.5rem;
   }
+
+  /* A little above the middle, where a single card looks centered. */
+  .storage-stage {
+    margin-block: auto;
+    transform: translateY(-4%);
+  }
+}
+
+/* Light behind the card. It follows the edge of the bar but stays near the card's middle. */
+.storage-glow {
+  position: absolute;
+  z-index: -1;
+  top: 50%;
+  left: calc(26% + 48% * var(--storage-share));
+  width: 118%;
+  aspect-ratio: 1.55;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in srgb, var(--dashboard-accent) 34%, transparent),
+    color-mix(in srgb, var(--dashboard-accent) 25%, transparent) 28%,
+    color-mix(in srgb, var(--dashboard-accent) 12%, transparent) 52%,
+    color-mix(in srgb, var(--dashboard-accent) 3.5%, transparent) 76%,
+    transparent
+  );
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: storage-glow-in 1600ms ease-out both;
+}
+
+@keyframes storage-glow-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.72);
+  }
+}
+
+.storage-card {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  padding: 1.25rem;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 1.375rem;
+  background: #141414;
+  box-shadow: 0 30px 80px -40px rgb(0 0 0 / 80%);
+}
+
+.storage-card-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.9375rem;
+  border-radius: 1.125rem;
+}
+
+@media (min-width: 40rem) {
+  .storage-card {
+    padding: 1.75rem;
+  }
+
+  .storage-card-row {
+    padding-block: 1.125rem;
+  }
+}
+
+/* Loose pixels cross the whole card, but never on top of its text. */
+.storage-card > :not(.storage-matrix, .sr-only) {
+  position: relative;
+  z-index: 1;
+}
+
+.storage-glyph {
+  display: grid;
+  width: 3rem;
+  height: 3rem;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 0.875rem;
+  background: rgb(255 255 255 / 6%);
+  color: color-mix(in srgb, var(--dashboard-accent) 72%, white);
+  fill: currentColor;
+}
+
+/* Eight rows of cells; the script reads the number of columns off the shape. */
+.storage-matrix {
+  position: relative;
+  aspect-ratio: 48 / 8;
+  margin-block: 1.5rem 1.125rem;
+  color: var(--dashboard-accent);
+}
+
+@media (min-width: 40rem) {
+  .storage-matrix {
+    aspect-ratio: 72 / 8;
+    margin-block: 2rem 1.5rem;
+  }
+}
+
+.storage-matrix-canvas {
+  position: absolute;
+  top: -8rem;
+  left: -2rem;
+  width: calc(100% + 4rem);
+  height: calc(100% + 13rem);
+  pointer-events: none;
 }
 
 /* The dashboard's card surface: a flat fill one step above the canvas. */
@@ -449,39 +568,6 @@ body:has(.dashboard-frame) {
   overflow: hidden;
   border-radius: 1.125rem;
   background: var(--dashboard-card);
-}
-
-.storage-status-dot {
-  position: relative;
-  width: 0.375rem;
-  height: 0.375rem;
-  border-radius: 999px;
-  background: var(--muted-foreground);
-}
-
-.storage-status-dot[data-tone="ok"] {
-  background: oklch(0.77 0.15 160);
-  box-shadow: 0 0 8px oklch(0.77 0.15 160 / 60%);
-}
-
-.storage-status-dot[data-tone="busy"],
-.storage-status-dot[data-tone="warn"] {
-  background: oklch(0.82 0.15 80);
-  box-shadow: 0 0 8px oklch(0.82 0.15 80 / 60%);
-}
-
-.storage-status-dot[data-tone="busy"] {
-  animation: storage-status-pulse 1.4s ease-in-out infinite;
-}
-
-.storage-status-dot[data-tone="error"] {
-  background: oklch(0.7 0.18 25);
-}
-
-@keyframes storage-status-pulse {
-  50% {
-    opacity: 0.35;
-  }
 }
 
 .ghost-mascot {
@@ -976,7 +1062,7 @@ body:has(.dashboard-frame) {
   .upload-edge-glow,
   .upload-edge-rim,
   .upload-edge-spark,
-  .storage-status-dot,
+  .storage-glow,
   .ghost-mascot-body,
   .ghost-mascot-face,
   .ghost-mascot-shadow,
