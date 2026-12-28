@@ -1,53 +1,40 @@
 import { describe, expect, it } from "vitest";
-import { planMatrixColumns } from "./storage-matrix";
+import { countLitCells, rankCells } from "./storage-matrix";
 
-describe("storage matrix columns", () => {
-  it("keeps a sliver of usage visible instead of rounding it away", () => {
-    expect(
-      planMatrixColumns([{ key: "used", value: 13 }], 10_000, 180),
-    ).toEqual([{ key: "used", start: 0, end: 2 }]);
+describe("storage matrix cells", () => {
+  it("lights cells in proportion to the share", () => {
+    expect(countLitCells(0.5, 576)).toBe(288);
+    expect(countLitCells(0.029, 576)).toBe(17);
   });
 
-  it("fills every column when the segments are the whole bar", () => {
-    expect(
-      planMatrixColumns(
-        [
-          { key: "own", value: 1 },
-          { key: "rest", value: 2 },
-        ],
-        3,
-        100,
-      ),
-    ).toEqual([
-      { key: "own", start: 0, end: 33 },
-      { key: "rest", start: 33, end: 100 },
-    ]);
+  it("keeps a sliver of usage and a sliver of free space visible", () => {
+    expect(countLitCells(0.00001, 576)).toBe(1);
+    expect(countLitCells(0.99999, 576)).toBe(575);
   });
 
-  it("leaves a column of free space on a bar that is almost full", () => {
-    expect(
-      planMatrixColumns([{ key: "used", value: 9_999 }], 10_000, 100),
-    ).toEqual([{ key: "used", start: 0, end: 99 }]);
+  it("is empty without usage and full at or past the quota", () => {
+    expect(countLitCells(0, 576)).toBe(0);
+    expect(countLitCells(-1, 576)).toBe(0);
+    expect(countLitCells(Number.NaN, 576)).toBe(0);
+    expect(countLitCells(1, 576)).toBe(576);
+    expect(countLitCells(1.4, 576)).toBe(576);
+    expect(countLitCells(0.5, 0)).toBe(0);
   });
 
-  it("never spills past the bar when usage exceeds the total", () => {
-    expect(planMatrixColumns([{ key: "used", value: 12 }], 10, 100)).toEqual([
-      { key: "used", start: 0, end: 100 },
-    ]);
+  it("gives every cell one turn and fills from the left", () => {
+    const columns = 72;
+    const rows = 8;
+    const ranks = rankCells(columns, rows);
+    expect(new Set(ranks).size).toBe(columns * rows);
+    expect(Math.max(...ranks)).toBe(columns * rows - 1);
+    // The edge frays by a few columns and never more.
+    ranks.forEach((rank, cell) => {
+      const column = Math.floor(cell / rows);
+      expect(Math.abs(column - rank / rows)).toBeLessThan(4);
+    });
   });
 
-  it("skips empty segments and draws nothing without a capacity", () => {
-    expect(
-      planMatrixColumns(
-        [
-          { key: "own", value: 0 },
-          { key: "rest", value: 5 },
-        ],
-        5,
-        40,
-      ),
-    ).toEqual([{ key: "rest", start: 0, end: 40 }]);
-    expect(planMatrixColumns([], 0, 40)).toEqual([]);
-    expect(planMatrixColumns([{ key: "used", value: 1 }], 2, 0)).toEqual([]);
+  it("lights the same cells every time", () => {
+    expect(rankCells(48, 8)).toEqual(rankCells(48, 8));
   });
 });

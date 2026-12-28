@@ -1,75 +1,64 @@
 "use client";
 
-import { type PointerEvent, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { cn } from "@/lib/utils";
 
-export type StorageMatrixSegment = {
-  key: string;
-  value: number;
-  /** Any CSS color. Custom properties resolve against the bar itself. */
-  color: string;
+export const MATRIX_ROWS = 8;
+
+// How far the edge of the lit area frays, in columns.
+const FRAY = 2.4;
+const CELL_SHARE = 0.74;
+const INTRO_MS = 1700;
+const CHANGE_MS = 1100;
+const WAVE_MS = 1900;
+const WAVE_EVERY_MS = 7500;
+const IDLE_FRAME_MS = 33;
+const MAX_PIXELS = 170;
+const RAMP_STEPS = 48;
+
+type Rgb = readonly [number, number, number];
+
+/** A loose pixel on its way into the bar, or blown off its edge. */
+type LoosePixel = {
+  arriving: boolean;
+  born: number;
+  life: number;
+  fromX: number;
+  fromY: number;
+  bendX: number;
+  bendY: number;
+  toX: number;
+  toY: number;
+  size: number;
+  shade: number;
 };
 
-export type StorageMatrixSpan = { key: string; start: number; end: number };
-
-type MatrixInput = {
-  segments: StorageMatrixSegment[];
-  total: number;
-  restKey: string | null;
-  activeKey: string | null;
-  scanning: boolean;
-};
-
-const PITCH = 6;
-const CELL = 4;
-const MIN_SPAN = 2;
-const RADIUS = 9;
-const INTRO_MS = 1100;
-const INTRO_EDGE = 12;
-const ACTIVE_FRAME_MS = 32;
-const IDLE_FRAME_MS = 100;
-const DIMMED = 0.3;
-const GLOW_OPACITY = 0.3;
+/** How many of `cells` stand for `share` of the space, 0 to 1. */
+export function countLitCells(share: number, cells: number) {
+  if (!Number.isFinite(share) || share <= 0 || cells < 1) return 0;
+  if (share >= 1) return cells;
+  // A sliver of usage stays visible, and so does a sliver of free space.
+  return Math.min(cells - 1, Math.max(1, Math.round(share * cells)));
+}
 
 /**
- * Splits `columns` between the segments in proportion to their share of
- * `total`. Columns after the last span are the unused remainder of the bar.
+ * The order in which cells light up: left to right with a frayed edge.
+ * Cells are numbered column by column; the result holds each cell's turn.
  */
-export function planMatrixColumns(
-  segments: readonly { key: string; value: number }[],
-  total: number,
-  columns: number,
-): StorageMatrixSpan[] {
-  const filled = segments.filter(
-    (segment) => Number.isFinite(segment.value) && segment.value > 0,
-  );
-  const sum = filled.reduce((bytes, segment) => bytes + segment.value, 0);
-  const capacity = Math.max(sum, Number.isFinite(total) ? total : 0);
-  if (columns < 1 || capacity <= 0) return [];
-
-  // A sliver of usage stays visible, and so does a sliver of free space.
-  const widths = filled.map((segment) =>
-    Math.max(MIN_SPAN, Math.round((segment.value / capacity) * columns)),
-  );
-  const limit = capacity > sum ? columns - 1 : columns;
-  let used = widths.reduce((count, width) => count + width, 0);
-  while (used > limit) {
-    const widest = widths.indexOf(Math.max(...widths));
-    if (widths[widest] <= 1) break;
-    widths[widest] -= 1;
-    used -= 1;
+export function rankCells(columns: number, rows: number) {
+  const turns = new Float32Array(columns * rows);
+  for (let cell = 0; cell < turns.length; cell += 1) {
+    const column = Math.floor(cell / rows);
+    turns[cell] = column + cellNoise(column, cell % rows, 3) * FRAY;
   }
-  if (capacity === sum && used < columns) {
-    widths[widths.indexOf(Math.max(...widths))] += columns - used;
-  }
-
-  let start = 0;
-  return filled.flatMap((segment, index) => {
-    const end = Math.min(columns, start + widths[index]);
-    const span = { key: segment.key, start, end };
-    start = end;
-    return span.end > span.start ? [span] : [];
+  const order = Array.from(turns.keys()).sort(
+    (left, right) => turns[left] - turns[right],
+  );
+  const ranks = new Uint32Array(turns.length);
+  order.forEach((cell, rank) => {
+    ranks[cell] = rank;
   });
+  return ranks;
 }
 
 function cellNoise(column: number, row: number, channel: number) {
@@ -85,311 +74,379 @@ function clamp01(value: number) {
   return Math.min(1, Math.max(0, value));
 }
 
-function createMatrixController(
-  canvas: HTMLCanvasElement,
-  glow: HTMLElement | null,
-) {
+function mix(from: Rgb, to: Rgb, amount: number): Rgb {
+  return [
+    from[0] + (to[0] - from[0]) * amount,
+    from[1] + (to[1] - from[1]) * amount,
+    from[2] + (to[2] - from[2]) * amount,
+  ];
+}
+
+function rgba([red, green, blue]: Rgb, alpha: number) {
+  return `rgba(${Math.round(red)}, ${Math.round(green)}, ${Math.round(blue)}, ${alpha})`;
+}
+
+/** Dark accent, accent, light accent, white. */
+function buildRamp(accent: Rgb) {
+  const stops: [number, Rgb][] = [
+    [0, mix(accent, [0, 0, 0], 0.62)],
+    [0.38, accent],
+    [0.7, mix(accent, [255, 255, 255], 0.52)],
+    [1, mix(accent, [255, 255, 255], 0.95)],
+  ];
+  return Array.from({ length: RAMP_STEPS }, (_, step) => {
+    const level = step / (RAMP_STEPS - 1);
+    const upper = Math.max(
+      1,
+      stops.findIndex(([at]) => at >= level),
+    );
+    const [from, low] = stops[upper - 1];
+    const [to, high] = stops[upper];
+    return rgba(mix(low, high, (level - from) / (to - from)), 1);
+  });
+}
+
+function createMatrixController(canvas: HTMLCanvasElement, track: HTMLElement) {
   const context = canvas.getContext("2d");
-  const stillLayer = document.createElement("canvas");
-  const stillContext = stillLayer.getContext("2d");
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  let input: MatrixInput = {
-    segments: [],
-    total: 0,
-    restKey: null,
-    activeKey: null,
-    scanning: false,
-  };
-  let signature = "";
+  const surface = track.parentElement ?? track;
+  let share = 0;
+  let scale = 1;
   let width = 0;
   let height = 0;
+  // Where the grid sits inside the canvas, which also covers the space around.
+  let left = 0;
+  let top = 0;
+  let pitch = 0;
   let columns = 0;
-  let rows = 0;
-  let originX = 0;
-  let originY = 0;
+  let ranks = new Uint32Array(0);
   let noise = new Float32Array(0);
-  let spans: StorageMatrixSpan[] = [];
-  let columnSpans = new Int16Array(0);
-  let colors: string[] = [];
-  let trackColor = "";
-  let emphasis: number[] = [];
-  let lift: number[] = [];
-  let restLift = 0;
-  let introStart = -1;
-  let glowOpacity = "";
+  let accent: Rgb = [255, 255, 255];
+  let ramp: string[] = [];
+  let changeFrom = 0;
+  let changeAt = -1;
+  let changeMs = INTRO_MS;
+  let lit = 0;
+  let waveAt = Number.POSITIVE_INFINITY;
+  let loose: LoosePixel[] = [];
+  let owed = 0;
+  let pointer: { x: number; y: number } | null = null;
+  let pointerX = 0;
+  let pointerY = 0;
+  let pointerGlow = 0;
   let visible = false;
-  let dirty = true;
-  let settled = false;
-  let stillValid = false;
   let frame = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let lastPaint = 0;
   let disposed = false;
 
   function resolvePalette() {
-    canvas.style.color = "";
-    trackColor = getComputedStyle(canvas).color;
-    colors = spans.map((span) => {
-      const segment = input.segments.find(({ key }) => key === span.key);
-      canvas.style.color = "";
-      // An unsupported color leaves the declaration unset, falling back to the track.
-      canvas.style.color = segment?.color ?? "";
-      return getComputedStyle(canvas).color;
-    });
-    canvas.style.color = "";
+    // Drawing one pixel turns any CSS color into plain channels.
+    const probe = document.createElement("canvas");
+    probe.width = 1;
+    probe.height = 1;
+    const pen = probe.getContext("2d", { willReadFrequently: true });
+    if (!pen) return;
+    pen.fillStyle = getComputedStyle(canvas).color;
+    pen.fillRect(0, 0, 1, 1);
+    const [red, green, blue] = pen.getImageData(0, 0, 1, 1).data;
+    accent = [red, green, blue];
+    ramp = buildRamp(accent);
   }
 
   function layout() {
-    columns = Math.max(0, Math.floor(width / PITCH));
-    rows = Math.max(0, Math.floor((height - 8) / PITCH));
-    originX = (width - columns * PITCH) / 2;
-    originY = (height - rows * PITCH) / 2;
-    noise = new Float32Array(columns * rows * 3);
-    for (let column = 0; column < columns; column += 1) {
-      for (let row = 0; row < rows; row += 1) {
-        const cell = (column * rows + row) * 3;
-        noise[cell] = cellNoise(column, row, 0);
-        noise[cell + 1] = cellNoise(column, row, 1);
-        noise[cell + 2] = cellNoise(column, row, 2);
-      }
+    const bounds = canvas.getBoundingClientRect();
+    const grid = track.getBoundingClientRect();
+    if (!bounds.width || !grid.width || !grid.height) return;
+    scale = Math.min(window.devicePixelRatio || 1, 2);
+    width = bounds.width;
+    height = bounds.height;
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    left = grid.left - bounds.left;
+    top = grid.top - bounds.top;
+    const before = columns;
+    columns = Math.round(grid.width / (grid.height / MATRIX_ROWS));
+    // The last cell ends flush with the text above and below the bar.
+    pitch = grid.width / (columns - 1 + CELL_SHARE);
+    if (columns === before) return;
+    ranks = rankCells(columns, MATRIX_ROWS);
+    noise = new Float32Array(columns * MATRIX_ROWS * 3);
+    for (let index = 0; index < noise.length; index += 1) {
+      const cell = Math.floor(index / 3);
+      const column = Math.floor(cell / MATRIX_ROWS);
+      noise[index] = cellNoise(column, cell % MATRIX_ROWS, index % 3);
     }
-    plan();
+    // A change in width redraws the same share without replaying the entrance.
+    lit = before ? (lit / (before * MATRIX_ROWS)) * columns * MATRIX_ROWS : 0;
+    changeFrom = lit;
   }
 
-  function plan() {
-    spans = planMatrixColumns(input.segments, input.total, columns);
-    columnSpans = new Int16Array(columns).fill(-1);
-    spans.forEach((span, index) => {
-      columnSpans.fill(index, span.start, span.end);
+  function startChange(duration: number) {
+    changeFrom = lit;
+    changeAt = -1;
+    changeMs = duration;
+    waveAt = Number.POSITIVE_INFINITY;
+  }
+
+  function spawn(now: number, arriving: boolean) {
+    if (loose.length >= MAX_PIXELS) return;
+    const edge = left + (lit / MATRIX_ROWS) * pitch;
+    const roomLeft = edge - left;
+    const roomRight = width - edge;
+    // Pixels use the side of the edge that has room for them.
+    const side = Math.random() * pitch * 14 < roomLeft ? -1 : 1;
+    const reach = Math.min(
+      pitch * 30,
+      Math.max(pitch * 5, side < 0 ? roomLeft : roomRight),
+    );
+    const distance = pitch + reach * Math.random() ** 2.3;
+    const nearX = edge - Math.random() * pitch * 1.6;
+    const nearY = top + Math.random() * MATRIX_ROWS * pitch;
+    const farX = nearX + side * distance;
+    const farY =
+      nearY + (Math.random() - 0.56) * pitch * (3 + (distance / reach) * 11);
+    const bend = (Math.random() - 0.5) * pitch * 9;
+    loose.push({
+      arriving,
+      born: now,
+      life: (arriving ? 520 : 1100) + Math.random() * (arriving ? 520 : 1300),
+      fromX: arriving ? farX : nearX,
+      fromY: arriving ? farY : nearY,
+      bendX: (nearX + farX) / 2,
+      bendY: (nearY + farY) / 2 + bend,
+      toX: arriving ? nearX : farX,
+      toY: arriving ? nearY : farY,
+      size: pitch * (0.2 + Math.random() ** 1.6 * 0.5),
+      shade: 0.55 + Math.random() * 0.45,
     });
-    emphasis = spans.map((_, index) => emphasis[index] ?? 1);
-    lift = spans.map((_, index) => lift[index] ?? 0);
-    resolvePalette();
   }
 
-  function spanEdge(column: number) {
-    if (column <= 0) return 0;
-    if (column >= columns) return width;
-    return originX + column * PITCH;
-  }
-
-  function drawFrames(target: CanvasRenderingContext2D, front: number) {
-    // Track: the whole bar, drawn as unused space.
-    target.beginPath();
-    target.roundRect(0.5, 0.5, width - 1, height - 1, RADIUS);
-    target.fillStyle = trackColor;
-    target.strokeStyle = trackColor;
-    target.lineWidth = 1;
-    target.globalAlpha = 0.025 + 0.03 * restLift;
-    target.fill();
-    target.setLineDash([2, 3]);
-    target.globalAlpha = 0.16 + 0.2 * restLift;
-    target.stroke();
-    target.setLineDash([]);
-
-    // Segment frames appear as the intro sweep passes over them.
-    target.save();
-    target.beginPath();
-    target.rect(0, 0, spanEdge(Math.floor(front)), height);
-    target.clip();
-    spans.forEach((span, index) => {
-      const left = spanEdge(span.start);
-      const right = spanEdge(span.end);
-      const corner = Math.min(RADIUS, (right - left) / 2);
-      const leftCorner = span.start === 0 ? corner : 0;
-      const rightCorner = span.end === columns ? corner : 0;
-      target.beginPath();
-      target.roundRect(left + 0.5, 0.5, right - left - 1, height - 1, [
-        leftCorner,
-        rightCorner,
-        rightCorner,
-        leftCorner,
-      ]);
-      target.fillStyle = colors[index];
-      target.strokeStyle = colors[index];
-      target.globalAlpha = (0.13 + 0.09 * lift[index]) * emphasis[index];
-      target.fill();
-      target.globalAlpha = 0.9 * emphasis[index];
-      target.stroke();
-    });
-    target.restore();
-  }
-
-  function drawCells(
-    target: CanvasRenderingContext2D,
-    time: number,
-    front: number,
-    pass: "all" | "still" | "twinkling",
-  ) {
-    const scanAt = ((time * 0.42) % 1.3) * columns - columns * 0.15;
-    const inset = (PITCH - CELL) / 2;
-    // Assigning a fill style parses the color, so only do it when it changes.
-    let fill = "";
-    for (let column = 0; column < columns; column += 1) {
-      const spanIndex = columnSpans[column];
-      const reveal = spanIndex < 0 ? 0 : clamp01((front - column) / INTRO_EDGE);
-      const flash = Math.sin(Math.PI * reveal) * 0.6;
-      const sweep = input.scanning
-        ? Math.exp(-(((column - scanAt) / 7) ** 2))
-        : 0;
-      const x = originX + column * PITCH + inset;
-      for (let row = 0; row < rows; row += 1) {
-        const cell = (column * rows + row) * 3;
-        const y = originY + row * PITCH + inset;
-        const trackTwinkles = noise[cell] < 0.07;
-        const spanTwinkles = noise[cell + 1] < 0.36;
-        const drawTrack =
-          reveal < 1 &&
-          (pass === "all" || trackTwinkles === (pass === "twinkling"));
-        const drawSpan =
-          reveal > 0 &&
-          (pass === "all" || spanTwinkles === (pass === "twinkling"));
-        const pulse =
-          (drawTrack && trackTwinkles) || (drawSpan && spanTwinkles)
-            ? 0.5 +
-              0.5 *
-                Math.sin(
-                  time * (0.5 + noise[cell + 2] * 1.7) +
-                    noise[cell + 1] * 6.2832,
-                )
-            : 0;
-        if (drawTrack) {
-          const level =
-            (0.075 + (trackTwinkles ? 0.14 * pulse : 0)) *
-              (1 + 1.5 * restLift) +
-            0.32 * sweep;
-          if (fill !== trackColor) {
-            fill = trackColor;
-            target.fillStyle = fill;
-          }
-          target.globalAlpha = Math.min(1, level) * (1 - reveal);
-          target.fillRect(x, y, CELL, CELL);
-        }
-        if (drawSpan) {
-          // Lit cells gather toward the bottom, like a container filling up.
-          const lit = noise[cell] < 0.14 + 0.34 * ((row + 1) / rows);
-          let level = lit ? 0.95 : 0.2 + 0.16 * noise[cell + 2];
-          if (spanTwinkles) {
-            level = lit ? 0.4 + 0.6 * pulse : level + 0.6 * pulse ** 4;
-          }
-          level += flash + 0.5 * sweep + (lit ? 0 : 0.1 * lift[spanIndex]);
-          if (fill !== colors[spanIndex]) {
-            fill = colors[spanIndex];
-            target.fillStyle = fill;
-          }
-          target.globalAlpha =
-            Math.min(1, level) * emphasis[spanIndex] * reveal;
-          target.fillRect(x, y, CELL, CELL);
-        }
-      }
-    }
-    target.globalAlpha = 1;
-  }
-
-  function paint(now: number) {
-    if (!context || !stillContext || width === 0 || height === 0) return;
-    const animated = !reducedMotion.matches;
-    const elapsed = Math.min(120, now - lastPaint);
-    const ease = animated ? 1 - Math.exp(-elapsed / 110) : 1;
-    const time = animated ? now / 1000 : 0;
-    const scale = canvas.width / width;
-
-    if (introStart < 0 && visible) introStart = now;
-    const intro = !animated
-      ? 1
-      : introStart < 0
-        ? 0
-        : clamp01((now - introStart) / INTRO_MS);
-    const front = (1 - (1 - intro) ** 3) * (columns + INTRO_EDGE);
-    const nextGlowOpacity = (GLOW_OPACITY * intro ** 2).toFixed(2);
-    if (glow && nextGlowOpacity !== glowOpacity) {
-      glowOpacity = nextGlowOpacity;
-      glow.style.opacity = glowOpacity;
-    }
-
-    const restActive =
-      input.restKey !== null && input.activeKey === input.restKey;
-    let moving = intro < 1 || input.scanning;
-    spans.forEach((span, index) => {
-      const active = input.activeKey === span.key;
-      const emphasisTarget = input.activeKey === null || active ? 1 : DIMMED;
-      const liftTarget = active ? 1 : 0;
-      emphasis[index] += (emphasisTarget - emphasis[index]) * ease;
-      lift[index] += (liftTarget - lift[index]) * ease;
-      if (
-        Math.abs(emphasisTarget - emphasis[index]) > 0.01 ||
-        Math.abs(liftTarget - lift[index]) > 0.01
-      )
-        moving = true;
-    });
-    restLift += ((restActive ? 1 : 0) - restLift) * ease;
-    if (Math.abs((restActive ? 1 : 0) - restLift) > 0.01) moving = true;
-    settled = !moving;
-
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, canvas.width, canvas.height);
-    if (moving) {
-      stillValid = false;
-      context.setTransform(scale, 0, 0, scale, 0, 0);
-      drawFrames(context, front);
-      drawCells(context, time, front, "all");
+  function drawCell(x: number, y: number, size: number) {
+    if (!context) return;
+    const snappedX = Math.round(x * scale) / scale;
+    const snappedY = Math.round(y * scale) / scale;
+    const snappedSize = Math.max(1, Math.round(size * scale)) / scale;
+    if (snappedSize < 5) {
+      context.fillRect(snappedX, snappedY, snappedSize, snappedSize);
       return;
     }
-    // At rest only a minority of cells change, so the others are drawn once and reused.
-    if (!stillValid) {
-      stillLayer.width = canvas.width;
-      stillLayer.height = canvas.height;
-      stillContext.setTransform(scale, 0, 0, scale, 0, 0);
-      drawFrames(stillContext, front);
-      drawCells(stillContext, time, front, "still");
-      stillValid = true;
+    context.beginPath();
+    context.roundRect(
+      snappedX,
+      snappedY,
+      snappedSize,
+      snappedSize,
+      snappedSize * 0.16,
+    );
+    context.fill();
+  }
+
+  function drawGlow(x: number, y: number, radius: number, stops: string[]) {
+    if (!context) return;
+    const glow = context.createRadialGradient(x, y, 0, x, y, radius);
+    stops.forEach((stop, index) => {
+      glow.addColorStop(index / (stops.length - 1), stop);
+    });
+    context.fillStyle = glow;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
+
+  /** Paints one frame and returns whether the next one is due right away. */
+  function paint(now: number) {
+    if (!context || columns === 0) return false;
+    const animated = !reducedMotion.matches;
+    const elapsed = Math.min(100, now - lastPaint);
+    const time = animated ? now / 1000 : 0;
+    const cells = columns * MATRIX_ROWS;
+    const target = countLitCells(share, cells);
+
+    if (changeAt < 0 && visible) changeAt = now;
+    const progress = animated
+      ? changeAt < 0
+        ? 0
+        : clamp01((now - changeAt) / changeMs)
+      : 1;
+    const changing = progress < 1;
+    lit = changeFrom + (target - changeFrom) * (1 - (1 - progress) ** 3);
+    if (!changing && animated && waveAt === Number.POSITIVE_INFINITY)
+      waveAt = now;
+    if (now - waveAt > WAVE_EVERY_MS) waveAt = now;
+
+    const edgeColumn = lit / MATRIX_ROWS;
+    const edgeX = left + edgeColumn * pitch;
+    const middleY = top + (MATRIX_ROWS * pitch) / 2;
+    const waveAge = (now - waveAt) / WAVE_MS;
+    const waving = animated && waveAge >= 0 && waveAge < 1;
+    const waveColumn = edgeColumn + waveAge * (columns - edgeColumn + 10);
+    const waveLevel = waving ? 0.85 * (1 - waveAge) ** 1.4 : 0;
+
+    const pointerTarget = pointer && animated ? 1 : 0;
+    pointerGlow +=
+      (pointerTarget - pointerGlow) * (1 - Math.exp(-elapsed / 90));
+    if (pointer) {
+      pointerX = pointer.x;
+      pointerY = pointer.y;
     }
-    context.drawImage(stillLayer, 0, 0);
+
+    if (animated && lit > 0) {
+      owed += (elapsed / 1000) * (changing ? 170 * (1 - progress) + 30 : 30);
+      while (owed >= 1) {
+        owed -= 1;
+        spawn(now, changing || Math.random() < 0.4);
+      }
+    }
+
     context.setTransform(scale, 0, 0, scale, 0, 0);
-    drawCells(context, time, front, "twinkling");
+    context.clearRect(0, 0, width, height);
+    context.globalAlpha = 1;
+
+    const heat = changing ? 1 - 0.35 * progress : 0.65;
+    const breath = heat * (1 + 0.1 * Math.sin(time * 1.7));
+    if (lit > 0) {
+      drawGlow(edgeX, middleY, pitch * 13, [
+        rgba(accent, 0.62 * breath),
+        rgba(accent, 0.3 * breath),
+        rgba(accent, 0.11 * breath),
+        rgba(accent, 0.03 * breath),
+        rgba(accent, 0),
+      ]);
+    }
+
+    const size = pitch * CELL_SHARE;
+    // White heat reaches back from the edge, less far on a nearly empty bar.
+    const heatReach = Math.min(6.5, 0.8 + edgeColumn * 0.3);
+    const sheen = ((time * 0.16) % 1.5) * (columns + 20) - 10;
+    for (let cell = 0; cell < cells; cell += 1) {
+      const column = Math.floor(cell / MATRIX_ROWS);
+      const row = cell % MATRIX_ROWS;
+      const x = left + column * pitch;
+      const y = top + row * pitch;
+      const grain = noise[cell * 3];
+      const near =
+        pointerGlow > 0.01
+          ? pointerGlow *
+            Math.exp(
+              -(
+                ((x + size / 2 - pointerX) ** 2 +
+                  (y + size / 2 - pointerY) ** 2) /
+                (pitch * 3.4) ** 2
+              ),
+            )
+          : 0;
+      const filled = clamp01(lit - ranks[cell]);
+      if (filled < 1) {
+        const wave = waving
+          ? waveLevel *
+            Math.exp(-(((column + grain * 5 - 2.5 - waveColumn) / 3.2) ** 2))
+          : 0;
+        context.globalAlpha = (1 - filled) * (0.065 + 0.025 * grain);
+        context.fillStyle = "#fff";
+        drawCell(x, y, size);
+        const tint = Math.min(0.9, wave * (0.35 + 0.65 * grain) + near * 0.55);
+        if (tint > 0.01) {
+          context.globalAlpha = (1 - filled) * tint;
+          context.fillStyle = ramp[Math.round((RAMP_STEPS - 1) * 0.45)];
+          drawCell(x, y, size);
+        }
+      }
+      if (filled > 0) {
+        const columnTone = cellNoise(column, 0, 5);
+        const flicker = Math.sin(
+          time * (0.7 + noise[cell * 3 + 1] * 1.6) +
+            noise[cell * 3 + 2] * 6.2832,
+        );
+        const level =
+          0.02 +
+          0.28 * columnTone +
+          0.34 * grain ** 1.5 +
+          0.11 * flicker +
+          0.26 * Math.exp(-(((column - sheen) / 4) ** 2)) +
+          0.95 * heat * Math.exp(-(edgeColumn - column) / heatReach) +
+          0.4 * near;
+        context.globalAlpha = filled;
+        context.fillStyle =
+          ramp[Math.round(clamp01(level) * (RAMP_STEPS - 1))] ?? "#fff";
+        drawCell(x, y, size);
+      }
+    }
+
+    if (lit > 0) {
+      context.globalCompositeOperation = "screen";
+      context.globalAlpha = 1;
+      drawGlow(edgeX, middleY, pitch * 4.6, [
+        rgba(mix(accent, [255, 255, 255], 0.45), 0.7 * breath),
+        rgba(accent, 0.3 * breath),
+        rgba(accent, 0),
+      ]);
+      context.globalCompositeOperation = "source-over";
+    }
+
+    loose = loose.filter((pixel) => now - pixel.born < pixel.life);
+    for (const pixel of loose) {
+      const age = (now - pixel.born) / pixel.life;
+      const step = pixel.arriving ? age ** 1.8 : 1 - (1 - age) ** 2;
+      const rest = 1 - step;
+      const x =
+        rest * rest * pixel.fromX +
+        2 * rest * step * pixel.bendX +
+        step * step * pixel.toX;
+      const y =
+        rest * rest * pixel.fromY +
+        2 * rest * step * pixel.bendY +
+        step * step * pixel.toY;
+      const presence = pixel.arriving
+        ? Math.min(1, age * 3)
+        : (1 - age) ** 1.3 * Math.min(1, age * 8);
+      const brightness = pixel.shade * (pixel.arriving ? 0.45 + 0.55 * age : 1);
+      context.globalAlpha = presence * brightness;
+      context.fillStyle = ramp[Math.round((RAMP_STEPS - 1) * 0.92)] ?? "#fff";
+      drawCell(
+        x,
+        y,
+        pixel.size * (pixel.arriving ? 0.6 + 0.6 * age : 1 - 0.4 * age),
+      );
+    }
+    context.globalAlpha = 1;
+    return changing || waving || Math.abs(pointerTarget - pointerGlow) > 0.01;
   }
 
   function tick(now: number) {
     frame = 0;
     if (disposed) return;
-    if (dirty || settled || now - lastPaint >= ACTIVE_FRAME_MS) {
-      paint(now);
-      lastPaint = now;
-      dirty = false;
-    }
-    const animated = !reducedMotion.matches && visible && !document.hidden;
-    if (!animated) return;
-    if (settled) {
-      // The idle twinkle is slow; sleep between frames instead of spinning at the display rate.
-      idleTimer = setTimeout(() => {
-        idleTimer = undefined;
-        schedule();
-      }, IDLE_FRAME_MS);
-    } else {
-      schedule();
+    const urgent = paint(now);
+    lastPaint = now;
+    if (reducedMotion.matches || !visible || document.hidden) return;
+    if (urgent) schedule();
+    else {
+      // At rest the bar only shimmers, so it sleeps between frames.
+      idleTimer = setTimeout(schedule, IDLE_FRAME_MS);
     }
   }
 
   function schedule() {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
     if (!frame && !disposed) frame = requestAnimationFrame(tick);
   }
 
-  function invalidate() {
-    dirty = true;
-    stillValid = false;
-    clearTimeout(idleTimer);
-    idleTimer = undefined;
+  function onPointerMove(event: PointerEvent) {
+    if (event.pointerType === "touch") return;
+    const bounds = canvas.getBoundingClientRect();
+    pointer = {
+      x: event.clientX - bounds.left,
+      y: event.clientY - bounds.top,
+    };
     schedule();
   }
 
-  const resizeObserver = new ResizeObserver(([entry]) => {
-    const density = Math.min(window.devicePixelRatio || 1, 2);
-    width = entry.contentRect.width;
-    height = entry.contentRect.height;
-    canvas.width = Math.round(width * density);
-    canvas.height = Math.round(height * density);
+  function onPointerLeave() {
+    pointer = null;
+    schedule();
+  }
+
+  const resizeObserver = new ResizeObserver(() => {
     layout();
-    stillValid = false;
     // Resizing clears the bitmap, so repaint before the browser presents it.
     paint(performance.now());
     schedule();
@@ -398,45 +455,33 @@ function createMatrixController(
 
   const intersectionObserver = new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
-    if (visible) invalidate();
+    if (visible) schedule();
   });
-  intersectionObserver.observe(canvas);
+  intersectionObserver.observe(track);
 
   // The accent color is a user preference applied to the root element.
   const paletteObserver = new MutationObserver(() => {
     resolvePalette();
-    invalidate();
+    schedule();
   });
   paletteObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ["class", "style"],
   });
 
-  document.addEventListener("visibilitychange", invalidate);
-  reducedMotion.addEventListener("change", invalidate);
+  surface.addEventListener("pointermove", onPointerMove);
+  surface.addEventListener("pointerleave", onPointerLeave);
+  document.addEventListener("visibilitychange", schedule);
+  reducedMotion.addEventListener("change", schedule);
+  resolvePalette();
 
   return {
-    update(next: MatrixInput) {
-      const nextSignature = `${next.total}|${next.segments
-        .map((segment) => `${segment.key}:${segment.value}:${segment.color}`)
-        .join("|")}`;
-      input = next;
-      if (nextSignature !== signature) {
-        signature = nextSignature;
-        introStart = -1;
-        plan();
-      }
-      invalidate();
-    },
-    keyAt(clientX: number) {
-      if (columns === 0) return null;
-      const x = clientX - canvas.getBoundingClientRect().left;
-      const column = Math.min(
-        columns - 1,
-        Math.max(0, Math.floor((x - originX) / PITCH)),
-      );
-      const spanIndex = columnSpans[column];
-      return spanIndex < 0 ? input.restKey : spans[spanIndex].key;
+    update(next: number) {
+      if (next === share) return;
+      const entrance = share === 0;
+      share = next;
+      startChange(entrance ? INTRO_MS : CHANGE_MS);
+      schedule();
     },
     dispose() {
       disposed = true;
@@ -445,47 +490,38 @@ function createMatrixController(
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
       paletteObserver.disconnect();
-      document.removeEventListener("visibilitychange", invalidate);
-      reducedMotion.removeEventListener("change", invalidate);
+      surface.removeEventListener("pointermove", onPointerMove);
+      surface.removeEventListener("pointerleave", onPointerLeave);
+      document.removeEventListener("visibilitychange", schedule);
+      reducedMotion.removeEventListener("change", schedule);
     },
   };
 }
 
 /**
- * A segmented usage bar drawn as a grid of twinkling cells. It is decorative:
- * the figures it shows must also be present as text next to it.
+ * A usage bar made of pixels that gather at its glowing edge. The canvas
+ * reaches past the bar, so loose pixels can cross the card around it. It is
+ * decorative: the figures must also be present as text next to it.
  */
 export function StorageMatrix({
-  segments,
-  total,
-  restKey = null,
-  activeKey = null,
-  onActiveKeyChange,
-  scanning = false,
+  share,
   className,
 }: {
-  segments: StorageMatrixSegment[];
-  /** Capacity of the bar. Space the segments leave over is drawn as unused. */
-  total: number;
-  /** Key reported for the unused remainder, when it can be highlighted. */
-  restKey?: string | null;
-  activeKey?: string | null;
-  onActiveKeyChange?: (key: string | null) => void;
-  /** Sweeps a band of light across the bar while a measurement is running. */
-  scanning?: boolean;
+  /** The part of the space that is in use, 0 to 1. */
+  share: number;
   className?: string;
 }) {
+  const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const glowRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<ReturnType<
     typeof createMatrixController
   > | null>(null);
 
   useEffect(() => {
-    if (!canvasRef.current) return;
+    if (!canvasRef.current || !trackRef.current) return;
     const controller = createMatrixController(
       canvasRef.current,
-      glowRef.current,
+      trackRef.current,
     );
     controllerRef.current = controller;
     return () => {
@@ -495,49 +531,16 @@ export function StorageMatrix({
   }, []);
 
   useEffect(() => {
-    controllerRef.current?.update({
-      segments,
-      total,
-      restKey,
-      activeKey,
-      scanning,
-    });
-  }, [segments, total, restKey, activeKey, scanning]);
-
-  function reportKey(event: PointerEvent<HTMLCanvasElement>) {
-    const key = controllerRef.current?.keyAt(event.clientX) ?? null;
-    if (key !== activeKey) onActiveKeyChange?.(key);
-  }
-
-  const filled = segments.reduce(
-    (bytes, segment) => bytes + Math.max(0, segment.value),
-    0,
-  );
+    controllerRef.current?.update(share);
+  }, [share]);
 
   return (
-    <div className={cn("relative isolate h-24", className)} aria-hidden="true">
-      <div
-        ref={glowRef}
-        className="pointer-events-none absolute inset-x-[2%] top-1/2 -bottom-3 -z-10 flex opacity-0 blur-xl"
-      >
-        {segments.map((segment) => (
-          <span
-            key={segment.key}
-            style={{
-              flexGrow: Math.max(0, segment.value),
-              background: segment.color,
-            }}
-          />
-        ))}
-        <span style={{ flexGrow: Math.max(0, total - filled) }} />
-      </div>
-      <canvas
-        ref={canvasRef}
-        className="block size-full"
-        onPointerDown={reportKey}
-        onPointerMove={reportKey}
-        onPointerLeave={() => onActiveKeyChange?.(null)}
-      />
+    <div
+      ref={trackRef}
+      className={cn("storage-matrix", className)}
+      aria-hidden="true"
+    >
+      <canvas ref={canvasRef} className="storage-matrix-canvas" />
     </div>
   );
 }
