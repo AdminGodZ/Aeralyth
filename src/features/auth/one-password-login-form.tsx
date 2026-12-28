@@ -16,6 +16,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useTransition,
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -52,10 +53,12 @@ import {
   signIn,
   signInWithOlderAccount,
 } from "@/features/auth/sign-in";
+import { endArrival, expectDashboard } from "@/features/auth/sign-in-arrival";
 import {
   arrivedWhole,
   SignInPreparation,
 } from "@/features/auth/sign-in-preparation";
+import { SIGN_IN_TRANSITION } from "@/features/auth/sign-in-transition";
 import type { VaultUnlockMaterial } from "@/features/vault/protocol";
 import {
   getUnlockMaterial,
@@ -115,7 +118,11 @@ export function OnePasswordLoginForm({
   // full load keeps that from the next person who signs in here.
   const openInPlaceRef = useRef(useCameWithDocument());
   const clientRef = useRef<VaultCryptoClient | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  // Opening the dashboard in place is part of the sign-in for the visitor. It
+  // ends by itself if the server sends the router back here.
+  const [opening, startOpening] = useTransition();
+  const busy = working || opening;
   const [error, setError] = useState<string | null>(
     initialInvalidCredentials ? INVALID_CREDENTIALS_MESSAGE : null,
   );
@@ -188,6 +195,9 @@ export function OnePasswordLoginForm({
   }
 
   useEffect(() => leaveDashboardDocument(), []);
+
+  // This page only goes once the one after it is there.
+  useEffect(() => endArrival, []);
 
   useEffect(() => {
     // Boot the worker and its WASM while the user types. A worker that fails
@@ -342,8 +352,12 @@ export function OnePasswordLoginForm({
     try {
       const unlocked = await client.unlock(password, material);
       await persistLoginVaultSession(client, login, unlocked.vaultVersion);
-      if (opensInPlace) router.replace(login.next);
-      else navigate(login.next);
+      if (opensInPlace) {
+        expectDashboard();
+        startOpening(() =>
+          router.replace(login.next, { transitionTypes: [SIGN_IN_TRANSITION] }),
+        );
+      } else navigate(login.next);
       return opensInPlace;
     } catch (failure) {
       if (

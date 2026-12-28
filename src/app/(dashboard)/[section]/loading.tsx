@@ -1,8 +1,10 @@
 "use client";
 
 import { usePathname } from "next/navigation";
+import { use } from "react";
 
 import { Skeleton } from "@/components/ui/skeleton";
+import { dashboardPatience } from "@/features/auth/sign-in-arrival";
 import { getDashboardSection } from "@/features/dashboard/config";
 
 const DASHBOARD_CARD_SKELETONS = [
@@ -14,6 +16,8 @@ const DASHBOARD_CARD_SKELETONS = [
 ] as const;
 
 export default function SectionLoading() {
+  const patience = dashboardPatience();
+  if (patience) use(patience);
   const pathname = usePathname();
   const section =
     getDashboardSection(pathname.split("/")[1] ?? "") ??
