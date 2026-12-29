@@ -39,6 +39,10 @@
 	header ?X-Content-Type-Options nosniff
 	header ?Cross-Origin-Resource-Policy same-origin
 
+	# Nothing here belongs in a search engine, not even the sign-in page. A
+	# robots.txt that forbids visits would keep crawlers from reading this.
+	header ?X-Robots-Tag "noindex, nofollow, noarchive"
+
 	encode zstd gzip {
 		minimum_length 1024
 		match {

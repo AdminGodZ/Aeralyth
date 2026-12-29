@@ -403,6 +403,9 @@ describe("Railway production deployment", () => {
     expect(caddyfile).toContain(
       "header ?Cross-Origin-Resource-Policy same-origin",
     );
+    expect(caddyfile).toContain(
+      'header ?X-Robots-Tag "noindex, nofollow, noarchive"',
+    );
     // Next serves the same workers without the proxy, under the same policy.
     const policy = /Content-Security-Policy "([^"]+)"/u.exec(caddyfile)?.[1];
     expect(policy).toContain("default-src 'none'");
