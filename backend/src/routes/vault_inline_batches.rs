@@ -1243,12 +1243,7 @@ mod tests {
         // Opening again after a failed read phase takes the lock again.
         assert_eq!(publication.matches("share_topology_lock(").count(), 2);
         assert_eq!(publication.matches("recheck.confirm(&session)?").count(), 2);
-        assert_eq!(
-            publication
-                .matches("transaction\n        .commit()")
-                .count(),
-            1
-        );
+        assert_eq!(publication.matches("transaction.commit()").count(), 1);
         // Files the batch cannot vouch for, and a batch whose writes fail,
         // fall back to the shared per-file publication in a savepoint.
         assert!(publication.contains("publish_record_in_transaction("));
