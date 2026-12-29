@@ -186,6 +186,11 @@
 			@notReading not method GET HEAD
 			respond @notReading "Pages can only be read." 405
 			request_header -Upgrade
+			# Pages come whole, and Next fails on conditions it cannot meet.
+			request_header -Range
+			request_header -If-Range
+			request_header -If-Match
+			request_header -If-Unmodified-Since
 			vars client_address {client_ip}
 			vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}
 			reverse_proxy 127.0.0.1:{$AERALYTH_FRONTEND_PORT:3000} {

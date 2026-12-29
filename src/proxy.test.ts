@@ -111,7 +111,29 @@ describe("requests no page answers", () => {
       expect(from("same-origin", destination), destination).toBe(200);
     }
     expect(from("cross-site", "document")).toBe(200);
+    // This one answers without a page, so the other site would stay open.
+    const headers = {
+      "sec-fetch-site": "cross-site",
+      "sec-fetch-dest": "document",
+    };
+    expect(ask("/download-stream/x", headers).status).toBe(403);
+    expect(ask("/download-stream/x").status).toBe(200);
     expect(ask("/login").status).toBe(200);
+  });
+});
+
+describe("cookies", () => {
+  it("reach a page only if it has a use for them", () => {
+    const passedOn = (cookie: string) =>
+      proxy(
+        new NextRequest("https://cloud.example/files", { headers: { cookie } }),
+      ).headers.get("x-middleware-request-cookie");
+    expect(
+      passedOn(
+        `${"a=;".repeat(3_000)}__Host-aeralyth_session=x; aeralyth_sidebar_collapsed=1; __Host-aeralyth_device=y`,
+      ),
+    ).toBe("__Host-aeralyth_session=x; aeralyth_sidebar_collapsed=1");
+    expect(passedOn("a=1; b=2")).toBeNull();
   });
 });
 

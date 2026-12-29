@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 
 import { type NextRequest, NextResponse } from "next/server";
 
+import { ownCookies } from "@/lib/own-cookies";
 import { PageBudget, visitorNetworks } from "@/lib/page-budget";
 import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 
@@ -12,6 +13,8 @@ import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 const visitorPages = new PageBudget({ burst: 300, perSecond: 5 });
 const sessionPages = new PageBudget({ burst: 1_200, perSecond: 20 });
 const sessionCookies = ["__Host-aeralyth_session", "aeralyth_session"];
+// What pages read themselves or pass on to the API.
+const pageCookies = [...sessionCookies, "aeralyth_sidebar_collapsed"];
 
 // A worker runs under the policy of its own script. It loads its WebAssembly
 // and its helpers from this site and nothing from elsewhere. In production
@@ -20,19 +23,25 @@ export const WORKER_SECURITY_POLICY =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /** Seconds this visitor has to wait for another page, or 0. */
-function pageDelay(request: NextRequest): number {
+function pageDelay(
+  request: NextRequest,
+  cookies: ReadonlyMap<string, string>,
+): number {
   // Caddy sets this to exactly the address it resolved. Without it, nobody
   // knows whose request this is, and no budget applies.
   const address = request.headers.get("x-forwarded-for")?.split(",").at(-1);
   if (!address || process.env.NODE_ENV === "development") return 0;
-  const budget = sessionCookies.some((name) => request.cookies.has(name))
+  const budget = sessionCookies.some((name) => cookies.has(name))
     ? sessionPages
     : visitorPages;
   return budget.take(visitorNetworks(address.trim()));
 }
 
 /** Why a request gets no page, if there is a reason. */
-function refusal(request: NextRequest): NextResponse | null {
+function refusal(
+  request: NextRequest,
+  cookies: ReadonlyMap<string, string>,
+): NextResponse | null {
   const refuse = (
     status: number,
     text: string,
@@ -48,19 +57,22 @@ function refusal(request: NextRequest): NextResponse | null {
     });
   // Browsers and scanners ask for files that sites tend to have, such as
   // /favicon.ico. No page has a name like that, so none is rendered to say so.
-  if (/^\/(?:[^/]+\.[^/]*|_next\/.*)$/u.test(request.nextUrl.pathname)) {
+  const { pathname } = request.nextUrl;
+  if (/^\/(?:[^/]+\.[^/]*|_next\/.*)$/u.test(pathname)) {
     return refuse(404, "This file does not exist.");
   }
   // Another site can link to a page but has no use for one in a picture or a
-  // script. Those would only use up the budget of whoever looks at that site.
+  // script. Those would only use up the budget of whoever looks at that site,
+  // and so would a download address, whose answer leaves that site open.
   const { headers } = request;
   if (
     headers.get("sec-fetch-site") === "cross-site" &&
-    headers.get("sec-fetch-dest") !== "document"
+    (headers.get("sec-fetch-dest") !== "document" ||
+      pathname.startsWith("/download-stream/"))
   ) {
     return refuse(403, "Other sites can only link to this page.");
   }
-  const delay = pageDelay(request);
+  const delay = pageDelay(request, cookies);
   return delay
     ? refuse(
         429,
@@ -117,9 +129,19 @@ export function proxy(request: NextRequest) {
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", contentSecurityPolicy);
+  // Any site of the same domain can add cookies, and for every one Next writes
+  // all of them again when a page redirects. So it gets only those with a use.
+  const cookies = ownCookies(request.headers.get("cookie"), pageCookies);
+  requestHeaders.delete("cookie");
+  if (cookies.size) {
+    requestHeaders.set(
+      "cookie",
+      [...cookies].map((cookie) => cookie.join("=")).join("; "),
+    );
+  }
 
   const response =
-    refusal(request) ??
+    refusal(request, cookies) ??
     NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", contentSecurityPolicy);
   response.headers.set("Referrer-Policy", "no-referrer");
