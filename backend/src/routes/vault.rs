@@ -2033,7 +2033,7 @@ fn upload_insert_error(failure: tokio_postgres::Error) -> actix_web::Error {
     if taken {
         generation_taken()
     } else {
-        error::ErrorInternalServerError(failure)
+        crate::db::http_error(failure)
     }
 }
 
@@ -5140,14 +5140,14 @@ async fn active_identity(state: &AppState, user_id: &str) -> Result<ActiveIdenti
 }
 
 /// Shares are created and rotated from one snapshot of the account. PostgreSQL
-/// refuses a write to rows that someone else changed after it was taken, and
-/// the client can prepare the share again.
+/// refuses a write to rows that someone else changed after it was taken or keeps
+/// locked for long, and the client can prepare the share again.
 fn share_write_error(failure: tokio_postgres::Error) -> actix_web::Error {
     match failure.code().map(|code| code.code()) {
-        Some("40001" | "40P01") => {
+        Some("40001" | "40P01" | "55P03") => {
             error::ErrorConflict("The shared items changed in the meantime. Try again.")
         }
-        _ => error::ErrorInternalServerError(failure),
+        _ => crate::db::http_error(failure),
     }
 }
 
@@ -6493,7 +6493,7 @@ fn node_insert_error(failure: tokio_postgres::Error, message: &'static str) -> a
     if taken {
         error::ErrorConflict(message)
     } else {
-        error::ErrorInternalServerError(failure)
+        crate::db::http_error(failure)
     }
 }
 
