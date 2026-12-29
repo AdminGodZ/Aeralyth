@@ -355,6 +355,43 @@ describe("Railway production deployment", () => {
     }
   });
 
+  it("ends requests that only cost something before they reach a server", () => {
+    const caddyfile = read("deployment/Caddyfile");
+    const pattern =
+      /@manyParameters vars_regexp \{http\.request\.uri\.query\} (\S+)/u.exec(
+        caddyfile,
+      )?.[1];
+    const many = new RegExp(pattern ?? "missing", "u");
+    expect("a&".repeat(32)).toMatch(many);
+    expect("&".repeat(5_000)).toMatch(many);
+    expect("a=1&".repeat(31)).not.toMatch(many);
+
+    const [api, pages] = caddyfile.split("\t\troute {").slice(1);
+    // Inside a route, directives run in the order they are written.
+    for (const [route, refusal] of [
+      [api, "respond @encodedBody"],
+      [pages, "respond @notReading"],
+      [pages, "request_header -Upgrade"],
+    ]) {
+      expect(route.indexOf(refusal), refusal).toBeGreaterThan(-1);
+      expect(route.indexOf(refusal), refusal).toBeLessThan(
+        route.indexOf("reverse_proxy"),
+      );
+    }
+    expect(pages).toContain("@notReading not method GET HEAD");
+    expect(api).toContain("@encodedBody header Content-Encoding *");
+  });
+
+  it("keeps only whole files for long, and no secret in the log", () => {
+    const caddyfile = read("deployment/Caddyfile");
+    const kept = caddyfile.split("max-age=31536000, immutable").length - 1;
+    expect(kept).toBe(3);
+    expect(caddyfile.split("match status 200 206 304")).toHaveLength(3);
+    for (const name of ["X-Aeralyth-Edge-Secret", "X-Aeralyth-Link-Access"]) {
+      expect(caddyfile).toContain(`request>headers>${name} delete`);
+    }
+  });
+
   it("declares types and origins on every response without repeating them", () => {
     const caddyfile = read("deployment/Caddyfile");
     expect(caddyfile).toContain("header ?X-Content-Type-Options nosniff");
@@ -398,7 +435,7 @@ describe("Railway production deployment", () => {
     expect(built).toContain("handle @builtAsset {");
     expect(built).toContain("precompressed br gzip");
     expect(built).toContain(
-      'header Cache-Control "public, max-age=31536000, immutable"',
+      'Cache-Control "public, max-age=31536000, immutable"',
     );
     expect(
       caddyfile.split("handle /workers/*")[1]?.split("@builtAsset {")[0],

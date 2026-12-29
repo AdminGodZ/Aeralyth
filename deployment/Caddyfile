@@ -19,6 +19,14 @@
 			idle 2m
 		}
 	}
+	# An error is logged with the request it belongs to. What only the right
+	# caller may know has no place there.
+	log {
+		format filter {
+			request>headers>X-Aeralyth-Edge-Secret delete
+			request>headers>X-Aeralyth-Link-Access delete
+		}
+	}
 }
 
 :{$PORT:8080} {
@@ -51,6 +59,13 @@
 	# step a path passes. No address of this site has one, so none gets through.
 	@ambiguousPath vars_regexp {http.request.uri} (?i)^[^?]*(%2f|%5c|/(\.|%2e){1,2}([/?]|$))
 	rewrite @ambiguousPath /ambiguous-path
+	# Neither has one with bytes that are not text (the expression sees those as
+	# U+FFFD), or a target that is not a path at all.
+	@unreadablePath path_regexp ^[^/]|\x{FFFD}
+	rewrite @unreadablePath /ambiguous-path
+	# No address of this site takes more than a few parameters.
+	@manyParameters vars_regexp {http.request.uri.query} ^(?:[^&]*&){32}
+	rewrite @manyParameters /ambiguous-path
 	handle /ambiguous-path {
 		respond "This address is not valid." 400
 	}
@@ -83,9 +98,14 @@
 		root * /app/frontend/public
 		@existingWorker file
 		handle @existingWorker {
+			# Only the file itself may be kept, not a refusal of a condition or
+			# a range that one visitor asked for.
 			header {
 				Cache-Control "public, max-age=31536000, immutable"
 				CDN-Cache-Control "public, max-age=31536000, immutable"
+				match status 200 206 304
+			}
+			header {
 				# A worker runs under the policy of its own script. It loads its
 				# WebAssembly and its helpers from here and nothing from elsewhere.
 				Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -113,7 +133,10 @@
 	}
 	handle @builtAsset {
 		root * /app/static-root
-		header Cache-Control "public, max-age=31536000, immutable"
+		header {
+			Cache-Control "public, max-age=31536000, immutable"
+			match status 200 206 304
+		}
 		file_server {
 			precompressed br gzip
 		}
@@ -130,6 +153,10 @@
 	@api path /api/* /health /health/* /metrics
 	handle @api {
 		route {
+			# No client compresses what it sends, and unpacking costs far more
+			# than sending does.
+			@encodedBody header Content-Encoding *
+			respond @encodedBody "Compressed requests are not accepted." 415
 			vars client_address {client_ip}
 			vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}
 			reverse_proxy 127.0.0.1:{$AERALYTH_API_PORT:8081} {
@@ -142,6 +169,11 @@
 
 	handle {
 		route {
+			# Pages are only read and have no live connection of their own.
+			# Whatever else is asked of them ends here.
+			@notReading not method GET HEAD
+			respond @notReading "Pages can only be read." 405
+			request_header -Upgrade
 			vars client_address {client_ip}
 			vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}
 			reverse_proxy 127.0.0.1:{$AERALYTH_FRONTEND_PORT:3000} {

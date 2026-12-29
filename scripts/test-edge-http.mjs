@@ -22,22 +22,31 @@ const passed = {
 const proxyOnly = option === "--proxy-only";
 
 // fetch() tidies an address before it sends it, so these go out as written.
-function get(path, headers = {}) {
+function send(method, path, headers = {}, body = undefined) {
   const { hostname, port } = new URL(origin);
   return new Promise((resolve, reject) => {
-    request({ hostname, port, path, headers, agent: false }, (response) => {
-      response.resume();
-      response.on("end", () =>
-        resolve({
-          status: response.statusCode,
-          headers: response.headersDistinct,
-        }),
-      );
-    })
-      .on("error", reject)
-      .end();
+    const sent = request(
+      { hostname, port, method, path, headers, agent: false, timeout: 10_000 },
+      (response) => {
+        response.resume();
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode,
+            headers: response.headersDistinct,
+          }),
+        );
+      },
+    );
+    sent
+      .on("timeout", () => sent.destroy(new Error(`No answer to ${path}`)))
+      .on("error", reject);
+    // Without the end of a body, an answer shows that nobody waited for it.
+    if (body === unfinished) sent.write("x");
+    else sent.end(body);
   });
 }
+const get = (path, headers) => send("GET", path, headers);
+const unfinished = Symbol("a body that never ends");
 
 for (const path of [
   "/api%2fhealth",
@@ -48,6 +57,10 @@ for (const path of [
   "/api/.",
   "/health/..",
   "/./login?next=/",
+  "/%ff",
+  "/s/%C3%28",
+  "/login?".padEnd(80, "a&"),
+  `/api/health?${"&".repeat(32)}`,
 ]) {
   assert.equal((await get(path, passed)).status, 400, path);
 }
@@ -69,9 +82,57 @@ for (const path of ["/health", "/login", "/api/health", "/workers/none.js"]) {
   assert.ok(answer.headers["strict-transport-security"], path);
 }
 // A real address may hold encoded brackets, percent signs and dots.
-for (const path of ["/_next/static/%5Btoken%5D.js", "/a%252fb", "/a..b/.c"]) {
+for (const path of [
+  "/_next/static/%5Btoken%5D.js",
+  "/a%252fb",
+  "/a..b/.c",
+  "/%C3%A4%E2%82%AC%F0%9F%94%A5",
+  `/login?${"a&".repeat(31)}`,
+]) {
   const { status } = await get(path, passed);
   assert.ok(proxyOnly ? status === 502 : status < 400 || status === 404, path);
+}
+
+// Pages are only read. The answer must not wait for what is being sent.
+for (const [method, path] of [
+  ["POST", "/login"],
+  ["PUT", "/"],
+  ["POST", "/download-sw.js"],
+  ["DELETE", "/files"],
+]) {
+  const headers = { ...passed, "content-length": "1000000" };
+  const { status } = await send(method, path, headers, unfinished);
+  assert.equal(status, 405, `${method} ${path}`);
+}
+assert.notEqual((await send("HEAD", "/login", passed)).status, 405);
+// The API reads bodies, but unpacks none.
+for (const encoding of ["br", "gzip", "zstd", "deflate"]) {
+  const headers = {
+    ...passed,
+    "content-type": "application/json",
+    "content-encoding": encoding,
+  };
+  const { status } = await send("POST", "/api/auth/login-json", headers, "{}");
+  assert.equal(status, 415, encoding);
+}
+const plain = { ...passed, "content-type": "application/json" };
+const { status: read } = await send(
+  "POST",
+  "/api/auth/login-json",
+  plain,
+  "{}",
+);
+assert.equal(read, proxyOnly ? 502 : 400);
+// Nothing here changes to another protocol, and asking gets an answer.
+for (const path of ["/_next/webpack-hmr", "/login", "/api/health"]) {
+  const { status } = await get(path, {
+    ...passed,
+    connection: "Upgrade",
+    upgrade: "websocket",
+    "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+    "sec-websocket-version": "13",
+  });
+  assert.ok(proxyOnly ? status === 502 : status >= 200, path);
 }
 
 if (!proxyOnly) {
