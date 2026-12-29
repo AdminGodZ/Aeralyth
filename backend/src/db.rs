@@ -186,6 +186,7 @@ pub struct DatabasePoolMonitor {
 #[derive(Debug)]
 pub enum DatabaseError {
     Overloaded(&'static str),
+    Unanswered(Duration),
     Pool(deadpool_postgres::PoolError),
     Postgres(tokio_postgres::Error),
 }
@@ -195,6 +196,9 @@ impl fmt::Display for DatabaseError {
         match self {
             Self::Overloaded(role) => {
                 write!(formatter, "{role} database checkout queue is full")
+            }
+            Self::Unanswered(limit) => {
+                write!(formatter, "postgres did not answer within {limit:?}")
             }
             Self::Pool(error) => write!(formatter, "database pool error: {error}"),
             Self::Postgres(error) => write!(formatter, "postgres error: {error}"),
@@ -372,6 +376,25 @@ impl Database {
         query_cached(client.as_ref(), sql, params)
             .await
             .map_err(DatabaseError::from)
+    }
+
+    /// `query` for a task that many requests wait for. A connection that does
+    /// not answer in time is closed: it may have gone silent, and TCP would take
+    /// minutes to notice.
+    pub async fn query_within(
+        &self,
+        limit: Duration,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, DatabaseError> {
+        let connection = self.checkout().await?;
+        match tokio::time::timeout(limit, query_cached(&connection, sql, params)).await {
+            Ok(result) => result.map_err(DatabaseError::from),
+            Err(_) => {
+                discard(connection);
+                Err(DatabaseError::Unanswered(limit))
+            }
+        }
     }
 
     pub async fn query_one(
@@ -1330,6 +1353,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, super::DatabaseError::Postgres(_)));
+        assert_eq!(db.status().size, 1);
+    }
+
+    #[actix_web::test]
+    async fn a_connection_that_does_not_answer_in_time_is_closed() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let (db, _admin) = pool_and_admin(1, Duration::from_secs(30 * 60)).await;
+        let (client, silent) = read_backend(&db, "first read").await.unwrap();
+        drop(client);
+        let started = tokio::time::Instant::now();
+        let limit = Duration::from_millis(100);
+        let error = db
+            .query_within(limit, "SELECT pg_sleep(5)", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, super::DatabaseError::Unanswered(_)));
+        // The only place in the pool is free again at once, for a new one.
+        let rows = db
+            .query_within(Duration::from_secs(3), "SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_ne!(rows[0].get::<_, i32>(0), silent);
         assert_eq!(db.status().size, 1);
     }
 

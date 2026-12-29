@@ -18,6 +18,7 @@ use crate::state::LoadShedError;
 /// How long a link counts as existing before it is looked up again.
 const KNOWN_FOR: Duration = Duration::from_secs(600);
 const LINKS_PER_QUERY: usize = 512;
+const QUERY_LIMIT: Duration = Duration::from_secs(3);
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// Finds links that have ended as well. Visitors of those learn why.
@@ -139,7 +140,9 @@ async fn existing_links(
         .iter()
         .map(|question| question.link.name.as_str())
         .collect::<Vec<_>>();
-    let rows = db.query(EXISTING_LINKS_QUERY, &[&names]).await?;
+    let rows = db
+        .query_within(QUERY_LIMIT, EXISTING_LINKS_QUERY, &[&names])
+        .await?;
     Ok(rows
         .iter()
         .map(|row| LinkName {
