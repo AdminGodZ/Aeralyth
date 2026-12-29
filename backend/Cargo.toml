@@ -7,6 +7,7 @@ edition = "2024"
 actix-multipart = "0.8.9"
 # The default features without "http2": the API listens on plain HTTP/1.1.
 actix-web = { version = "4", default-features = false, features = ["compat", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "macros", "unicode", "ws"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 aws-config = "1"
 aws-credential-types = "1"
 # The default features without "rustls", which only adds the SDK's old client.
@@ -42,6 +43,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "jso
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "test-util"] }
+
+# Without optimization, deriving one key takes half a minute.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

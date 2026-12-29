@@ -885,6 +885,58 @@ async fn state_with_metrics_token() -> web::Data<AppState> {
 
 #[actix_web::test]
 #[ignore = "requires an initialized PostgreSQL test database"]
+async fn only_the_name_of_a_cookie_as_it_was_sent_counts() {
+    if !has_database() {
+        return;
+    }
+    let state = database_test_state(2).await;
+    let app = service!(state);
+    let user = unique("cookie");
+    add_user(&state, &user, &credential(1), 1).await;
+    let token = add_session(&state, &user).await;
+    // Another site of the same domain can set the first one, in any order.
+    let encoded = SESSION_COOKIE.replace('_', "%5F");
+    for cookies in [
+        format!("{encoded}=planted; {SESSION_COOKIE}={token}"),
+        format!("{SESSION_COOKIE}={token}; {encoded}=planted"),
+    ] {
+        let request = from(TestRequest::get().uri("/api/auth/me"), HOME)
+            .insert_header(("cookie", cookies.clone()));
+        assert_eq!(send!(app, request).0, 200, "{cookies}");
+    }
+    let request = from(TestRequest::get().uri("/api/auth/me"), HOME)
+        .insert_header(("cookie", format!("{encoded}={token}")));
+    assert_eq!(send!(app, request).0, 401);
+    remove_user(&state, &user).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
+async fn a_failed_query_does_not_tell_why() {
+    if !has_database() {
+        return;
+    }
+    let state = database_test_state(1).await;
+    let failure = async |statement: &str, value: &str| {
+        let error = state.db.query_one(statement, &[&value]).await.unwrap_err();
+        let error = crate::db::http_error(error);
+        (
+            error.as_response_error().status_code().as_u16(),
+            error.to_string(),
+        )
+    };
+    assert_eq!(
+        failure("SELECT $1::text", "a\0b").await,
+        (400, "malformed request".to_owned())
+    );
+    assert_eq!(
+        failure("SELECT length($1::text) / 0", "a").await,
+        (500, "the request failed; try again later".to_owned())
+    );
+}
+
+#[actix_web::test]
+#[ignore = "requires an initialized PostgreSQL test database"]
 async fn requests_without_a_session_share_a_budget_per_address() {
     if !has_database() {
         return;
@@ -942,6 +994,17 @@ async fn requests_without_a_session_share_a_budget_per_address() {
     }
     assert_eq!(send!(app, anonymous("2001:db8:0:1:ffff::1")).0, 429);
     assert_eq!(send!(app, anonymous("2001:db8:0:2::1")).0, 200);
+    // The /56 around it has two such budgets and the /48 around that has four.
+    for _ in 0..9 {
+        assert_eq!(send!(app, anonymous("2001:db8:0:3::1")).0, 200);
+    }
+    assert_eq!(send!(app, anonymous("2001:db8:0:4::1")).0, 429);
+    for index in 0..20 {
+        let address = format!("2001:db8:0:{:x}::1", 0x100 + index / 10);
+        assert_eq!(send!(app, anonymous(&address)).0, 200);
+    }
+    assert_eq!(send!(app, anonymous("2001:db8:0:200::1")).0, 429);
+    assert_eq!(send!(app, anonymous("2001:db8:1::1")).0, 200);
 
     // Behind the proxy the address is the one it names. A call from inside the
     // server without one, and the probes, are nobody's visit.

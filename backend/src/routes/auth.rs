@@ -14,7 +14,9 @@ use crate::auth::{
     require_header_csrf, require_principal, session_cookie_name,
 };
 use crate::credentials::{NewCredential, PasswordProof};
-use crate::passwords::{DeviceId, LoginAdmission, LoginAttempt, PasswordError, rate_limit_address};
+use crate::passwords::{
+    DeviceId, LoginAdmission, LoginAttempt, PasswordError, rate_limit_address, widest_network,
+};
 use crate::state::{AppState, LoadShedError};
 
 use super::sessions::device_name;
@@ -103,9 +105,10 @@ pub struct AuthInfoQuery {
 /// What a browser needs to derive the credential for a name.
 ///
 /// While any account still has version 1, every name gets that version and the
-/// salts for both, whatever its account has. Names without an active account
-/// and accounts that still have an old raw password look like any other: they
-/// get synthetic salts, and a credential derived from one is a wrong password.
+/// salts for both, whatever its account has. Names without an account and
+/// accounts that still have an old raw password look like any other: they get
+/// synthetic salts, and a credential derived from one is a wrong password. A
+/// disabled account keeps its salts, so that nobody sees it being disabled.
 const AUTH_INFO_QUERY: &str = "
     SELECT EXISTS (
              SELECT 1 FROM users WHERE auth_version = 1 AND status = 'active'
@@ -124,7 +127,6 @@ const AUTH_INFO_QUERY: &str = "
           username = $1
           OR octet_length(username || $1) = char_length(username || $1)
         )
-        AND status = 'active'
       LIMIT 1
     ) AS account ON TRUE
 ";
@@ -525,11 +527,8 @@ async fn verify_login(
     username: &LoginName,
     proof: &PasswordProof,
 ) -> Result<Option<VerifiedLogin>> {
-    let keys = &state.config.sign_in_keys;
-    let secure = state.config.cookie_secure;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
     let address = login_client_address(request);
-    let source_hash = login_source_hash(&keys.source, username, address);
+    let source_hash = login_source_hash(&state.config.sign_in_keys.source, username, address);
     let device = known_device(state, request, username);
 
     let attempt =
@@ -548,24 +547,42 @@ async fn verify_login(
         Some(device) => device,
         None => create_device_id()?,
     };
-    let token = device_token(&keys.device, username, &device, now + DEVICE_COOKIE_SECONDS);
     Ok(Some(VerifiedLogin {
         user: verified.user,
         auth_version: verified.auth_version,
         password_hash: verified.password_hash,
         source_hash,
-        device_cookie: host_cookie(
-            device_cookie_name(secure),
-            token,
-            DEVICE_COOKIE_SECONDS,
-            secure,
-        ),
+        device_cookie: device_cookie(state, username, &device),
     }))
+}
+
+fn device_cookie(state: &AppState, username: &LoginName, device: &DeviceId) -> Cookie<'static> {
+    let secure = state.config.cookie_secure;
+    let expires_at = OffsetDateTime::now_utc().unix_timestamp() + DEVICE_COOKIE_SECONDS;
+    host_cookie(
+        device_cookie_name(secure),
+        device_token(
+            &state.config.sign_in_keys.device,
+            username,
+            device,
+            expires_at,
+        ),
+        DEVICE_COOKIE_SECONDS,
+        secure,
+    )
+}
+
+/// The device cookie for a browser that just chose the first password of an
+/// account. Its first sign-in then has attempts of its own, too.
+pub(super) fn first_device_cookie(state: &AppState, username: &str) -> Result<Cookie<'static>> {
+    let username = LoginName::parse(username)
+        .ok_or_else(|| error::ErrorInternalServerError("stored username is invalid"))?;
+    Ok(device_cookie(state, &username, &create_device_id()?))
 }
 
 /// The device from a cookie that was signed for this account.
 fn known_device(state: &AppState, request: &HttpRequest, username: &LoginName) -> Option<DeviceId> {
-    let cookie = request.cookie(device_cookie_name(state.config.cookie_secure))?;
+    let cookie = request.cookie_raw(device_cookie_name(state.config.cookie_secure))?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     verify_device_token(
         &state.config.sign_in_keys.device,
@@ -641,7 +658,7 @@ pub(super) async fn confirm_password(
         LoginAdmission::Allowed(attempt) | LoginAdmission::KnownSourceOnly(attempt) => attempt,
         LoginAdmission::Refused => {
             log_refusal(state, address, "too many password checks in a session");
-            return Err(LoadShedError::too_many_requests(
+            return Err(LoadShedError::too_many_attempts(
                 "too many password attempts; wait a minute and try again",
             )
             .into());
@@ -709,7 +726,7 @@ async fn admit_login_attempt(
         }
         LoginAdmission::KnownSourceOnly(_) | LoginAdmission::Refused => {
             log_refusal(state, address, "too many sign-ins");
-            Err(LoadShedError::too_many_requests("login rate limit exceeded").into())
+            Err(LoadShedError::too_many_attempts("login rate limit exceeded").into())
         }
     }
 }
@@ -728,10 +745,10 @@ async fn has_session_from_source(state: &AppState, source_hash: &[u8; 32]) -> Re
     Ok(row.get("known"))
 }
 
-/// The key under which requests without a session share out a budget: one IPv4
-/// address or one IPv6 /64.
+/// The key under which visitors of share links share out their budget: one IPv4
+/// address, or the /48 that is the most one IPv6 customer normally gets.
 pub(super) fn anonymous_client(request: &HttpRequest) -> String {
-    client_network(request).to_string()
+    widest_network(login_client_address(request)).to_string()
 }
 
 pub(crate) fn client_network(request: &HttpRequest) -> IpAddr {
@@ -990,8 +1007,10 @@ fn safe_next_path(value: Option<&str>) -> Option<&str> {
     (is_share_link
         && next.len() <= MAX_RETURN_PATH_BYTES
         && !has_dot_segment
-        && !next
-            .contains(|character: char| character.is_control() || matches!(character, '#' | '\\')))
+        // Share links are plain ASCII, and a header takes nothing else.
+        && !next.contains(|character: char| {
+            !character.is_ascii() || character.is_control() || matches!(character, '#' | '\\')
+        }))
     .then_some(next)
 }
 
@@ -1291,6 +1310,8 @@ mod tests {
             "/s/abc?folder=\u{0}",
             "/s/abc\tdef",
             "/s/abc\u{7f}",
+            "/s/\u{2028}abc",
+            "/s/\u{f6}",
         ] {
             assert_eq!(safe_next_path(Some(path)), None, "{path:?}");
         }
@@ -1596,7 +1617,7 @@ mod tests {
             ("info.nobody", synthetic("info.nobody")),
             ("INFO.nobody", synthetic("info.nobody")),
             ("info.old", synthetic("info.old")),
-            ("info.disabled", synthetic("info.disabled")),
+            ("info.disabled", salt.to_vec()),
             (old_spelling, old_salt.to_vec()),
             ("j\u{f6}rg info", synthetic("j\u{f6}rg info")),
         ] {
@@ -1737,7 +1758,7 @@ mod tests {
             stored("first"),
             stored("vault"),
             stored("before"),
-            made_up(FIRST_SALT_LABEL, "disabled"),
+            stored("disabled"),
             made_up(FIRST_SALT_LABEL, "nobody"),
         ];
         for version in [1, 2] {

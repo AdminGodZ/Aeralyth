@@ -55,6 +55,8 @@ pub struct AppState {
     /// Share links are open to anyone, so their visitors never wait in the two
     /// queues above, which signed-in people need.
     pub link_operation_limiter: QueuedMutationLimiter,
+    pub unproven_links: MutationLimiter,
+    pub proven_links: crate::passwords::UseCounter,
     pub storage_operations: AsyncOperationService,
     // Signing is bounded separately so provider latency cannot starve it.
     pub url_signing: AsyncOperationService,
@@ -148,6 +150,14 @@ impl AsRef<[u8]> for HeldBytes {
 pub struct QueuedMutationLimiter {
     limiter: MutationLimiter,
     admission: MutationLimiter,
+}
+
+/// How long a share link counts as real after it opened something.
+pub const PROVEN_LINK_WINDOW: Duration = Duration::from_secs(600);
+
+pub struct LinkPermit {
+    _permit: QueuedMutationPermit,
+    _unproven: Option<MutationPermit>,
 }
 
 pub struct QueuedMutationPermit {
@@ -288,6 +298,7 @@ pub struct AsyncOperationService {
 pub struct LoadShedError {
     status: StatusCode,
     message: &'static str,
+    retry_after: &'static str,
 }
 
 impl LoadShedError {
@@ -295,6 +306,15 @@ impl LoadShedError {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             message,
+            retry_after: "1",
+        }
+    }
+
+    /// For password attempts, which are counted by the minute.
+    pub fn too_many_attempts(message: &'static str) -> Self {
+        Self {
+            retry_after: "60",
+            ..Self::too_many_requests(message)
         }
     }
 
@@ -302,6 +322,7 @@ impl LoadShedError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message,
+            retry_after: "1",
         }
     }
 }
@@ -321,7 +342,7 @@ impl ResponseError for LoadShedError {
 
     fn error_response(&self) -> HttpResponse {
         HttpResponse::build(self.status)
-            .insert_header((RETRY_AFTER, "1"))
+            .insert_header((RETRY_AFTER, self.retry_after))
             .body(self.message)
     }
 }
@@ -547,12 +568,22 @@ impl QueuedMutationLimiter {
     }
 
     /// The budget for visitors of share links, on top of both classes of
-    /// `partition`. One client gets the workers and the queue that one user has
-    /// for browsing. There are no more workers than that, because each may hold
-    /// a request connection.
+    /// `partition`. All of them get the workers that one user has for browsing
+    /// and no more, because each may hold a request connection. One client gets
+    /// one of those and a quarter of a user's places, so that filling the queue
+    /// takes many networks.
     pub fn for_links(workers: usize, per_user: usize, queue: usize, per_user_queue: usize) -> Self {
         let workers = Self::link_workers(workers, per_user);
-        Self::new(workers, workers, queue, per_user_queue)
+        Self::new(workers, 1, queue, per_user_queue.div_ceil(4))
+    }
+
+    /// The places of a `for_links` budget that requests may take whose link has
+    /// not opened anything yet. The rest is for visitors of real links.
+    pub fn unproven(&self) -> MutationLimiter {
+        MutationLimiter::new(
+            self.admission.global.available_permits().div_ceil(2),
+            self.admission.per_user,
+        )
     }
 
     pub fn link_workers(workers: usize, per_user: usize) -> usize {
@@ -657,22 +688,42 @@ impl AppState {
 
     /// Admits a request that a share link's visitor may send without signing
     /// in. `client` identifies where it came from; the caller chooses the link
-    /// id and the token, so those cannot share out the budget.
+    /// id and the token, so those cannot share out the budget. `access` is what
+    /// opens the link. Until it has, the request competes only with others that
+    /// may be made up as well.
     pub async fn acquire_link_operation(
         &self,
         client: &str,
-    ) -> Result<QueuedMutationPermit, LoadShedError> {
+        access: &[u8],
+    ) -> Result<LinkPermit, LoadShedError> {
+        let unproven = if self.proven_links.is_known(0, access) {
+            None
+        } else {
+            let place = self.unproven_links.try_acquire(client).map_err(|()| {
+                LoadShedError::service_unavailable("too many share links are being opened")
+            })?;
+            Some(place)
+        };
+        let admitted = |permit| LinkPermit {
+            _permit: permit,
+            _unproven: unproven,
+        };
         if let Some(permit) = self.link_operation_limiter.try_acquire_now(client) {
             self.metrics
                 .record_admission_wait("link", Duration::ZERO, true);
-            return Ok(permit);
+            return Ok(admitted(permit));
         }
         self.db.release_request_connection().await;
         let started = Instant::now();
         let result = self.link_operation_limiter.acquire(client).await;
         self.metrics
             .record_admission_wait("link", started.elapsed(), result.is_ok());
-        result
+        result.map(admitted)
+    }
+
+    /// Remembers for a while that `access` opened a share link.
+    pub fn link_opened(&self, access: &[u8]) {
+        self.proven_links.count(0, access);
     }
 }
 
@@ -826,6 +877,8 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
         body_memory: BodyMemory::new(8),
         recursive_operation_limiter,
         interactive_operation_limiter,
+        unproven_links: QueuedMutationLimiter::for_links(2, 1, 8, 4).unproven(),
+        proven_links: crate::passwords::UseCounter::small(PROVEN_LINK_WINDOW),
         link_operation_limiter: QueuedMutationLimiter::for_links(2, 1, 8, 4),
         storage_operations: AsyncOperationService::new(1, 1, 4, 2),
         url_signing: AsyncOperationService::new(1, 1, 4, 2),
@@ -974,6 +1027,14 @@ mod tests {
             actix_web::http::StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+
+        // Password attempts come back by the minute.
+        let response = LoadShedError::too_many_attempts("too many sign-ins").error_response();
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(response.headers().get("retry-after").unwrap(), "60");
     }
 
     #[actix_web::test]
@@ -1244,19 +1305,17 @@ mod tests {
         let (interactive, bulk) = QueuedMutationLimiter::partition(6, 2, 48, 16);
         let links = QueuedMutationLimiter::for_links(6, 2, 48, 16);
 
-        // One visitor may use every link worker, as much as one link had when
-        // it was served from the interactive class.
-        let mut held = Vec::new();
-        while let Some(permit) = links.try_acquire_now("visitor") {
-            held.push(permit);
-        }
-        assert_eq!(held.len(), 2);
+        // One visitor leaves a link worker to the others.
+        let held = links.try_acquire_now("visitor").unwrap();
+        assert!(links.try_acquire_now("visitor").is_none());
+        let other = links.try_acquire_now("other").unwrap();
+        assert!(links.try_acquire_now("third").is_none());
 
         let mut waiting = Vec::new();
         for index in 0..200 {
             let links = links.clone();
             waiting.push(actix_web::rt::spawn(async move {
-                links.acquire(&format!("client-{}", index / 20)).await
+                links.acquire(&format!("client-{}", index / 5)).await
             }));
         }
         while links.admission.global.available_permits() > 0 {
@@ -1285,7 +1344,7 @@ mod tests {
         for task in waiting {
             task.abort();
         }
-        drop(held);
+        drop((held, other));
         while links.admission.global.available_permits() < 48 {
             tokio::task::yield_now().await;
         }
@@ -1293,7 +1352,9 @@ mod tests {
         while let Ok(place) = links.admission.try_acquire("flooder") {
             places.push(place);
         }
-        assert_eq!(places.len(), 16);
+        assert_eq!(places.len(), 4);
+        // Links that never opened anything get half of the places.
+        assert_eq!(links.unproven().global.available_permits(), 22);
         drop(links.try_acquire_now("visitor").expect("room for others"));
     }
 

@@ -38,7 +38,8 @@ const nextConfig: NextConfig = {
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
       },
       {
-        source: "/workers/:asset*",
+        // Not /workers itself, which is a page.
+        source: "/workers/:asset+",
         headers: [
           {
             key: "Cache-Control",

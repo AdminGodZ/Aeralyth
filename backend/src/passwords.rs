@@ -349,23 +349,18 @@ impl LoginRateLimiter {
             self.per_account_source
                 .saturating_mul(ACCOUNT_SOURCE_FANOUT),
         )];
-        if let IpAddr::V6(address) = source.address {
-            for (prefix, factor) in WIDER_IPV6_NETWORKS {
-                let network = Network {
-                    address: ipv6_network(address, prefix).into(),
-                    prefix,
-                };
-                shared.extend([
-                    (
-                        self.key(Budget::Network(network)),
-                        self.per_source.saturating_mul(factor),
-                    ),
-                    (
-                        self.key(Budget::AccountNetwork(account, network)),
-                        self.per_account_source.saturating_mul(factor),
-                    ),
-                ]);
-            }
+        for (address, prefix, factor) in wider_networks(source.address) {
+            let network = Network { address, prefix };
+            shared.extend([
+                (
+                    self.key(Budget::Network(network)),
+                    self.per_source.saturating_mul(factor),
+                ),
+                (
+                    self.key(Budget::AccountNetwork(account, network)),
+                    self.per_account_source.saturating_mul(factor),
+                ),
+            ]);
         }
 
         let mut table = lock_table(&self.table);
@@ -522,6 +517,27 @@ pub(crate) fn rate_limit_address(address: IpAddr) -> IpAddr {
         IpAddr::V6(address) => ipv6_network(address, 64).into(),
         address => address,
     }
+}
+
+/// The wider IPv6 networks an address is in, and how many times the budget of
+/// a single /64 each gets.
+pub(crate) fn wider_networks(address: IpAddr) -> impl Iterator<Item = (IpAddr, u8, u32)> {
+    let address = match address.to_canonical() {
+        IpAddr::V6(address) => Some(address),
+        IpAddr::V4(_) => None,
+    };
+    WIDER_IPV6_NETWORKS
+        .into_iter()
+        .filter_map(move |(prefix, factor)| {
+            Some((ipv6_network(address?, prefix).into(), prefix, factor))
+        })
+}
+
+/// One IPv4 address, or the widest IPv6 network one customer normally gets.
+pub(crate) fn widest_network(address: IpAddr) -> IpAddr {
+    wider_networks(address)
+        .last()
+        .map_or_else(|| address.to_canonical(), |(network, _, _)| network)
 }
 
 fn ipv6_network(address: Ipv6Addr, prefix: u8) -> Ipv6Addr {

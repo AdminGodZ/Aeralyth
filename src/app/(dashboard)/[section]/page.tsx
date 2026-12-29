@@ -12,20 +12,16 @@ import {
   getFilesState,
   getStorageOverviewState,
 } from "@/lib/api";
+import {
+  parameterReader,
+  type SearchParameters,
+} from "@/lib/search-parameters";
 
 type SectionPageProps = {
   params: Promise<{
     section: string;
   }>;
-  searchParams: Promise<{
-    folder?: string;
-    sort?: string;
-    direction?: string;
-    cursor?: string;
-    q?: string;
-    usersCursor?: string;
-    invitationsCursor?: string;
-  }>;
+  searchParams: Promise<SearchParameters>;
 };
 
 export const dynamic = "force-dynamic";
@@ -51,18 +47,17 @@ export default async function SectionPage({
   searchParams,
 }: SectionPageProps) {
   const { section: sectionKey } = await params;
-  const { cursor, direction, folder, invitationsCursor, q, sort, usersCursor } =
-    await searchParams;
+  const parameter = parameterReader(await searchParams);
   const section = getDashboardSection(sectionKey);
 
   if (!section) {
     notFound();
   }
 
-  const requestedFileSort = normalizeFileSort(sort);
+  const requestedFileSort = normalizeFileSort(parameter("sort"));
   const fileSort = requestedFileSort ?? getDefaultFileSort(section.key);
   const fileSortDirection = normalizeFileSortDirection(
-    requestedFileSort ? direction : undefined,
+    requestedFileSort ? parameter("direction") : undefined,
     fileSort,
   );
   // The replay cursor must precede the data snapshot so changes during server
@@ -74,20 +69,20 @@ export default async function SectionPage({
   const adminUsersPromise =
     section.key === "users"
       ? getAdminUsersState({
-          usersCursor: usersCursor?.trim() || undefined,
-          invitationsCursor: invitationsCursor?.trim() || undefined,
-          query: q?.trim() || undefined,
+          usersCursor: parameter("usersCursor") || undefined,
+          invitationsCursor: parameter("invitationsCursor") || undefined,
+          query: parameter("q") || undefined,
         })
       : Promise.resolve(undefined);
   const filesPromise = sectionNeedsFiles(section.key)
     ? getFilesState(
         getFileView(section.key) ?? "files",
         section.key === "files" || section.key === "shared"
-          ? folder?.trim()
+          ? parameter("folder")
           : undefined,
         fileSort,
         fileSortDirection,
-        cursor?.trim() || undefined,
+        parameter("cursor") || undefined,
       )
     : Promise.resolve<FilesState>({ status: "unavailable" });
   const storagePromise =
@@ -137,7 +132,7 @@ export default async function SectionPage({
       currentUser={currentUser}
       csrfToken={csrfToken}
       realtimeCursor={realtimeCursor}
-      adminQuery={section.key === "users" ? q?.trim() : undefined}
+      adminQuery={section.key === "users" ? parameter("q") : undefined}
       adminUsersState={adminUsersState}
       filesState={filesState}
       fileSort={fileSort}

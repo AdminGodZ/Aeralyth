@@ -5,9 +5,9 @@ use std::io::{self, Write as IoWrite};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::db;
 use actix_web::HttpMessage;
@@ -35,7 +35,6 @@ pub struct Metrics {
 
 struct MetricsInner {
     started_at: Instant,
-    request_sequence: AtomicU64,
     success_log_sequence: AtomicU64,
     high_volume_success_log_sequence: AtomicU64,
     success_sample_rate: u64,
@@ -531,6 +530,15 @@ impl LogBudget {
         }
     }
 }
+/// Logs why a database request failed. The answer to the caller does not say.
+pub fn log_database_failure(error: &dyn std::fmt::Display) {
+    static BUDGET: LazyLock<Mutex<LogBudget>> = LazyLock::new(Mutex::default);
+    let Some(suppressed_since_last) = lock_unpoisoned(&BUDGET).admit() else {
+        LOG_STATS.suppressed.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    tracing::error!(%error, suppressed_since_last, "database request failed");
+}
 fn render_log_metrics(output: &mut String) {
     for (name, kind, value) in [
         (
@@ -573,7 +581,6 @@ impl Metrics {
         Self {
             inner: Arc::new(MetricsInner {
                 started_at: Instant::now(),
-                request_sequence: AtomicU64::new(1),
                 success_log_sequence: AtomicU64::new(0),
                 high_volume_success_log_sequence: AtomicU64::new(0),
                 success_sample_rate: config.request_success_sample_rate as u64,
@@ -603,13 +610,12 @@ impl Metrics {
         }
     }
 
+    /// Everyone sees the id of their own requests, so it says nothing about how
+    /// many others there were.
     pub fn next_request_id(&self) -> String {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let sequence = self.inner.request_sequence.fetch_add(1, Ordering::Relaxed);
-        format!("{timestamp:x}-{sequence:x}")
+        let mut id = [0_u8; 16];
+        getrandom::fill(&mut id).expect("the operating system provides random bytes");
+        format!("{:032x}", u128::from_be_bytes(id))
     }
 
     pub fn record_request(&self, observation: &RequestObservation<'_>) {
@@ -1513,6 +1519,16 @@ mod tests {
     use deadpool_postgres::Status as PoolStatus;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
+
+    #[test]
+    fn request_ids_do_not_count_requests() {
+        let metrics = Metrics::new(&Config::from_env().expect("test configuration should load"));
+        let ids = [(); 3].map(|()| metrics.next_request_id());
+        assert!(ids.iter().all(|id| id.len() == 32));
+        // Two random ids share their first half once in 2^64 times.
+        assert_ne!(ids[0][..16], ids[1][..16]);
+        assert_ne!(ids[1][..16], ids[2][..16]);
+    }
 
     #[test]
     fn successful_request_logs_exclude_health_and_downsample_upload_control() {

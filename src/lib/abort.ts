@@ -16,3 +16,25 @@ export function throwIfAborted(
 export function isAbortError(value: unknown): boolean {
   return value instanceof DOMException && value.name === "AbortError";
 }
+
+/** Resolves after a while, or rejects with the signal's reason if that aborts. */
+export function abortableDelay(
+  milliseconds: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReason(signal));
+      return;
+    }
+    const abort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}

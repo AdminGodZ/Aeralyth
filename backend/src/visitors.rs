@@ -14,7 +14,7 @@ use actix_web::middleware::Next;
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Result, web};
 
 use crate::auth::{SessionPrincipal, hash_session_token, request_session_cookie};
-use crate::passwords::UseCounter;
+use crate::passwords::{UseCounter, Uses, wider_networks};
 use crate::state::AppState;
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -25,6 +25,8 @@ const COOKIE_CHECKS: u32 = 600;
 const REQUEST: u8 = 0;
 const COOKIE_CHECK: u8 = 1;
 const SESSION: u8 = 2;
+/// Requests of an IPv6 network wider than a /64, by the length of its prefix.
+const WIDER_REQUEST: u8 = 100;
 
 pub struct VisitorBudget {
     uses: UseCounter,
@@ -40,6 +42,26 @@ impl VisitorBudget {
             requests,
             cookie_checks: COOKIE_CHECKS.min(requests),
         }
+    }
+
+    /// Counts a request toward its address and the wider networks that is in.
+    /// Those have several times its budget, and what an address asks for beyond
+    /// its own does not count there. Returns what was counted, and how long to
+    /// wait if that is too much.
+    fn count(&self, address: IpAddr) -> (Vec<(u8, String, Uses)>, Option<Duration>) {
+        let own = (address, REQUEST, 1);
+        let wider = wider_networks(address)
+            .map(|(network, prefix, factor)| (network, WIDER_REQUEST + prefix, factor));
+        let mut counted = Vec::with_capacity(3);
+        for (network, kind, factor) in std::iter::once(own).chain(wider) {
+            let network = network.to_string();
+            let uses = self.uses.count(kind, network.as_bytes());
+            counted.push((kind, network, uses));
+            if uses.count > self.requests.saturating_mul(factor) {
+                return (counted, Some(uses.window_left));
+            }
+        }
+        (counted, None)
     }
 }
 
@@ -57,17 +79,16 @@ pub async fn limit_visitors<B: MessageBody + 'static>(
         return Ok(next.call(request).await?.map_into_left_body());
     };
     let budget = &state.visitors;
-    let address = address.to_string();
     let session = request_session_cookie(&state, request.request())
         .map(|cookie| hash_session_token(cookie.value()));
 
     // Counted up front, so that requests in parallel cannot pass together.
-    let used = budget.uses.count(REQUEST, address.as_bytes());
-    if used.count > budget.requests
-        && !is_signed_in(&state, request.request(), session.as_ref(), &address).await?
+    let (counted, wait) = budget.count(address);
+    if let Some(wait) = wait
+        && !is_signed_in(&state, request.request(), session.as_ref(), address).await?
     {
         return Ok(request
-            .into_response(too_many_requests(used.window_left))
+            .into_response(too_many_requests(wait))
             .map_into_right_body());
     }
 
@@ -79,9 +100,11 @@ pub async fn limit_visitors<B: MessageBody + 'static>(
             .get::<SessionPrincipal>()
             .is_some()
     {
-        budget
-            .uses
-            .give_back(REQUEST, address.as_bytes(), used.started_at);
+        for (kind, network, uses) in &counted {
+            budget
+                .uses
+                .give_back(*kind, network.as_bytes(), uses.started_at);
+        }
         budget.uses.count(SESSION, &session);
     }
     Ok(response.map_into_left_body())
@@ -107,7 +130,7 @@ async fn is_signed_in(
     state: &AppState,
     request: &HttpRequest,
     session: Option<&[u8; 32]>,
-    address: &str,
+    address: IpAddr,
 ) -> Result<bool> {
     let Some(session) = session else {
         return Ok(false);
@@ -116,6 +139,7 @@ async fn is_signed_in(
     if budget.uses.is_known(SESSION, session) {
         return Ok(true);
     }
+    let address = address.to_string();
     if budget.uses.count(COOKIE_CHECK, address.as_bytes()).count > budget.cookie_checks {
         return Ok(false);
     }

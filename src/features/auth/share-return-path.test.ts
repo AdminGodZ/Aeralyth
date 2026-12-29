@@ -38,6 +38,8 @@ describe("getSafeShareReturnPath", () => {
     "/s/abc?folder=\u0000",
     "/s/abc\tdef",
     "/s/abc\u007f",
+    "/s/\u00e4bc",
+    "/s/abc?folder=\u202e",
     `/s/${"a".repeat(510)}`,
     `/s/${"\u00f6".repeat(300)}`,
   ])("drops %j", (path) => {

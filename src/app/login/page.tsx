@@ -10,6 +10,10 @@ import { OnePasswordLoginForm } from "@/features/auth/one-password-login-form";
 import { getSafeShareReturnPath } from "@/features/auth/share-return-path";
 import { SignInDeparture } from "@/features/auth/sign-in-transition";
 import { getAuthState } from "@/lib/api";
+import {
+  parameterReader,
+  type SearchParameters,
+} from "@/lib/search-parameters";
 import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -20,14 +24,11 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 type LoginPageProps = {
-  // A parameter that is in the address twice arrives as an array.
-  searchParams?: Promise<Record<string, string | string[] | undefined>>;
+  searchParams?: Promise<SearchParameters>;
 };
 
 export default async function LoginPage({ searchParams }: LoginPageProps) {
-  const resolvedSearchParams = await searchParams;
-  const parameter = (name: string) =>
-    [resolvedSearchParams?.[name]].flat().at(0);
+  const parameter = parameterReader(await searchParams);
   const error = parameter("error");
   const nextPath = getSafeShareReturnPath(parameter("next"));
   const authState = await getAuthState();

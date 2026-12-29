@@ -7,6 +7,7 @@ on:
     - cron: "41 4 * * 2"
   workflow_dispatch:
   pull_request:
+    branches: [master]
     paths:
       - package-lock.json
       - backend/Cargo.lock
@@ -45,7 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.0
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
       # RUSTSEC-2026-0594 is about encrypted cookies. Actix Web 4 still asks
       # for the affected version, but builds it without that feature.
       - run: cargo audit --file backend/Cargo.lock --ignore RUSTSEC-2026-0594

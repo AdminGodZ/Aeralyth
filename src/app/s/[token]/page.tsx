@@ -23,6 +23,10 @@ import {
   type SharedLinkData,
   type SharedLinkEntry,
 } from "@/lib/api";
+import {
+  parameterReader,
+  type SearchParameters,
+} from "@/lib/search-parameters";
 import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 
 export const metadata: Metadata = {
@@ -50,20 +54,17 @@ type SharedItemPageProps = {
   params: Promise<{
     token: string;
   }>;
-  searchParams: Promise<{
-    cursor?: string;
-    folder?: string;
-  }>;
+  searchParams: Promise<SearchParameters>;
 };
 
 export default async function SharedItemPage({
   params,
   searchParams,
 }: SharedItemPageProps) {
-  const [{ token }, { cursor, folder: folderId }] = await Promise.all([
-    params,
-    searchParams,
-  ]);
+  const { token } = await params;
+  const parameter = parameterReader(await searchParams);
+  const cursor = parameter("cursor");
+  const folderId = parameter("folder");
   const shareState = await getShareLinkState(token, folderId, cursor);
   const returnPath = getSharePath(token, folderId, cursor);
   const storageOrigin = getConfiguredStorageOrigin();

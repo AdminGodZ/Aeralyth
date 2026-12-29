@@ -153,10 +153,22 @@
 	@api path /api/* /health /health/* /metrics
 	handle @api {
 		route {
+			# What the API does not say about keeping an answer.
+			header ?Cache-Control "private, no-store"
 			# No client compresses what it sends, and unpacking costs far more
 			# than sending does.
 			@encodedBody header Content-Encoding *
 			respond @encodedBody "Compressed requests are not accepted." 415
+			# Another site can open a window here and see from the outside
+			# whether it got a page, a file or nothing, which tells who is
+			# signed in. Only the downloads of a share link are linked to.
+			@openedByAnotherSite {
+				path /api/*
+				not path /api/share-links/access/*
+				header Sec-Fetch-Site cross-site
+				header Sec-Fetch-Mode navigate
+			}
+			respond @openedByAnotherSite "Other sites can only link to pages." 403
 			vars client_address {client_ip}
 			vars @throughCloudflare client_address {http.request.header.CF-Connecting-IP}
 			reverse_proxy 127.0.0.1:{$AERALYTH_API_PORT:8081} {

@@ -393,7 +393,11 @@ describe("download service worker", () => {
       expect((await sw.request(media, { Range: "bytes=0-" }))?.status).toBe(
         404,
       );
-      expect((await sw.request(media))?.status).toBe(416);
+      const refused = await sw.request(media);
+      expect(refused?.status).toBe(416);
+      expect(refused?.headers.get("Cross-Origin-Opener-Policy")).toBe(
+        "same-origin",
+      );
       expect(sw.request(`${player}x`)).toBeNull();
     });
 
@@ -403,6 +407,9 @@ describe("download service worker", () => {
       expect(policy).toContain("default-src 'none'");
       expect(policy).toContain("media-src 'self'");
       expect(policy).not.toContain("script-src");
+      expect(response?.headers.get("Cross-Origin-Opener-Policy")).toBe(
+        "same-origin",
+      );
       expect(await response?.text()).not.toContain("<script");
     });
 

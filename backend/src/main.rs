@@ -12,6 +12,7 @@ mod passwords;
 mod pipeline;
 mod realtime;
 mod routes;
+mod seed_password;
 mod state;
 mod storage;
 #[cfg(test)]
@@ -52,6 +53,13 @@ const REQUIRED_E2EE_READY_QUERY: &str = "
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some(seed_password::COMMAND) {
+        return match seed_password::check(io::stdin().lock()) {
+            Ok(true) => Ok(()),
+            Ok(false) => std::process::exit(1),
+            Err(error) => Err(io::Error::other(error)),
+        };
+    }
     dotenvy::dotenv().ok();
 
     let config = config::Config::from_env()
@@ -183,6 +191,8 @@ async fn main() -> std::io::Result<()> {
         body_memory: BodyMemory::new(config.upload_control_concurrency),
         recursive_operation_limiter,
         interactive_operation_limiter,
+        unproven_links: link_operation_limiter.unproven(),
+        proven_links: passwords::UseCounter::small(state::PROVEN_LINK_WINDOW),
         link_operation_limiter,
         storage_operations: AsyncOperationService::new(
             config.storage_operation_concurrency,

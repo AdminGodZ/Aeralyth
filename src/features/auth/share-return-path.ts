@@ -18,8 +18,8 @@ export function getSafeShareReturnPath(value?: string): string | null {
   if (
     !isShareLink ||
     hasDotSegment ||
-    /[\p{Cc}#\\]/u.test(nextPath) ||
-    new TextEncoder().encode(nextPath).byteLength > MAX_RETURN_PATH_BYTES
+    /[^\x20-\x7e]|[#\\]/u.test(nextPath) ||
+    nextPath.length > MAX_RETURN_PATH_BYTES
   ) {
     return null;
   }

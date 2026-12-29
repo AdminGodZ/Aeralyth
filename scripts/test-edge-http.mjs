@@ -123,6 +123,26 @@ const { status: read } = await send(
   "{}",
 );
 assert.equal(read, proxyOnly ? 502 : 400);
+// Another site can link to a page and to what a share link offers, but cannot
+// open a window on the rest of the API.
+const elsewhere = { ...passed, "sec-fetch-site": "cross-site" };
+for (const [mode, path, expected] of [
+  ["navigate", "/api/vault/account-state", 403],
+  ["navigate", "/api/auth/me", 403],
+  ["navigate", "/api/share-links/access/none", undefined],
+  ["navigate", "/login", undefined],
+  ["cors", "/api/auth/me", undefined],
+]) {
+  const { status, headers } = await get(path, {
+    ...elsewhere,
+    "sec-fetch-mode": mode,
+    "sec-fetch-dest": mode === "navigate" ? "document" : "empty",
+  });
+  if (expected) assert.equal(status, expected, path);
+  else assert.notEqual(status, 403, path);
+  if (!proxyOnly && path.startsWith("/api/"))
+    assert.match(single({ headers }, "cache-control"), /no-store/u, path);
+}
 // Nothing here changes to another protocol, and asking gets an answer.
 for (const path of ["/_next/webpack-hmr", "/login", "/api/health"]) {
   const { status } = await get(path, {
@@ -136,6 +156,11 @@ for (const path of ["/_next/webpack-hmr", "/login", "/api/health"]) {
 }
 
 if (!proxyOnly) {
+  // No page has the name of a file, and none is rendered to say so.
+  const missing = await get("/favicon.ico", passed);
+  assert.equal(missing.status, 404);
+  assert.match(single(missing, "content-type"), /^text\/plain/u);
+  assert.match(single(missing, "content-security-policy"), /default-src/u);
   // A page that is fetched ahead is a page like any other.
   const prefetch = await get("/login", {
     ...passed,
