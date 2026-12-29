@@ -10,8 +10,9 @@ use time::OffsetDateTime;
 
 use crate::auth::{
     AuthUser, ControlForm, LoginName, SessionPrincipal, authenticate_password, current_user,
-    device_cookie_name, hash_session_token, parse_json_body, request_session_cookie, require_csrf,
-    require_header_csrf, require_principal, session_cookie_name,
+    device_cookie_name, hash_session_token, parse_json_body, request_cookie,
+    request_session_cookie, require_csrf, require_header_csrf, require_principal,
+    session_cookie_name,
 };
 use crate::credentials::{NewCredential, PasswordProof};
 use crate::passwords::{
@@ -582,14 +583,9 @@ pub(super) fn first_device_cookie(state: &AppState, username: &str) -> Result<Co
 
 /// The device from a cookie that was signed for this account.
 fn known_device(state: &AppState, request: &HttpRequest, username: &LoginName) -> Option<DeviceId> {
-    let cookie = request.cookie_raw(device_cookie_name(state.config.cookie_secure))?;
+    let token = request_cookie(request, device_cookie_name(state.config.cookie_secure))?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    verify_device_token(
-        &state.config.sign_in_keys.device,
-        username,
-        cookie.value(),
-        now,
-    )
+    verify_device_token(&state.config.sign_in_keys.device, username, token, now)
 }
 
 /// The account behind a session, as far as a check of its password needs it.
@@ -831,8 +827,7 @@ async fn create_session(
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .and_then(device_name);
-    let replaced =
-        request_session_cookie(state, request).map(|cookie| hash_session_token(cookie.value()));
+    let replaced = request_session_cookie(state, request).map(hash_session_token);
     let row = state
         .db
         .query_one_idempotent(
@@ -995,7 +990,7 @@ fn redirect(location: String) -> HttpResponse {
 /// The share link a sign-in started from, as a path on this site that says what
 /// it means: nothing in it is folded away or read differently by a browser.
 fn safe_next_path(value: Option<&str>) -> Option<&str> {
-    let next = value.map(str::trim)?;
+    let next = value.map(str::trim_ascii)?;
     let path = next.split_once('?').map_or(next, |(path, _)| path);
     let is_share_link = path.starts_with("/s/") || path.starts_with("/l/");
     let has_dot_segment = path.split('/').any(|segment| {
@@ -1312,9 +1307,16 @@ mod tests {
             "/s/abc\u{7f}",
             "/s/\u{2028}abc",
             "/s/\u{f6}",
+            // White space to some, and part of the text to others.
+            "\u{85}/s/abc",
+            "\u{a0}/s/abc",
+            "\u{feff}/s/abc",
+            "/s/abc\u{2028}",
+            "\u{b}/s/abc",
         ] {
             assert_eq!(safe_next_path(Some(path)), None, "{path:?}");
         }
+        assert_eq!(safe_next_path(Some(" \t\r\n/s/abc ")), Some("/s/abc"));
         // Dots that are not a segment of their own stay as they are.
         for path in ["/s/a.b..c", "/s/...", "/s/abc?folder=../x"] {
             assert_eq!(safe_next_path(Some(path)), Some(path));

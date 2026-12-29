@@ -25,8 +25,9 @@ const COOKIE_CHECKS: u32 = 600;
 const REQUEST: u8 = 0;
 const COOKIE_CHECK: u8 = 1;
 const SESSION: u8 = 2;
-/// Requests of an IPv6 network wider than a /64, by the length of its prefix.
+/// The same for an IPv6 network wider than a /64, by the length of its prefix.
 const WIDER_REQUEST: u8 = 100;
+const WIDER_COOKIE_CHECK: u8 = 180;
 
 pub struct VisitorBudget {
     uses: UseCounter,
@@ -44,20 +45,40 @@ impl VisitorBudget {
         }
     }
 
-    /// Counts a request toward its address and the wider networks that is in.
+    fn count_request(&self, address: IpAddr) -> (Vec<(u8, String, Uses)>, Option<Duration>) {
+        self.count(address, REQUEST, WIDER_REQUEST, self.requests)
+    }
+
+    fn may_check_cookie(&self, address: IpAddr) -> bool {
+        let (_, wait) = self.count(
+            address,
+            COOKIE_CHECK,
+            WIDER_COOKIE_CHECK,
+            self.cookie_checks,
+        );
+        wait.is_none()
+    }
+
+    /// Counts one use toward an address and the wider networks that is in.
     /// Those have several times its budget, and what an address asks for beyond
     /// its own does not count there. Returns what was counted, and how long to
     /// wait if that is too much.
-    fn count(&self, address: IpAddr) -> (Vec<(u8, String, Uses)>, Option<Duration>) {
-        let own = (address, REQUEST, 1);
+    fn count(
+        &self,
+        address: IpAddr,
+        kind: u8,
+        wider_kind: u8,
+        budget: u32,
+    ) -> (Vec<(u8, String, Uses)>, Option<Duration>) {
+        let own = (address, kind, 1);
         let wider = wider_networks(address)
-            .map(|(network, prefix, factor)| (network, WIDER_REQUEST + prefix, factor));
+            .map(|(network, prefix, factor)| (network, wider_kind + prefix, factor));
         let mut counted = Vec::with_capacity(3);
         for (network, kind, factor) in std::iter::once(own).chain(wider) {
             let network = network.to_string();
             let uses = self.uses.count(kind, network.as_bytes());
             counted.push((kind, network, uses));
-            if uses.count > self.requests.saturating_mul(factor) {
+            if uses.count > budget.saturating_mul(factor) {
                 return (counted, Some(uses.window_left));
             }
         }
@@ -79,11 +100,10 @@ pub async fn limit_visitors<B: MessageBody + 'static>(
         return Ok(next.call(request).await?.map_into_left_body());
     };
     let budget = &state.visitors;
-    let session = request_session_cookie(&state, request.request())
-        .map(|cookie| hash_session_token(cookie.value()));
+    let session = request_session_cookie(&state, request.request()).map(hash_session_token);
 
     // Counted up front, so that requests in parallel cannot pass together.
-    let (counted, wait) = budget.count(address);
+    let (counted, wait) = budget.count_request(address);
     if let Some(wait) = wait
         && !is_signed_in(&state, request.request(), session.as_ref(), address).await?
     {
@@ -139,8 +159,7 @@ async fn is_signed_in(
     if budget.uses.is_known(SESSION, session) {
         return Ok(true);
     }
-    let address = address.to_string();
-    if budget.uses.count(COOKIE_CHECK, address.as_bytes()).count > budget.cookie_checks {
+    if !budget.may_check_cookie(address) {
         return Ok(false);
     }
     // The handler finds the session this loads and does not ask again.
@@ -155,4 +174,30 @@ pub fn too_many_requests(wait: Duration) -> HttpResponse {
     HttpResponse::TooManyRequests()
         .insert_header((RETRY_AFTER, seconds.max(1).to_string()))
         .body("too many requests")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::VisitorBudget;
+
+    #[test]
+    fn wider_networks_limit_cookie_checks_too() {
+        let budget = VisitorBudget::new(10);
+        let checks = |address: String| {
+            let address: IpAddr = address.parse().unwrap();
+            (0..30).filter(|_| budget.may_check_cookie(address)).count()
+        };
+        assert_eq!(checks("203.0.113.1".to_owned()), 10);
+        assert_eq!(checks("203.0.113.2".to_owned()), 10);
+        // Two times the budget for a /56, and four times for a /48.
+        let networks = [0x000, 0x001, 0x002, 0x100, 0x200, 0x300];
+        let allowed = networks.map(|network| checks(format!("2001:db8:0:{network:x}::")));
+        assert_eq!(allowed, [10, 10, 0, 10, 10, 0]);
+        assert_eq!(checks("2001:db8:1::".to_owned()), 10);
+        // They do not count as requests.
+        let address = "2001:db8::".parse().unwrap();
+        assert!(budget.count_request(address).1.is_none());
+    }
 }

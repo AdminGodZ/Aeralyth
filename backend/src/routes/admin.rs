@@ -823,19 +823,13 @@ async fn mutate(
 
     state.db.release_request_connection().await;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let mut outcomes = pipeline_all(&transaction, &statements)
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let changed = outcomes.split_off(2);
     recheck.confirm(&outcomes[1])?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     Ok(changed)
 }
 

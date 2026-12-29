@@ -91,11 +91,8 @@ pub async fn events(
     // pool lease. Never retain a request lease while waiting for that lock.
     state.db.release_request_connection().await;
     let cursor = request_cursor(&request, &query)?;
-    let token_hash = hash_session_token(
-        request_session_cookie(&state, &request)
-            .expect("authenticated cookie")
-            .value(),
-    );
+    let token_hash =
+        hash_session_token(request_session_cookie(&state, &request).expect("authenticated cookie"));
     let subscription = state
         .realtime
         .subscribe(&principal.id, &principal.session_id, token_hash)

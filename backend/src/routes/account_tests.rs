@@ -896,13 +896,21 @@ async fn only_the_name_of_a_cookie_as_it_was_sent_counts() {
     let token = add_session(&state, &user).await;
     // Another site of the same domain can set the first one, in any order.
     let encoded = SESSION_COOKIE.replace('_', "%5F");
-    for cookies in [
-        format!("{encoded}=planted; {SESSION_COOKIE}={token}"),
-        format!("{SESSION_COOKIE}={token}; {encoded}=planted"),
+    for planted in [
+        encoded.clone().into_bytes(),
+        format!("\u{2000}{SESSION_COOKIE}").into_bytes(),
+        format!("{SESSION_COOKIE}\u{a0}").into_bytes(),
+        vec![0xff],
     ] {
-        let request = from(TestRequest::get().uri("/api/auth/me"), HOME)
-            .insert_header(("cookie", cookies.clone()));
-        assert_eq!(send!(app, request).0, 200, "{cookies}");
+        let planted = [planted.as_slice(), b"=planted"].concat();
+        let own = format!("{SESSION_COOKIE}={token}").into_bytes();
+        for cookies in [[&planted, &own], [&own, &planted]] {
+            let cookies = cookies.map(Vec::as_slice).join(b"; ".as_slice());
+            let cookies = actix_web::http::header::HeaderValue::from_bytes(&cookies).unwrap();
+            let request = from(TestRequest::get().uri("/api/auth/me"), HOME)
+                .insert_header(("cookie", cookies.clone()));
+            assert_eq!(send!(app, request).0, 200, "{cookies:?}");
+        }
     }
     let request = from(TestRequest::get().uri("/api/auth/me"), HOME)
         .insert_header(("cookie", format!("{encoded}={token}")));

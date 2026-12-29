@@ -633,17 +633,14 @@ pub async fn create_folder_manifest(
         .and_then(|path| path.first())
         .cloned();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     query_one_cached(
         &transaction,
         "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:legacy-folder-tree:' || $1, 0))",
         &[&actor.owner_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
 
     let mut resolved = HashMap::<String, String>::with_capacity(folder_count);
     for level in levels {
@@ -675,7 +672,7 @@ pub async fn create_folder_manifest(
             &[&actor.owner_id, &paths, &parent_ids, &names],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         if rows.len() != level.len() {
             return Err(error::ErrorInternalServerError(
                 "folder manifest did not resolve every folder",
@@ -705,10 +702,7 @@ pub async fn create_folder_manifest(
         })
         .collect::<Result<Vec<_>>>()?;
     let root_folder_id = first_root_path.and_then(|path| resolved.get(&path).cloned());
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(HttpResponse::Ok().json(FolderManifestResponse {
         parent_ids,
@@ -870,7 +864,7 @@ pub async fn init_upload(
     };
     let transaction = match client.transaction().await {
         Ok(transaction) => transaction,
-        Err(database_error) => return Err(error::ErrorInternalServerError(database_error)),
+        Err(database_error) => return Err(crate::db::http_error(database_error)),
     };
     let replacement_credit = if let Some(replacement_file_id) = replacement_file_id.as_deref() {
         let replacement = if actor.editor_grant.is_some() {
@@ -886,7 +880,7 @@ pub async fn init_upload(
                 &[&replacement_file_id, &actor.owner_id],
             )
             .await
-            .map_err(error::ErrorInternalServerError)?
+            .map_err(crate::db::http_error)?
         } else {
             query_opt_cached(
                 &transaction,
@@ -907,7 +901,7 @@ pub async fn init_upload(
                 ],
             )
             .await
-            .map_err(error::ErrorInternalServerError)?
+            .map_err(crate::db::http_error)?
         }
         .ok_or_else(|| {
             error::ErrorConflict("the replacement file no longer matches the upload path")
@@ -924,7 +918,7 @@ pub async fn init_upload(
             &[&actor.owner_id, &replacement_file_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         if competing.is_some() {
             return Ok(HttpResponse::Conflict()
                 .body("the selected file already has a replacement in progress"));
@@ -984,7 +978,7 @@ pub async fn init_upload(
         .await;
 
     if let Err(database_error) = insert_result {
-        return Err(error::ErrorInternalServerError(database_error));
+        return Err(crate::db::http_error(database_error));
     }
     match transaction.commit().await {
         Ok(()) => drop(client),
@@ -1008,13 +1002,13 @@ pub async fn init_upload(
                     );
                 }
                 Ok(None) => {
-                    return Err(error::ErrorInternalServerError(commit_error));
+                    return Err(crate::db::http_error(commit_error));
                 }
                 Err(reconciliation_error) => {
                     log::error!(
                         "could not reconcile ambiguous upload reservation {upload_id}: {reconciliation_error}"
                     );
-                    return Err(error::ErrorInternalServerError(commit_error));
+                    return Err(crate::db::http_error(commit_error));
                 }
             }
         }
@@ -1945,14 +1939,14 @@ pub async fn folder_archive_manifest(
         .read_only(true)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let Some(access) = query_opt_cached(
         &transaction,
         FOLDER_ARCHIVE_ACCESS_QUERY,
         &[&root_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?
+    .map_err(crate::db::http_error)?
     else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -1969,7 +1963,7 @@ pub async fn folder_archive_manifest(
         },
     )
     .await
-    .map_err(error::ErrorInternalServerError)?
+    .map_err(crate::db::http_error)?
     else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -1998,7 +1992,7 @@ pub async fn folder_archive_manifest(
             &[&ids, &owner_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         for row in rows {
             let id: String = row.get("id");
             let updated_at: time::OffsetDateTime = row.get("updated_at");
@@ -2041,10 +2035,7 @@ pub async fn folder_archive_manifest(
             "folder archive tree changed during preparation",
         ));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     ordered_entries.sort_unstable_by(|left, right| {
         (&left.0, &left.1, &left.2, &left.3).cmp(&(&right.0, &right.1, &right.2, &right.3))
@@ -2699,17 +2690,14 @@ async fn ensure_folder(
 ) -> Result<String> {
     let parent_id = parent_id.map(str::to_owned);
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     query_one_cached(
         &transaction,
         "SELECT pg_advisory_xact_lock(hashtextextended('aeralyth:legacy-folder-tree:' || $1, 0))",
         &[&owner_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let paths = vec![name.to_owned()];
     let parent_ids = vec![parent_id];
     let names = vec![name.to_owned()];
@@ -2722,12 +2710,9 @@ async fn ensure_folder(
         &[&owner_id, &paths, &parent_ids, &names],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let folder_id = row.get("id");
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(folder_id)
 }

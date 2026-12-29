@@ -54,14 +54,29 @@ pub fn device_cookie_name(secure: bool) -> &'static str {
     }
 }
 
-/// The session cookie this deployment issues, when the request carries one.
-pub fn request_session_cookie(
-    state: &AppState,
-    request: &HttpRequest,
-) -> Option<actix_web::cookie::Cookie<'static>> {
-    // Browsers check the `__Host-` prefix on the name as it was sent. A decoded
-    // name would let `%5F%5FHost-` from another site stand in for the cookie.
-    request.cookie_raw(session_cookie_name(state.config.cookie_secure))
+/// The value of the session cookie this deployment issues, when the request
+/// carries one.
+pub fn request_session_cookie<'a>(state: &AppState, request: &'a HttpRequest) -> Option<&'a str> {
+    request_cookie(request, session_cookie_name(state.config.cookie_secure))
+}
+
+/// The first cookie with exactly this name. Browsers check the `__Host-` prefix
+/// on the name as it was sent, and other sites under the same parent domain can
+/// set cookies with any other name. So nothing here decodes a name or trims more
+/// than a browser does, and a cookie nobody can read is no reason to lose the
+/// ones around it.
+pub fn request_cookie<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .get_all(header::COOKIE)
+        .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
+        .find_map(|cookie| {
+            let separator = cookie.iter().position(|byte| *byte == b'=')?;
+            let (sent_name, value) = (&cookie[..separator], &cookie[separator + 1..]);
+            (sent_name.trim_ascii() == name.as_bytes())
+                .then(|| std::str::from_utf8(value.trim_ascii()).ok())
+                .flatten()
+        })
 }
 
 pub async fn parse_json_body<T: DeserializeOwned>(
@@ -323,7 +338,7 @@ impl<'a> SessionRecheck<'a> {
         let cookie = request_session_cookie(state, request)
             .ok_or_else(|| error::ErrorUnauthorized("authentication required"))?;
         Ok(Self {
-            token_hash: hash_session_token(cookie.value()),
+            token_hash: hash_session_token(cookie),
             principal,
         })
     }
@@ -597,7 +612,7 @@ pub async fn current_user(state: &AppState, request: &HttpRequest) -> Result<Opt
             .await
             .map_err(crate::db::http_error)?
     } else {
-        let token_hash = hash_session_token(cookie.value());
+        let token_hash = hash_session_token(cookie);
         state
             .db
             .query_opt_idempotent(
@@ -658,7 +673,7 @@ pub async fn session_principal(
         let Some(cookie) = request_session_cookie(state, request) else {
             return Ok(None);
         };
-        let token_hash = hash_session_token(cookie.value());
+        let token_hash = hash_session_token(cookie);
         let row = state
             .db
             .query_opt_idempotent(SESSION_PRINCIPAL_QUERY, &[&token_hash.as_slice()])
@@ -839,7 +854,7 @@ mod tests {
     use super::{
         ControlForm, LoginName, SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal,
         cached_or_load_principal, constant_time_equal, hash_session_token, parse_json_body,
-        read_control_chunks, read_control_payload, require_principal,
+        read_control_chunks, read_control_payload, request_cookie, require_principal,
     };
     use actix_web::{FromRequest, dev, http::StatusCode, test as actix_test};
     use bytes::{Bytes, BytesMut};
@@ -852,6 +867,50 @@ mod tests {
         assert!(constant_time_equal(b"csrf-token", b"csrf-token"));
         assert!(!constant_time_equal(b"csrf-token", b"csrf-tokem"));
         assert!(!constant_time_equal(b"csrf-token", b"csrf"));
+    }
+
+    #[test]
+    fn a_cookie_counts_only_by_the_name_that_was_sent() {
+        const NAME: &str = "__Host-name";
+        let read = |headers: &[&[u8]]| {
+            let mut request = actix_test::TestRequest::get();
+            for header in headers {
+                let value = actix_web::http::header::HeaderValue::from_bytes(header).unwrap();
+                request = request.append_header((actix_web::http::header::COOKIE, value));
+            }
+            request_cookie(&request.to_http_request(), NAME).map(str::to_owned)
+        };
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[b"__Host-name=own"]).as_deref(), Some("own"));
+        assert_eq!(
+            read(&[b"a=b;\t __Host-name = own ; c"]).as_deref(),
+            Some("own")
+        );
+        assert_eq!(read(&[b"a=b", b"__Host-name=a=b"]).as_deref(), Some("a=b"));
+        assert_eq!(
+            read(&[b"__Host-name=1; __Host-name=2"]).as_deref(),
+            Some("1")
+        );
+        assert_eq!(read(&[b"__host-name=1; x__Host-name=2; __Host-name"]), None);
+        // What another site can set, before or after the cookie itself.
+        for planted in [
+            b"%5F%5FHost-name=planted".as_slice(),
+            "\u{2000}__Host-name=planted".as_bytes(),
+            "\u{a0}__Host-name=planted".as_bytes(),
+            "\u{85}__Host-name=planted".as_bytes(),
+            "__Host-name\u{3000}=planted".as_bytes(),
+            "\u{2028}__Host-name=planted".as_bytes(),
+            b"\xff=planted",
+            b"name=\xff",
+            b"=__Host-name=planted",
+        ] {
+            assert_eq!(read(&[planted]), None, "{planted:?}");
+            let before = [planted, b"; __Host-name=own"].concat();
+            let after = [b"__Host-name=own; ", planted].concat();
+            for header in [before, after] {
+                assert_eq!(read(&[&header]).as_deref(), Some("own"), "{planted:?}");
+            }
+        }
     }
 
     #[test]

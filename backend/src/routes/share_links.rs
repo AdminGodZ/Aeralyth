@@ -19,6 +19,7 @@ use crate::db::query_opt_cached;
 use crate::routes::auth::anonymous_client;
 use crate::routes::local_file_stream::local_file_stream;
 use crate::routes::pagination::{decode_cursor, encode_cursor, row_limit};
+use crate::share_link_check::LinkName;
 use crate::state::AppState;
 use crate::timestamps;
 
@@ -656,22 +657,19 @@ pub async fn rotate(
     require_header_csrf(&state, &request).await?;
     let link_id = path.into_inner();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let current = query_opt_cached(
         &transaction,
         SHARE_TOKEN_VERSION_LOCK_QUERY,
         &[&link_id, &owner.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let Some(current) = current else {
         transaction
             .rollback()
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         return Ok(HttpResponse::NotFound().body("active share link not found"));
     };
     let current_version: i64 = current.get("token_version");
@@ -685,18 +683,15 @@ pub async fn rotate(
         &[&token, &next_version, &link_id, &owner.id, &current_version],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if updated.is_none() {
         transaction
             .rollback()
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         return Ok(HttpResponse::NotFound().body("active share link not found"));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(HttpResponse::Ok()
         .insert_header((CACHE_CONTROL, "private, no-store"))
@@ -748,16 +743,18 @@ pub async fn access(
     let token = path.into_inner();
     validate_token(&token)?;
     let client = anonymous_client(&request);
-    let _link_permit = state
-        .acquire_link_operation(&client, token.as_bytes())
-        .await?;
+    let Some(_link_permit) = state
+        .admit_link_visitor(&client, LinkName::older(&token))
+        .await?
+    else {
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
+    };
     let requested_folder_id = query
         .folder
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let context = get_share_access_context(&state, &token, requested_folder_id).await?;
-    state.link_opened(token.as_bytes());
     authorize_share_recipient(&state, &request, &context.grant).await?;
     if !context.node_authorized {
         return Err(error::ErrorNotFound("shared item not found"));
@@ -808,11 +805,13 @@ pub async fn download(
     let (token, file_id) = path.into_inner();
     validate_token(&token)?;
     let client = anonymous_client(&request);
-    let link_permit = state
-        .acquire_link_operation(&client, token.as_bytes())
-        .await?;
+    let Some(link_permit) = state
+        .admit_link_visitor(&client, LinkName::older(&token))
+        .await?
+    else {
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
+    };
     let context = get_share_download_context(&state, &token, &file_id).await?;
-    state.link_opened(token.as_bytes());
     authorize_share_recipient(&state, &request, &context.grant).await?;
     let Some(file) = context.file.filter(|_| context.node_authorized) else {
         return Ok(HttpResponse::NotFound().finish());
@@ -881,11 +880,13 @@ pub(crate) async fn editor_grant_from_header(
         return Ok(None);
     };
     require_migration_mode(state)?;
-    let _link_permit = state
-        .acquire_link_operation(&anonymous_client(request), token.as_bytes())
-        .await?;
+    let Some(_link_permit) = state
+        .admit_link_visitor(&anonymous_client(request), LinkName::older(token))
+        .await?
+    else {
+        return Err(error::ErrorGone(LINK_UNAVAILABLE));
+    };
     let grant = resolve_grant(state, request, token).await?;
-    state.link_opened(token.as_bytes());
     if grant.permission != "editor" {
         return Err(error::ErrorForbidden("editor permission required"));
     }
@@ -1335,7 +1336,7 @@ mod tests {
         assert!(!access.contains("resolve_grant("));
         assert!(!access.contains("require_shared_node("));
         let admission = access
-            .find("acquire_link_operation")
+            .find("admit_link_visitor")
             .expect("share access admission should be present");
         let recursive_query = access
             .find("get_share_access_context(")
@@ -1359,7 +1360,7 @@ mod tests {
         assert!(!download.contains("require_shared_node("));
         assert!(!download.contains("query_opt("));
         let admission = download
-            .find("acquire_link_operation")
+            .find("admit_link_visitor")
             .expect("share download admission should be present");
         let recursive_query = download
             .find("get_share_download_context(")

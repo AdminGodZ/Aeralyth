@@ -6,6 +6,7 @@
 //! share wrappers that recipients get. It never sees the key.
 use super::*;
 use crate::routes::auth::anonymous_client;
+use crate::share_link_check::LinkName;
 use actix_web::http::header::CACHE_CONTROL;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -740,10 +741,7 @@ pub async fn update_share_link(
     let access_scope = link_access_scope(&body.access_scope)?;
     let expires_at = link_expiry_from_iso(body.expires_at.as_deref(), OffsetDateTime::now_utc())?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let updated = query_opt_cached(
         &transaction,
@@ -751,7 +749,7 @@ pub async fn update_share_link(
         &[&share_id, &user.id, &access_scope, &expires_at],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let Some(updated) = updated else {
         let expired = query_opt_cached(
             &transaction,
@@ -759,7 +757,7 @@ pub async fn update_share_link(
             &[&share_id, &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         return Ok(if expired.is_some() {
             no_store(HttpResponse::Conflict())
                 .body("This link has expired. Create a new link instead.")
@@ -767,10 +765,7 @@ pub async fn update_share_link(
             no_store(HttpResponse::NotFound()).body("share link not found")
         });
     };
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
 
     Ok(no_store(HttpResponse::Ok()).json(ShareLinkSummary {
@@ -793,10 +788,7 @@ pub async fn revoke_share_link(
     require_configured_vault(&user)?;
     let share_id = path.into_inner();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     execute_cached(
         &transaction,
@@ -804,11 +796,8 @@ pub async fn revoke_share_link(
         &[&share_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
 
     Ok(no_store(HttpResponse::NoContent()).finish())
@@ -828,7 +817,10 @@ pub async fn link_root(
         return Ok(link_not_found());
     };
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
+    let link = LinkName::new(&share_id, &access_hash);
+    let Some(_link_permit) = state.admit_link_visitor(&client, link).await? else {
+        return Ok(link_not_found());
+    };
     let no_node: Option<String> = None;
     let rows = load_link_rows(
         &state,
@@ -839,7 +831,6 @@ pub async fn link_root(
     let Some(row) = rows.into_iter().next() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
-    state.link_opened(&access_hash);
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -904,7 +895,10 @@ pub async fn link_children(
     let cursor_id = cursor.map(|cursor| cursor.id);
     let limit = row_limit(LINK_CHILDREN_PAGE_SIZE)?;
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
+    let link = LinkName::new(&share_id, &access_hash);
+    let Some(_link_permit) = state.admit_link_visitor(&client, link).await? else {
+        return Ok(link_not_found());
+    };
     let rows = load_link_rows(
         &state,
         LINK_CHILDREN_QUERY,
@@ -921,7 +915,6 @@ pub async fn link_children(
     let Some(first) = rows.first() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
-    state.link_opened(&access_hash);
     let share = link_share_from_row(first);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -958,7 +951,10 @@ pub async fn link_download_plan(
         return Ok(link_item_not_found());
     }
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
+    let link = LinkName::new(&share_id, &access_hash);
+    let Some(_link_permit) = state.admit_link_visitor(&client, link).await? else {
+        return Ok(link_not_found());
+    };
     let requested_node = Some(node_id);
     let rows = load_link_rows(
         &state,
@@ -969,7 +965,6 @@ pub async fn link_download_plan(
     let Some(row) = rows.into_iter().next() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
-    state.link_opened(&access_hash);
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -1369,6 +1364,8 @@ fn link_pending() -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::future::join_all;
+
     use super::*;
 
     fn at(seconds: i64) -> OffsetDateTime {
@@ -1901,13 +1898,48 @@ mod tests {
         transaction.rollback().await.unwrap();
     }
 
-    /// Asks for a link that does not exist and returns the status.
-    async fn visit(state: &web::Data<AppState>, client: u8, link: usize, route: usize) -> u16 {
+    const VISITOR_TOKEN: [u8; 32] = [7; 32];
+    const EXPIRED_LINK: &str = "shr_link_visitors";
+
+    fn made_up_link(number: usize) -> String {
+        format!("shr_unknown{number:08}")
+    }
+
+    /// Adds a link that `VISITOR_TOKEN` opened until it expired, so that asking
+    /// for it answers 410 and for any other 404.
+    async fn add_expired_link(state: &AppState) {
+        let client = state.db.get().await.unwrap();
+        client
+            .batch_execute(
+                "DELETE FROM users WHERE id = 'usr_link_visitors';
+                 INSERT INTO users (id, username, password_hash, role, status)
+                   VALUES ('usr_link_visitors', 'link_visitors', 'test', 'user', 'active');
+                 INSERT INTO files (id, owner_id, original_name, storage_name, size_bytes,
+                                    entry_type, e2ee_state)
+                   VALUES ('fil_link_visitors', 'usr_link_visitors', 'root', 'visitors/root', 0,
+                           'folder', 'legacy');",
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO vault_shares (id, owner_id, root_node_id, status, revoked_at, kind,
+                                           link_access_hash, link_access_scope, link_expires_at)
+                 VALUES ($1, 'usr_link_visitors', 'fil_link_visitors', 'revoked', now(), 'link',
+                         $2, 'public', now())",
+                &[&EXPIRED_LINK, &sha256(&VISITOR_TOKEN).as_slice()],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Asks for a link and returns the status.
+    async fn visit(state: &web::Data<AppState>, client: u8, share_id: &str, route: usize) -> u16 {
         let request = actix_web::test::TestRequest::get()
             .peer_addr(([203, 0, 113, client], 40_000).into())
-            .insert_header((LINK_ACCESS_HEADER, URL_SAFE_NO_PAD.encode([7_u8; 32])))
+            .insert_header((LINK_ACCESS_HEADER, URL_SAFE_NO_PAD.encode(VISITOR_TOKEN)))
             .to_http_request();
-        let share_id = format!("shr_unknown{link:08}");
+        let share_id = share_id.to_owned();
         let node_id = "fil_unknown".to_owned();
         let state = state.clone();
         let query = || web::Query(LinkChildrenQuery { cursor: None });
@@ -1972,6 +2004,23 @@ mod tests {
             return;
         }
         let state = crate::state::database_test_state(1).await;
+        add_expired_link(&state).await;
+
+        // Links that arrive together get an answer each.
+        let expired_link = || LinkName::new(EXPIRED_LINK, &sha256(&VISITOR_TOKEN));
+        let answers = join_all((0..600).map(|number| {
+            let link = match number % 200 {
+                0 => expired_link(),
+                1 => LinkName::new(EXPIRED_LINK, &sha256(b"another token")),
+                2 => LinkName::older(EXPIRED_LINK),
+                _ => LinkName::new(&made_up_link(number), &sha256(&VISITOR_TOKEN)),
+            };
+            state.share_link_check.exists(link)
+        }))
+        .await;
+        for (number, exists) in answers.into_iter().enumerate() {
+            assert_eq!(exists.unwrap(), number % 200 == 0, "{number}");
+        }
 
         // Links are served while both queues for signed-in users are full.
         let browsing = state.acquire_interactive_operation("user").await.unwrap();
@@ -1989,15 +2038,28 @@ mod tests {
                 .is_none()
         );
         for route in 0..3 {
-            assert_eq!(visit(&state, 1, route, route).await, 404);
+            assert_eq!(visit(&state, 1, &made_up_link(route), route).await, 404);
+            assert_eq!(visit(&state, 1, EXPIRED_LINK, route).await, 410);
         }
         drop((browsing, bulk));
 
-        // One visitor holds the only link worker, and another asks for a new
-        // link every time. The new ids do not get it any further places.
-        let held = state.acquire_link_operation("held", b"held").await.unwrap();
-        let flood =
-            futures_util::future::join_all((0..60).map(|link| visit(&state, 2, link, link)));
+        // One visitor holds the only link worker. Made-up links need none, so
+        // any number of them keeps nobody waiting.
+        let held = state
+            .admit_link_visitor("held", expired_link())
+            .await
+            .unwrap()
+            .unwrap();
+        let made_up = join_all((0..600).map(|number| {
+            let state = &state;
+            async move { visit(state, 2, &made_up_link(number), number).await }
+        }))
+        .await;
+        assert!(made_up.iter().all(|status| *status == 404));
+
+        // Asking for a real one many times takes no more than one visitor's
+        // places.
+        let flood = join_all((0..60).map(|route| visit(&state, 2, EXPIRED_LINK, route)));
         let checks = async {
             for _ in 0..200 {
                 actix_web::rt::task::yield_now().await;
@@ -2021,33 +2083,21 @@ mod tests {
             // A third visitor still finds a place in the queue.
             let other = actix_web::rt::spawn({
                 let state = state.clone();
-                async move { visit(&state, 3, 0, 0).await }
+                async move { visit(&state, 3, EXPIRED_LINK, 0).await }
             });
             for _ in 0..200 {
                 actix_web::rt::task::yield_now().await;
             }
             drop(held);
-            assert_eq!(other.await.unwrap(), 404);
+            assert_eq!(other.await.unwrap(), 410);
         };
         let (answers, ()) = futures_util::future::join(flood, checks).await;
-        assert_eq!(answers.iter().filter(|status| **status == 404).count(), 1);
+        assert_eq!(answers.iter().filter(|status| **status == 410).count(), 1);
         assert_eq!(answers.iter().filter(|status| **status == 503).count(), 59);
-
-        // Made-up links from many networks at once leave the visitors of a link
-        // that has opened something their places.
-        state.link_opened(b"real");
-        let mut made_up = Vec::new();
-        for client in 0..4 {
-            made_up.push(
-                state
-                    .unproven_links
-                    .try_acquire(&client.to_string())
-                    .unwrap(),
-            );
-        }
-        let refused = state.acquire_link_operation("late", b"made up").await;
-        assert!(refused.is_err());
-        let admitted = state.acquire_link_operation("late", b"real").await;
-        assert!(admitted.is_ok());
+        state
+            .db
+            .execute("DELETE FROM users WHERE id = 'usr_link_visitors'", &[])
+            .await
+            .unwrap();
     }
 }

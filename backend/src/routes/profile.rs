@@ -404,10 +404,7 @@ pub async fn change_password(
         .await
         .map_err(map_password_error)?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let [changed, _] = pipeline(
         &transaction,
         [
@@ -419,14 +416,11 @@ pub async fn change_password(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if changed.affected != 1 {
         return Ok(HttpResponse::Conflict().body("password changed concurrently; try again"));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(signed_out(HttpResponse::NoContent(), state.config.cookie_secure).finish())
 }

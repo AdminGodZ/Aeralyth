@@ -40,6 +40,12 @@ describe("getSafeShareReturnPath", () => {
     "/s/abc\u007f",
     "/s/\u00e4bc",
     "/s/abc?folder=\u202e",
+    // White space to some, and part of the text to others.
+    "\u0085/s/abc",
+    "\u00a0/s/abc",
+    "\ufeff/s/abc",
+    "/s/abc\u2028",
+    "\u000b/s/abc",
     `/s/${"a".repeat(510)}`,
     `/s/${"\u00f6".repeat(300)}`,
   ])("drops %j", (path) => {
