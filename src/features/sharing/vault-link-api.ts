@@ -1,3 +1,4 @@
+import { recoveryDelay, retryAfterDelay } from "@/features/realtime/connection";
 import type {
   VaultDownloadPlan,
   VaultEntryType,
@@ -5,6 +6,12 @@ import type {
   VaultMetadataPlan,
 } from "@/features/vault/protocol";
 import { SHARE_LINK_ACCESS_HEADER } from "@/features/vault/share-link-key";
+import { abortableDelay } from "@/lib/abort";
+
+// Everyone who opens a share link takes one of a few places, and a crowd at one
+// link must not turn away the visitors of another for good.
+const LINK_ATTEMPTS = 5;
+const LONGEST_RETRY_AFTER_MS = 5_000;
 
 /** A node as served to a share-link viewer: the share's wrappers only. */
 export type VaultLinkPlan = VaultMetadataPlan & {
@@ -91,6 +98,7 @@ async function linkRequest<T>(
   accessToken: string,
   signal?: AbortSignal,
   early?: Promise<Response | null>,
+  attempt = 1,
 ): Promise<T> {
   let response: Response;
   try {
@@ -109,6 +117,16 @@ async function linkRequest<T>(
       0,
       "unavailable",
     );
+  }
+  const retryAfter = retryAfterDelay(response.headers.get("Retry-After"));
+  if (
+    [429, 503].includes(response.status) &&
+    attempt < LINK_ATTEMPTS &&
+    retryAfter <= LONGEST_RETRY_AFTER_MS
+  ) {
+    await response.body?.cancel();
+    await abortableDelay(retryAfter + recoveryDelay(attempt), signal);
+    return linkRequest(url, accessToken, signal, undefined, attempt + 1);
   }
   if (!response.ok) {
     const message = (await response.text().catch(() => "")).trim();

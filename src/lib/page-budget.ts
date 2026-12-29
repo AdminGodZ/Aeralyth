@@ -19,22 +19,32 @@ export class PageBudget {
     private readonly maximumAddresses = 20_000,
   ) {}
 
-  /** Seconds to wait before the next page, or 0 if this one may be rendered. */
-  take(address: string, now = performance.now()): number {
+  /**
+   * Seconds to wait before the next page, or 0 if this one may be rendered.
+   * Each of `networks` contains the one before it and has twice its budget.
+   */
+  take(networks: readonly string[], now = performance.now()): number {
     const { burst, perSecond } = this.limits;
-    const known = this.buckets.get(address);
-    const pages = known
-      ? Math.min(burst, known.pages + ((now - known.at) / 1000) * perSecond)
-      : burst;
-    const allowed = pages >= 1;
-    // Deleting first keeps the map in order of use, longest unused in front.
-    this.buckets.delete(address);
-    this.buckets.set(address, { pages: allowed ? pages - 1 : pages, at: now });
-    if (this.buckets.size > this.maximumAddresses) {
-      const [oldest] = this.buckets.keys();
-      if (oldest !== undefined) this.buckets.delete(oldest);
+    const budgets = networks.map((network, index) => {
+      const known = this.buckets.get(network);
+      const size = burst * 2 ** index;
+      const rate = perSecond * 2 ** index;
+      const pages = known
+        ? Math.min(size, known.pages + ((now - known.at) / 1000) * rate)
+        : size;
+      return { network, pages, wait: pages < 1 ? (1 - pages) / rate : 0 };
+    });
+    const wait = Math.max(...budgets.map((budget) => budget.wait));
+    for (const { network, pages } of budgets) {
+      // Deleting first keeps the map in order of use, longest unused in front.
+      this.buckets.delete(network);
+      this.buckets.set(network, { pages: wait ? pages : pages - 1, at: now });
     }
-    return allowed ? 0 : Math.max(1, Math.ceil((1 - pages) / perSecond));
+    for (const oldest of this.buckets.keys()) {
+      if (this.buckets.size <= this.maximumAddresses) break;
+      this.buckets.delete(oldest);
+    }
+    return Math.ceil(wait);
   }
 
   get size() {
@@ -43,13 +53,14 @@ export class PageBudget {
 }
 
 /**
- * The part of an address that belongs to one visitor: an IPv4 address, or the
- * /64 an IPv6 customer normally holds. The API counts sign-ins the same way.
+ * What an address counts toward: an IPv4 address only itself, an IPv6 address
+ * the /64, /56 and /48 it is in, because one customer may hold any of these.
+ * The API counts its visitors the same way.
  */
-export function visitorNetwork(address: string): string {
+export function visitorNetworks(address: string): string[] {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/iu.exec(address);
-  if (mapped) return mapped[1];
-  if (!address.includes(":")) return address;
+  if (mapped) return [mapped[1]];
+  if (!address.includes(":")) return [address];
   const [head, tail] = address.toLowerCase().split("::");
   const groups = head ? head.split(":") : [];
   if (tail !== undefined) {
@@ -57,8 +68,15 @@ export function visitorNetwork(address: string): string {
     while (groups.length + last.length < 8) groups.push("0");
     groups.push(...last);
   }
-  return groups
-    .slice(0, 4)
-    .map((group) => group.replace(/^0+(?=.)/u, ""))
-    .join(":");
+  const [first, second, third, subnet] = groups.map((group) =>
+    Number.parseInt(group, 16),
+  );
+  return [
+    [first, second, third, subnet],
+    [first, second, third, subnet & 0xff00],
+    [first, second, third],
+  ].map(
+    (network, index) =>
+      `${network.map((group) => group.toString(16)).join(":")}::/${64 - 8 * index}`,
+  );
 }

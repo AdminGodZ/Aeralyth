@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 
 import { type NextRequest, NextResponse } from "next/server";
 
-import { PageBudget, visitorNetwork } from "@/lib/page-budget";
+import { PageBudget, visitorNetworks } from "@/lib/page-budget";
 import { getConfiguredStorageOrigin } from "@/lib/storage-origin";
 
 // How many pages one address may have rendered, prefetched ones included. A
@@ -21,14 +21,53 @@ export const WORKER_SECURITY_POLICY =
 
 /** Seconds this visitor has to wait for another page, or 0. */
 function pageDelay(request: NextRequest): number {
-  // Caddy sets this to exactly the address it resolved. Without an ingress in
-  // front, Next adds the address of the connection itself.
+  // Caddy sets this to exactly the address it resolved. Without it, nobody
+  // knows whose request this is, and no budget applies.
   const address = request.headers.get("x-forwarded-for")?.split(",").at(-1);
   if (!address || process.env.NODE_ENV === "development") return 0;
   const budget = sessionCookies.some((name) => request.cookies.has(name))
     ? sessionPages
     : visitorPages;
-  return budget.take(visitorNetwork(address.trim()));
+  return budget.take(visitorNetworks(address.trim()));
+}
+
+/** Why a request gets no page, if there is a reason. */
+function refusal(request: NextRequest): NextResponse | null {
+  const refuse = (
+    status: number,
+    text: string,
+    headers?: Record<string, string>,
+  ) =>
+    new NextResponse(text, {
+      status,
+      headers: {
+        "Cache-Control": "no-store",
+        "Content-Type": "text/plain; charset=utf-8",
+        ...headers,
+      },
+    });
+  // Browsers and scanners ask for files that sites tend to have, such as
+  // /favicon.ico. No page has a name like that, so none is rendered to say so.
+  if (/^\/(?:[^/]+\.[^/]*|_next\/.*)$/u.test(request.nextUrl.pathname)) {
+    return refuse(404, "This file does not exist.");
+  }
+  // Another site can link to a page but has no use for one in a picture or a
+  // script. Those would only use up the budget of whoever looks at that site.
+  const { headers } = request;
+  if (
+    headers.get("sec-fetch-site") === "cross-site" &&
+    headers.get("sec-fetch-dest") !== "document"
+  ) {
+    return refuse(403, "Other sites can only link to this page.");
+  }
+  const delay = pageDelay(request);
+  return delay
+    ? refuse(
+        429,
+        "Too many pages were requested from your network. Try again in a moment.",
+        { "Retry-After": String(delay) },
+      )
+    : null;
 }
 
 export function proxy(request: NextRequest) {
@@ -39,7 +78,6 @@ export function proxy(request: NextRequest) {
     response.headers.set("X-Content-Type-Options", "nosniff");
     return response;
   }
-  const delay = pageDelay(request);
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
   const isDevelopment = process.env.NODE_ENV === "development";
   const storageOrigin = getConfiguredStorageOrigin();
@@ -80,19 +118,9 @@ export function proxy(request: NextRequest) {
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", contentSecurityPolicy);
 
-  const response = delay
-    ? new NextResponse(
-        "Too many pages were requested from your network. Try again in a moment.",
-        {
-          status: 429,
-          headers: {
-            "Cache-Control": "no-store",
-            "Content-Type": "text/plain; charset=utf-8",
-            "Retry-After": String(delay),
-          },
-        },
-      )
-    : NextResponse.next({ request: { headers: requestHeaders } });
+  const response =
+    refusal(request) ??
+    NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", contentSecurityPolicy);
   response.headers.set("Referrer-Policy", "no-referrer");
   response.headers.set("X-Content-Type-Options", "nosniff");
@@ -112,9 +140,10 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     // Skip only what is not a page: the API, build output and the public
-    // images. Excluding by file suffix would also skip pages such as
-    // /s/x.png, and excluding prefetches would skip any page asked for with
-    // such a header; both would then render without any of these headers.
-    "/((?!api/|_next/static|_next/image|favicon\\.ico$|aeralyth_logo_(?:light|dark)\\.svg$).*)",
+    // images. Next answers whatever else is skipped with a page, and that one
+    // would have none of these headers. So this names no files that do not
+    // exist, no suffixes (/s/x.png is a page) and no request headers, and
+    // every folder ends with its slash.
+    "/((?!api/|_next/static/|aeralyth_logo_(?:light|dark)\\.svg$).*)",
   ],
 };

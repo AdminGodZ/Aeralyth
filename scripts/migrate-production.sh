@@ -75,6 +75,15 @@ echo "Running production data preflight"
 psql -X -v ON_ERROR_STOP=1 \
   -f "${project_root}/database/production/preflight.sql"
 
+# A browser that signed in to a seed account left only a hash of what it derives
+# from the password, which takes the API's own code to compare.
+api_binary="${project_root}/bin/aeralyth-api"
+if [[ -x "${api_binary}" ]]; then
+  psql -X -q -At -F $'\t' -v ON_ERROR_STOP=1 \
+    -f "${project_root}/database/production/moved_seed_accounts.sql" |
+    "${api_binary}" check-seed-passwords
+fi
+
 # The API works with rows and never changes the schema, so it gets a role that
 # can do no more. Where that is not possible it keeps using DATABASE_URL.
 if [[ -z "${api_role:-}" ]]; then

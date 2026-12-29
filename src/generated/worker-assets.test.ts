@@ -55,7 +55,7 @@ describe("worker asset fingerprints", () => {
       "utf8",
     );
 
-    expect(config).toContain('source: "/workers/:asset*"');
+    expect(config).toContain('source: "/workers/:asset+"');
     expect(config).toContain('value: "public, max-age=31536000, immutable"');
     expect(buildScript).toMatch(
       /const fileName = `\$\{workerName\}\.\$\{fingerprint\}\.worker\.js`;/u,

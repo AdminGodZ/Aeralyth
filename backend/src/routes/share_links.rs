@@ -748,13 +748,16 @@ pub async fn access(
     let token = path.into_inner();
     validate_token(&token)?;
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client).await?;
+    let _link_permit = state
+        .acquire_link_operation(&client, token.as_bytes())
+        .await?;
     let requested_folder_id = query
         .folder
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let context = get_share_access_context(&state, &token, requested_folder_id).await?;
+    state.link_opened(token.as_bytes());
     authorize_share_recipient(&state, &request, &context.grant).await?;
     if !context.node_authorized {
         return Err(error::ErrorNotFound("shared item not found"));
@@ -805,8 +808,11 @@ pub async fn download(
     let (token, file_id) = path.into_inner();
     validate_token(&token)?;
     let client = anonymous_client(&request);
-    let link_permit = state.acquire_link_operation(&client).await?;
+    let link_permit = state
+        .acquire_link_operation(&client, token.as_bytes())
+        .await?;
     let context = get_share_download_context(&state, &token, &file_id).await?;
+    state.link_opened(token.as_bytes());
     authorize_share_recipient(&state, &request, &context.grant).await?;
     let Some(file) = context.file.filter(|_| context.node_authorized) else {
         return Ok(HttpResponse::NotFound().finish());
@@ -876,9 +882,10 @@ pub(crate) async fn editor_grant_from_header(
     };
     require_migration_mode(state)?;
     let _link_permit = state
-        .acquire_link_operation(&anonymous_client(request))
+        .acquire_link_operation(&anonymous_client(request), token.as_bytes())
         .await?;
     let grant = resolve_grant(state, request, token).await?;
+    state.link_opened(token.as_bytes());
     if grant.permission != "editor" {
         return Err(error::ErrorForbidden("editor permission required"));
     }

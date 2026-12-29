@@ -828,7 +828,7 @@ pub async fn link_root(
         return Ok(link_not_found());
     };
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client).await?;
+    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
     let no_node: Option<String> = None;
     let rows = load_link_rows(
         &state,
@@ -839,6 +839,7 @@ pub async fn link_root(
     let Some(row) = rows.into_iter().next() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
+    state.link_opened(&access_hash);
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -894,6 +895,7 @@ pub async fn link_children(
         cursor.scope != LINK_CHILDREN_CURSOR_SCOPE
             || cursor.share_id != share_id
             || cursor.folder_id != folder_id
+            || validate_node_id(&cursor.id).is_err()
     }) {
         return Err(error::ErrorBadRequest(
             "pagination cursor does not match shared folder",
@@ -902,7 +904,7 @@ pub async fn link_children(
     let cursor_id = cursor.map(|cursor| cursor.id);
     let limit = row_limit(LINK_CHILDREN_PAGE_SIZE)?;
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client).await?;
+    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
     let rows = load_link_rows(
         &state,
         LINK_CHILDREN_QUERY,
@@ -919,6 +921,7 @@ pub async fn link_children(
     let Some(first) = rows.first() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
+    state.link_opened(&access_hash);
     let share = link_share_from_row(first);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -955,7 +958,7 @@ pub async fn link_download_plan(
         return Ok(link_item_not_found());
     }
     let client = anonymous_client(&request);
-    let _link_permit = state.acquire_link_operation(&client).await?;
+    let _link_permit = state.acquire_link_operation(&client, &access_hash).await?;
     let requested_node = Some(node_id);
     let rows = load_link_rows(
         &state,
@@ -966,6 +969,7 @@ pub async fn link_download_plan(
     let Some(row) = rows.into_iter().next() else {
         return ended_link(&state, &share_id, &access_hash).await;
     };
+    state.link_opened(&access_hash);
     let share = link_share_from_row(&row);
     if let Some(denied) = deny_link_access(&state, &request, &share).await? {
         return Ok(denied);
@@ -1923,6 +1927,46 @@ mod tests {
 
     #[actix_web::test]
     #[ignore = "requires an initialized PostgreSQL test database"]
+    async fn a_made_up_cursor_does_not_reach_the_database() {
+        if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let state = crate::state::database_test_state(1).await;
+        for (id, expected) in [
+            ("fil_known", 404),
+            ("fil_kno\0n", 400),
+            ("", 400),
+            ("fil_a'b--", 400),
+        ] {
+            let cursor = encode_cursor(&LinkChildrenCursor {
+                scope: LINK_CHILDREN_CURSOR_SCOPE.to_owned(),
+                share_id: "shr_unknown0000".to_owned(),
+                folder_id: "fil_unknown".to_owned(),
+                id: id.to_owned(),
+            })
+            .unwrap();
+            let request = actix_web::test::TestRequest::get()
+                .insert_header((LINK_ACCESS_HEADER, URL_SAFE_NO_PAD.encode([7_u8; 32])))
+                .to_http_request();
+            let answer = link_children(
+                state.clone(),
+                request,
+                ("shr_unknown0000".to_owned(), "fil_unknown".to_owned()).into(),
+                web::Query(LinkChildrenQuery {
+                    cursor: Some(cursor),
+                }),
+            )
+            .await;
+            let status = match answer {
+                Ok(response) => response.status(),
+                Err(error) => error.as_response_error().status_code(),
+            };
+            assert_eq!(status.as_u16(), expected, "{id:?}");
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires an initialized PostgreSQL test database"]
     async fn link_visitors_and_signed_in_users_never_wait_for_each_other() {
         if std::env::var("AERALYTH_DATABASE_INTEGRATION_TESTS").as_deref() != Ok("1") {
             return;
@@ -1951,7 +1995,7 @@ mod tests {
 
         // One visitor holds the only link worker, and another asks for a new
         // link every time. The new ids do not get it any further places.
-        let held = state.acquire_link_operation("held").await.unwrap();
+        let held = state.acquire_link_operation("held", b"held").await.unwrap();
         let flood =
             futures_util::future::join_all((0..60).map(|link| visit(&state, 2, link, link)));
         let checks = async {
@@ -1986,7 +2030,24 @@ mod tests {
             assert_eq!(other.await.unwrap(), 404);
         };
         let (answers, ()) = futures_util::future::join(flood, checks).await;
-        assert_eq!(answers.iter().filter(|status| **status == 404).count(), 4);
-        assert_eq!(answers.iter().filter(|status| **status == 503).count(), 56);
+        assert_eq!(answers.iter().filter(|status| **status == 404).count(), 1);
+        assert_eq!(answers.iter().filter(|status| **status == 503).count(), 59);
+
+        // Made-up links from many networks at once leave the visitors of a link
+        // that has opened something their places.
+        state.link_opened(b"real");
+        let mut made_up = Vec::new();
+        for client in 0..4 {
+            made_up.push(
+                state
+                    .unproven_links
+                    .try_acquire(&client.to_string())
+                    .unwrap(),
+            );
+        }
+        let refused = state.acquire_link_operation("late", b"made up").await;
+        assert!(refused.is_err());
+        let admitted = state.acquire_link_operation("late", b"real").await;
+        assert!(admitted.is_ok());
     }
 }

@@ -369,7 +369,9 @@ describe("Railway production deployment", () => {
     const [api, pages] = caddyfile.split("\t\troute {").slice(1);
     // Inside a route, directives run in the order they are written.
     for (const [route, refusal] of [
+      [api, 'header ?Cache-Control "private, no-store"'],
       [api, "respond @encodedBody"],
+      [api, "respond @openedByAnotherSite"],
       [pages, "respond @notReading"],
       [pages, "request_header -Upgrade"],
     ]) {

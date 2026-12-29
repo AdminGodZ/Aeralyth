@@ -5,6 +5,8 @@ on:
     branches:
       - master
   pull_request:
+    branches:
+      - master
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
@@ -382,23 +384,33 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify image-bundled migrations and production preflight
         run: |
-          if docker run --rm --network aeralyth_default \
-            -e DATABASE_URL=postgres://aeralyth:aeralyth@postgres:5432/aeralyth \
-            -e AERALYTH_ENV=production \
-            aeralyth-ci:latest /app/scripts/migrate-production.sh \
-            > image-preflight.log 2>&1
-          then
-            echo "image preflight accepted the seeded password" >&2
-            exit 1
-          fi
-          grep --fixed-strings \
-            "production refuses to start while an account uses the local seed password" \
-            image-preflight.log
-          docker compose exec -T postgres psql \
-            -v ON_ERROR_STOP=1 \
-            -U aeralyth \
-            -d aeralyth \
-            -c "UPDATE users SET password_hash = crypt('production-ci-password', gen_salt('bf')) WHERE id = 'usr_aeralyth';"
+          refuses_the_seed_password() {
+            if docker run --rm --network aeralyth_default \
+              -e DATABASE_URL=postgres://aeralyth:aeralyth@postgres:5432/aeralyth \
+              -e AERALYTH_ENV=production \
+              aeralyth-ci:latest /app/scripts/migrate-production.sh \
+              > image-preflight.log 2>&1
+            then
+              echo "image preflight accepted the seeded password" >&2
+              exit 1
+            fi
+            grep --fixed-strings \
+              "production refuses to start while an account uses the local seed password" \
+              image-preflight.log
+          }
+          update_seed_account() {
+            docker compose exec -T postgres psql \
+              -v ON_ERROR_STOP=1 \
+              -U aeralyth \
+              -d aeralyth \
+              -c "UPDATE users SET $1 WHERE id = 'usr_aeralyth';"
+          }
+          refuses_the_seed_password
+          # The same password after a browser signed in with it: what is stored
+          # then is a hash of what the browser derived from it with this salt.
+          update_seed_account "auth_version = 2, password_salt = decode(repeat('07', 16), 'hex'), password_hash = crypt('3R2elu8imeywkdu0j8aO9cnW4pqUmtn0Qnz_iypQBXQ', gen_salt('bf'))"
+          refuses_the_seed_password
+          update_seed_account "auth_version = 0, password_salt = NULL, password_hash = crypt('production-ci-password', gen_salt('bf'))"
           docker run --rm --network aeralyth_default \
             -e DATABASE_URL=postgres://aeralyth:aeralyth@postgres:5432/aeralyth \
             -e AERALYTH_ENV=Production \

@@ -1,3 +1,4 @@
+use actix_web::http::header;
 use actix_web::{FromRequest, HttpMessage, HttpRequest, Result, dev, error, web};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -58,7 +59,9 @@ pub fn request_session_cookie(
     state: &AppState,
     request: &HttpRequest,
 ) -> Option<actix_web::cookie::Cookie<'static>> {
-    request.cookie(session_cookie_name(state.config.cookie_secure))
+    // Browsers check the `__Host-` prefix on the name as it was sent. A decoded
+    // name would let `%5F%5FHost-` from another site stand in for the cookie.
+    request.cookie_raw(session_cookie_name(state.config.cookie_secure))
 }
 
 pub async fn parse_json_body<T: DeserializeOwned>(
@@ -70,7 +73,7 @@ pub async fn parse_json_body<T: DeserializeOwned>(
     // one for admission.
     let waited_before = !crate::db::holds_request_connection().await;
     let (bytes, waited) = read_control_payload(request, payload.into_inner(), limit).await?;
-    let decoded = decode_json_bytes(request, bytes, limit).await?;
+    let decoded = decode_json_bytes(request, bytes).await?;
     // Without a wait since the session was read, that answer is as fresh as the
     // one a request without a body goes by.
     if (waited_before || waited)
@@ -90,19 +93,44 @@ pub(crate) async fn decode_json_body<T: DeserializeOwned>(
     limit: usize,
 ) -> Result<T> {
     let bytes = read_control_body(request, payload, limit).await?;
-    decode_json_bytes(request, bytes, limit).await
+    decode_json_bytes(request, bytes).await
 }
 
-async fn decode_json_bytes<T: DeserializeOwned>(
-    request: &HttpRequest,
-    bytes: Bytes,
-    limit: usize,
-) -> Result<T> {
-    let mut payload = dev::Payload::from(bytes);
-    web::JsonBody::<T>::new(request, &mut payload, None, true)
-        .limit(limit)
-        .await
-        .map_err(Into::into)
+/// Reads JSON from a body that arrived completely. The extractor of Actix is
+/// not used, because it unpacks compressed bodies: a few kilobytes then cost
+/// megabytes before any limit applies.
+async fn decode_json_bytes<T: DeserializeOwned>(request: &HttpRequest, bytes: Bytes) -> Result<T> {
+    refuse_compressed_body(request)?;
+    require_json(request)?;
+    serde_json::from_slice(&bytes).map_err(|_| error::ErrorBadRequest("malformed request"))
+}
+
+/// No client compresses what it sends.
+fn refuse_compressed_body(request: &HttpRequest) -> Result<()> {
+    let plain = request
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if !plain {
+        return Err(error::ErrorUnsupportedMediaType(
+            "compressed requests are not accepted",
+        ));
+    }
+    Ok(())
+}
+
+/// Accepts what the JSON extractor of Actix does, +json types included.
+pub fn require_json(request: &HttpRequest) -> Result<()> {
+    let accepted = request.mime_type().ok().flatten().is_some_and(|mime| {
+        mime.subtype().as_str() == "json"
+            || mime
+                .suffix()
+                .is_some_and(|suffix| suffix.as_str() == "json")
+    });
+    if !accepted {
+        return Err(error::JsonPayloadError::ContentType.into());
+    }
+    Ok(())
 }
 
 /// Percent-encoding makes a form up to three times as long as its fields.
@@ -127,6 +155,7 @@ impl<T: DeserializeOwned + 'static> FromRequest for ControlForm<T> {
         let request = request.clone();
         let payload = payload.take();
         Box::pin(async move {
+            refuse_compressed_body(&request)?;
             let bytes = read_control_body(&request, payload, CONTROL_FORM_LIMIT).await?;
             let form = web::Form::<T>::from_request(&request, &mut dev::Payload::from(bytes));
             Ok(Self(form.await?.into_inner()))
@@ -808,11 +837,11 @@ pub(crate) fn auth_user_from_row(row: tokio_postgres::Row, e2ee_mode: &str) -> A
 #[cfg(test)]
 mod tests {
     use super::{
-        LoginName, SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal,
+        ControlForm, LoginName, SESSION_COOKIE, SESSION_PRINCIPAL_QUERY, SessionPrincipal,
         cached_or_load_principal, constant_time_equal, hash_session_token, parse_json_body,
         read_control_chunks, read_control_payload, require_principal,
     };
-    use actix_web::{dev, http::StatusCode, test as actix_test};
+    use actix_web::{FromRequest, dev, http::StatusCode, test as actix_test};
     use bytes::{Bytes, BytesMut};
     use serde::Deserialize;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1051,6 +1080,52 @@ mod tests {
             error.as_response_error().status_code(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[actix_web::test]
+    async fn bodies_are_never_unpacked_and_errors_do_not_name_fields() {
+        let json = ("content-type", "application/json");
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        for encoding in ["gzip", "br", "zstd", "deflate", "identity, gzip"] {
+            for (content_type, body) in [(json, r#"{"value":"ok"}"#), (form, "value=ok")] {
+                let (request, payload) = actix_test::TestRequest::post()
+                    .insert_header(content_type)
+                    .insert_header(("content-encoding", encoding))
+                    .set_payload(body)
+                    .to_http_parts();
+                let failure = if content_type == json {
+                    let payload = body_of(&request, payload).await;
+                    parse_json_body::<JsonProbe>(&request, payload, 1024)
+                        .await
+                        .err()
+                } else {
+                    let mut payload = payload;
+                    ControlForm::<JsonProbe>::from_request(&request, &mut payload)
+                        .await
+                        .err()
+                };
+                assert_eq!(
+                    failure.unwrap().as_response_error().status_code(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{encoding} {content_type:?}"
+                );
+            }
+        }
+
+        let (request, payload) = actix_test::TestRequest::post()
+            .insert_header(json)
+            .insert_header(("content-encoding", "identity"))
+            .set_payload("{}")
+            .to_http_parts();
+        let payload = body_of(&request, payload).await;
+        let failure = parse_json_body::<JsonProbe>(&request, payload, 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.as_response_error().status_code(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(failure.to_string(), "malformed request");
     }
 
     #[test]

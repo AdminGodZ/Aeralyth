@@ -14,6 +14,7 @@ use deadpool_postgres::{
 use futures_util::future::{join_all, try_join_all};
 use tokio::sync::{Semaphore, watch};
 use tokio_postgres::Row;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 use crate::db_tls::DatabaseAddress;
@@ -204,8 +205,14 @@ impl fmt::Display for DatabaseError {
 impl StdError for DatabaseError {}
 
 /// Preserve explicit checkout admission shedding as retryable HTTP overload.
-/// Pool, PostgreSQL and ambiguous-write errors retain their existing 500 status.
+/// Pool, PostgreSQL and ambiguous-write errors are a 500 that does not say more.
 pub(crate) fn http_error(error: DatabaseError) -> actix_web::Error {
+    if let DatabaseError::Postgres(error) = &error
+        && error.code() == Some(&SqlState::CHARACTER_NOT_IN_REPERTOIRE)
+    {
+        // Text with a NUL can only come from the caller.
+        return actix_web::error::ErrorBadRequest("malformed request");
+    }
     if matches!(error, DatabaseError::Overloaded(_)) {
         actix_web::error::InternalError::from_response(
             error,
@@ -215,7 +222,16 @@ pub(crate) fn http_error(error: DatabaseError) -> actix_web::Error {
         )
         .into()
     } else {
-        actix_web::error::ErrorInternalServerError(error)
+        match &error {
+            DatabaseError::Postgres(cause) if cause.as_db_error().is_some() => {
+                let cause = cause
+                    .as_db_error()
+                    .map(|cause| format!("{error} ({}: {})", cause.code().code(), cause.message()));
+                crate::observability::log_database_failure(&cause.unwrap_or_default());
+            }
+            _ => crate::observability::log_database_failure(&error),
+        }
+        actix_web::error::ErrorInternalServerError("the request failed; try again later")
     }
 }
 

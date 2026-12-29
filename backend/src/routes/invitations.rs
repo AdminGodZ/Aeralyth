@@ -6,6 +6,8 @@ use crate::credentials::NewCredential;
 use crate::state::AppState;
 use crate::timestamps;
 
+use super::auth::first_device_cookie;
+
 const ACCEPT_JSON_LIMIT: usize = 2 * 1024;
 
 #[derive(Serialize)]
@@ -212,9 +214,10 @@ async fn accept_invitation(
     let Some(accepted_user) = accepted_user else {
         return Ok(HttpResponse::Conflict().body("invitation is unavailable"));
     };
-    Ok(HttpResponse::Created().json(AcceptedInvitationResponse {
-        username: accepted_user.get("username"),
-    }))
+    let username: String = accepted_user.get("username");
+    Ok(HttpResponse::Created()
+        .cookie(first_device_cookie(state, &username)?)
+        .json(AcceptedInvitationResponse { username }))
 }
 
 fn is_valid_token(token: &str) -> bool {
@@ -331,9 +334,14 @@ mod tests {
                 .unwrap();
 
             let details = test::call_service(&app, look_up(&token)).await.status();
-            let accepted = test::call_service(&app, accept(&token, valid))
-                .await
-                .status();
+            let accepted = test::call_service(&app, accept(&token, valid)).await;
+            // Whoever chose the password has attempts of their own from then on.
+            let device = accepted
+                .headers()
+                .get("set-cookie")
+                .is_some_and(|cookie| cookie.to_str().unwrap().contains("aeralyth_device="));
+            assert_eq!(device, valid);
+            let accepted = accepted.status();
             if valid {
                 assert_eq!((details, accepted), (StatusCode::OK, StatusCode::CREATED));
             } else {

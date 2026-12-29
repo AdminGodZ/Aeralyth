@@ -21,7 +21,11 @@ describe("security header proxy matcher", () => {
       "/missing.ico",
       "/api",
       "/apifoo",
+      "/workers",
       "/workers/vault.worker.js",
+      "/favicon.ico",
+      "/_next/image",
+      "/_next/staticfoo",
     ]) {
       expect(runsProxy(pathname), pathname).toBe(true);
     }
@@ -31,8 +35,6 @@ describe("security header proxy matcher", () => {
     for (const pathname of [
       "/api/auth/me",
       "/_next/static/chunks/app.js",
-      "/_next/image",
-      "/favicon.ico",
       "/aeralyth_logo_light.svg",
       "/aeralyth_logo_dark.svg",
     ]) {
@@ -78,6 +80,38 @@ describe("prefetched pages", () => {
     ]) {
       expect(response.headers.has(name), name).toBe(true);
     }
+  });
+});
+
+describe("requests no page answers", () => {
+  const ask = (path: string, headers: Record<string, string> = {}) =>
+    proxy(new NextRequest(`https://cloud.example${path}`, { headers }));
+
+  it("says that a file does not exist without rendering a page", async () => {
+    for (const path of ["/favicon.ico", "/robots.txt?a=b", "/_next/image"]) {
+      const response = ask(path);
+      expect(response.status, path).toBe(404);
+      expect(response.headers.get("x-middleware-next")).toBeNull();
+      expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(await response.text()).toContain("does not exist");
+    }
+    for (const path of ["/s/x.png", "/files?a=b.c", "/"]) {
+      expect(ask(path).headers.get("x-middleware-next"), path).toBe("1");
+    }
+  });
+
+  it("lets other sites link to a page and nothing else", () => {
+    const from = (site: string, destination: string) =>
+      ask("/login", {
+        "sec-fetch-site": site,
+        "sec-fetch-dest": destination,
+      }).status;
+    for (const destination of ["image", "script", "iframe", "empty"]) {
+      expect(from("cross-site", destination), destination).toBe(403);
+      expect(from("same-origin", destination), destination).toBe(200);
+    }
+    expect(from("cross-site", "document")).toBe(200);
+    expect(ask("/login").status).toBe(200);
   });
 });
 
@@ -141,6 +175,22 @@ describe("page budget", () => {
     expect(open("203.0.113.1", "/download-sw.js").status).toBe(200);
   });
 
+  it("does not count requests that other sites cause", () => {
+    for (let image = 0; image < 1_000; image += 1) {
+      proxy(
+        new NextRequest("https://cloud.example/login", {
+          headers: {
+            "x-forwarded-for": "203.0.113.20",
+            "sec-fetch-site": "cross-site",
+            "sec-fetch-dest": "image",
+          },
+        }),
+      );
+      open("203.0.113.20", "/favicon.ico");
+    }
+    expect(allowance("203.0.113.20")).toBe(300);
+  });
+
   it("gives signed-in visitors a budget of their own", () => {
     const visitor = allowance("203.0.113.10");
     const session = allowance("203.0.113.10", "__Host-aeralyth_session=x");
@@ -154,6 +204,12 @@ describe("page budget", () => {
   it("counts the addresses of one IPv6 network together", () => {
     allowance("2001:db8:1:2::1");
     expect(open("2001:db8:1:2:ffff::9").status).toBe(429);
-    expect(open("2001:db8:1:3::1").status).toBe(200);
+    expect(allowance("2001:db8:1:3::1")).toBe(300);
+    // Both are in one /56, which has had its two shares by now.
+    expect(open("2001:db8:1:4::1").status).toBe(429);
+    expect(allowance("2001:db8:1:100::1")).toBe(300);
+    expect(allowance("2001:db8:1:200::1")).toBe(300);
+    expect(open("2001:db8:1:300::1").status).toBe(429);
+    expect(open("2001:db8:2::1").status).toBe(200);
   });
 });

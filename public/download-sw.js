@@ -114,6 +114,10 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(new Response(entry.stream, { headers }));
 });
 
+// A page of another site that opens one of these addresses in a window keeps no
+// hold on that window, the same as with every page of the app.
+const OPENER_POLICY = { "Cross-Origin-Opener-Policy": "same-origin" };
+
 // An empty document that may load media from this site and nothing else.
 function playerDocument() {
   return new Response("<!doctype html><title>Preview</title>", {
@@ -124,13 +128,17 @@ function playerDocument() {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      ...OPENER_POLICY,
     },
   });
 }
 
 async function mediaRange(event, id) {
   const failed = (status) =>
-    new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+    new Response(null, {
+      status,
+      headers: { "Cache-Control": "no-store", ...OPENER_POLICY },
+    });
   const range = /^bytes=(\d+)-(\d*)$/.exec(
     event.request.headers.get("Range") ?? "",
   );

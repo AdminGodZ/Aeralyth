@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use actix_web::http::header::{CONTENT_ENCODING, CONTENT_TYPE, ContentEncoding};
-use actix_web::{HttpMessage, HttpRequest, HttpResponse, Result, error, web};
+use actix_web::{HttpRequest, HttpResponse, Result, error, web};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -8429,7 +8429,7 @@ where
     Material: Send + 'static,
     Validate: FnOnce(Body) -> Result<Material> + Send + 'static,
 {
-    require_account_json(request)?;
+    crate::auth::require_json(request)?;
     let encoding = request
         .headers()
         .get(CONTENT_ENCODING)
@@ -8446,20 +8446,6 @@ where
             .await?;
     crate::auth::revalidate_principal(state, request).await?;
     Ok(material)
-}
-
-fn require_account_json(request: &HttpRequest) -> Result<()> {
-    // Preserve the JSON extractor's MIME checks, including structured +json types.
-    let accepted = request.mime_type().ok().flatten().is_some_and(|mime| {
-        mime.subtype().as_str() == "json"
-            || mime
-                .suffix()
-                .is_some_and(|suffix| suffix.as_str() == "json")
-    });
-    if !accepted {
-        return Err(error::JsonPayloadError::ContentType.into());
-    }
-    Ok(())
 }
 
 async fn offload_account_material<Body, Material, Validate>(
@@ -11381,7 +11367,7 @@ pub(super) mod account_cpu_tests {
             .insert_header((CONTENT_TYPE, "application/json"))
             .set_payload(bytes)
             .to_http_parts();
-        require_account_json(&request)?;
+        crate::auth::require_json(&request)?;
         crate::auth::read_control_body(&request, payload, VAULT_ACCOUNT_JSON_LIMIT).await
     }
 
@@ -11558,14 +11544,14 @@ pub(super) mod account_cpu_tests {
             let request = actix_test::TestRequest::post()
                 .insert_header((CONTENT_TYPE, content_type))
                 .to_http_request();
-            assert!(require_account_json(&request).is_ok());
+            assert!(crate::auth::require_json(&request).is_ok());
         }
         for content_type in ["text/plain", "application/json broken", ""] {
             let request = actix_test::TestRequest::post()
                 .insert_header((CONTENT_TYPE, content_type))
                 .to_http_request();
             assert_eq!(
-                require_account_json(&request)
+                crate::auth::require_json(&request)
                     .unwrap_err()
                     .as_response_error()
                     .status_code(),
