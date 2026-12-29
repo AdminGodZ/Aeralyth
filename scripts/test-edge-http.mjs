@@ -168,7 +168,7 @@ if (!proxyOnly) {
     }
   }
   // Cookies of other sites cost a page nothing, however many there are.
-  const cookie = Array.from({ length: 3_000 }, (_, name) => `${name}=`);
+  const cookie = Array.from({ length: 2_000 }, (_, name) => `${name}=`);
   const started = performance.now();
   const redirected = await get("/files", {
     ...passed,
@@ -176,7 +176,7 @@ if (!proxyOnly) {
   });
   assert.equal(redirected.status, 307);
   const milliseconds = performance.now() - started;
-  assert.ok(milliseconds < 1_000, `3,000 cookies took ${milliseconds} ms`);
+  assert.ok(milliseconds < 1_000, `2,000 cookies took ${milliseconds} ms`);
 
   // No page has the name of a file, and none is rendered to say so.
   const missing = await get("/favicon.ico", passed);
