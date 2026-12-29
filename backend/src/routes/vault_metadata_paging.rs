@@ -385,12 +385,9 @@ pub(super) async fn load_page(
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let page = load_transaction_page(&transaction, &user.id, body, page_bytes).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     Ok(page)
 }
@@ -414,7 +411,7 @@ pub(super) async fn load_transaction_page(
         &[&body.node_ids, &user_id, &limit, &!share_preparation],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if rows.len() > MAX_METADATA_PLAN_EXPANDED_NODES {
         return Err(error::ErrorPayloadTooLarge(
             "metadata plan ancestry exceeds the bounded batch limit",
@@ -431,7 +428,7 @@ pub(super) async fn load_transaction_page(
     if !owned_ids.is_empty() {
         let rows = query_cached(transaction, OWNED_SIZES_QUERY, &[&owned_ids])
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         if rows.len() != owned_ids.len() {
             return Err(conflict());
         }
@@ -465,7 +462,7 @@ pub(super) async fn load_transaction_page(
                 &[&shared_ids, &user_id],
             )
             .await
-            .map_err(error::ErrorInternalServerError)?
+            .map_err(crate::db::http_error)?
         };
         for row in rows {
             let id: String = row.get("id");
@@ -539,7 +536,7 @@ pub(super) async fn load_transaction_page(
             &[&selected_owned, &user_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
     };
     let selected_shared: Vec<_> = selected
         .iter()
@@ -555,7 +552,7 @@ pub(super) async fn load_transaction_page(
             &[&selected_shared, &user_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
         .into_iter()
         .map(|row| (row.get::<_, String>("requested_node_id"), row))
         .collect::<Vec<_>>()

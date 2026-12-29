@@ -88,7 +88,7 @@ pub(super) async fn confirm_new_share_allowance(
 ) -> Result<()> {
     let [after] = pipeline(transaction, [metadata_usage(owner_id)])
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     refuse_growth(allowance, 0, usage_bytes(&after)?)
 }
 

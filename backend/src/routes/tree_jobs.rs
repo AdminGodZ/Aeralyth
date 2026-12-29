@@ -113,10 +113,7 @@ pub(crate) async fn mutate(
     action: Action,
 ) -> Result<MutationResult> {
     let mut client = db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let result = tokio::time::timeout(OPERATION_DEADLINE, async {
         let invalid_parent = if matches!(action, Action::Restore) {
             statement("SELECT EXISTS(SELECT 1 FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = $1 AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id)))")
@@ -186,10 +183,7 @@ pub(crate) async fn mutate(
     }).await;
     match result {
         Ok(Ok(outcome)) => {
-            transaction
-                .commit()
-                .await
-                .map_err(error::ErrorInternalServerError)?;
+            transaction.commit().await.map_err(crate::db::http_error)?;
             if matches!(outcome, MutationResult::Queued(_)) {
                 WORKER_WAKE.notify_one();
             }
@@ -234,10 +228,7 @@ pub(crate) async fn mutate_many(
 ) -> Result<BatchMutation> {
     debug_assert!(root_ids.len() <= BATCH_ROOT_LIMIT);
     let mut client = db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let result = tokio::time::timeout(OPERATION_DEADLINE, async {
         let blocked = if matches!(action, Action::Restore) {
             statement("SELECT node.id FROM files AS node JOIN files AS parent ON parent.id = node.parent_id WHERE node.id = ANY($1::text[]) AND (parent.owner_id <> $2 OR parent.state <> 'active' OR NOT tree_operation_visible(parent.id, parent.owner_id))")
@@ -339,10 +330,7 @@ pub(crate) async fn mutate_many(
     }).await;
     match result {
         Ok(Ok(batch)) => {
-            transaction
-                .commit()
-                .await
-                .map_err(error::ErrorInternalServerError)?;
+            transaction.commit().await.map_err(crate::db::http_error)?;
             Ok(batch)
         }
         Ok(Err(error)) => {
@@ -364,7 +352,7 @@ fn retryable_database_error(error: tokio_postgres::Error) -> actix_web::Error {
             error::ErrorServiceUnavailable("tree operation temporarily busy; retry")
         }
         Some("55000") => error::ErrorConflict("tree operation is still processing"),
-        _ => error::ErrorInternalServerError(error),
+        _ => crate::db::http_error(error),
     }
 }
 

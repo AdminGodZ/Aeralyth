@@ -1,3 +1,5 @@
+import { trimBlanks } from "@/lib/trim-blanks";
+
 const MAX_RETURN_PATH_BYTES = 512;
 
 /**
@@ -6,7 +8,7 @@ const MAX_RETURN_PATH_BYTES = 512;
  * resolves it, because nothing in it is folded away or read differently.
  */
 export function getSafeShareReturnPath(value?: string): string | null {
-  const nextPath = value?.trim();
+  const nextPath = value && trimBlanks(value);
   if (!nextPath) return null;
   const path = nextPath.split("?", 1)[0];
   const isShareLink = path.startsWith("/s/") || path.startsWith("/l/");

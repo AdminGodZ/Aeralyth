@@ -206,7 +206,8 @@ impl StdError for DatabaseError {}
 
 /// Preserve explicit checkout admission shedding as retryable HTTP overload.
 /// Pool, PostgreSQL and ambiguous-write errors are a 500 that does not say more.
-pub(crate) fn http_error(error: DatabaseError) -> actix_web::Error {
+pub(crate) fn http_error(error: impl Into<DatabaseError>) -> actix_web::Error {
+    let error = error.into();
     if let DatabaseError::Postgres(error) = &error
         && error.code() == Some(&SqlState::CHARACTER_NOT_IN_REPERTOIRE)
     {

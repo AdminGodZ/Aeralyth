@@ -13,6 +13,7 @@ mod pipeline;
 mod realtime;
 mod routes;
 mod seed_password;
+mod share_link_check;
 mod state;
 mod storage;
 #[cfg(test)]
@@ -191,8 +192,7 @@ async fn main() -> std::io::Result<()> {
         body_memory: BodyMemory::new(config.upload_control_concurrency),
         recursive_operation_limiter,
         interactive_operation_limiter,
-        unproven_links: link_operation_limiter.unproven(),
-        proven_links: passwords::UseCounter::small(state::PROVEN_LINK_WINDOW),
+        share_link_check: share_link_check::ShareLinkCheck::start(request_pool.clone()),
         link_operation_limiter,
         storage_operations: AsyncOperationService::new(
             config.storage_operation_concurrency,

@@ -258,10 +258,7 @@ pub async fn bind_share_key(
     }
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let bound = execute_cached(
         &transaction,
@@ -276,7 +273,7 @@ pub async fn bind_share_key(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     // Another client of the same account may have bound the key first, or this
     // request is a repeat whose first answer got lost.
     if bound == 0
@@ -286,15 +283,12 @@ pub async fn bind_share_key(
             &[&share_id, &user.id, &body.epoch],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
         .is_none()
     {
         return Err(error::ErrorConflict("the share key changed; reload it"));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     Ok(HttpResponse::NoContent().finish())
 }
 

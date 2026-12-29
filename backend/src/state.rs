@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::db::{Database, DatabasePoolMonitor};
 use crate::observability::Metrics;
 use crate::passwords::{LoginRateLimiter, PasswordService};
+use crate::share_link_check::{LinkName, ShareLinkCheck};
 use crate::storage::Storage;
 
 /// How long a change that has arrived waits for one of the shared places. A
@@ -55,8 +56,7 @@ pub struct AppState {
     /// Share links are open to anyone, so their visitors never wait in the two
     /// queues above, which signed-in people need.
     pub link_operation_limiter: QueuedMutationLimiter,
-    pub unproven_links: MutationLimiter,
-    pub proven_links: crate::passwords::UseCounter,
+    pub share_link_check: ShareLinkCheck,
     pub storage_operations: AsyncOperationService,
     // Signing is bounded separately so provider latency cannot starve it.
     pub url_signing: AsyncOperationService,
@@ -150,14 +150,6 @@ impl AsRef<[u8]> for HeldBytes {
 pub struct QueuedMutationLimiter {
     limiter: MutationLimiter,
     admission: MutationLimiter,
-}
-
-/// How long a share link counts as real after it opened something.
-pub const PROVEN_LINK_WINDOW: Duration = Duration::from_secs(600);
-
-pub struct LinkPermit {
-    _permit: QueuedMutationPermit,
-    _unproven: Option<MutationPermit>,
 }
 
 pub struct QueuedMutationPermit {
@@ -577,15 +569,6 @@ impl QueuedMutationLimiter {
         Self::new(workers, 1, queue, per_user_queue.div_ceil(4))
     }
 
-    /// The places of a `for_links` budget that requests may take whose link has
-    /// not opened anything yet. The rest is for visitors of real links.
-    pub fn unproven(&self) -> MutationLimiter {
-        MutationLimiter::new(
-            self.admission.global.available_permits().div_ceil(2),
-            self.admission.per_user,
-        )
-    }
-
     pub fn link_workers(workers: usize, per_user: usize) -> usize {
         per_user.min(workers.div_ceil(2))
     }
@@ -687,43 +670,35 @@ impl AppState {
     }
 
     /// Admits a request that a share link's visitor may send without signing
-    /// in. `client` identifies where it came from; the caller chooses the link
-    /// id and the token, so those cannot share out the budget. `access` is what
-    /// opens the link. Until it has, the request competes only with others that
-    /// may be made up as well.
-    pub async fn acquire_link_operation(
+    /// in, or returns `None` if there is no such link.
+    pub async fn admit_link_visitor(
         &self,
         client: &str,
-        access: &[u8],
-    ) -> Result<LinkPermit, LoadShedError> {
-        let unproven = if self.proven_links.is_known(0, access) {
-            None
-        } else {
-            let place = self.unproven_links.try_acquire(client).map_err(|()| {
-                LoadShedError::service_unavailable("too many share links are being opened")
-            })?;
-            Some(place)
-        };
-        let admitted = |permit| LinkPermit {
-            _permit: permit,
-            _unproven: unproven,
-        };
+        link: LinkName,
+    ) -> Result<Option<QueuedMutationPermit>, LoadShedError> {
+        if !self.share_link_check.exists(link).await? {
+            return Ok(None);
+        }
+        self.acquire_link_operation(client).await.map(Some)
+    }
+
+    /// `client` identifies where the request came from. The caller chooses the
+    /// link, so that cannot share out the budget.
+    async fn acquire_link_operation(
+        &self,
+        client: &str,
+    ) -> Result<QueuedMutationPermit, LoadShedError> {
         if let Some(permit) = self.link_operation_limiter.try_acquire_now(client) {
             self.metrics
                 .record_admission_wait("link", Duration::ZERO, true);
-            return Ok(admitted(permit));
+            return Ok(permit);
         }
         self.db.release_request_connection().await;
         let started = Instant::now();
         let result = self.link_operation_limiter.acquire(client).await;
         self.metrics
             .record_admission_wait("link", started.elapsed(), result.is_ok());
-        result.map(admitted)
-    }
-
-    /// Remembers for a while that `access` opened a share link.
-    pub fn link_opened(&self, access: &[u8]) {
-        self.proven_links.count(0, access);
+        result
     }
 }
 
@@ -856,6 +831,7 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
     let storage = Storage::create(&config, metrics.clone()).await.unwrap();
     let (interactive_operation_limiter, recursive_operation_limiter) =
         QueuedMutationLimiter::partition(2, 1, 8, 4);
+    let share_link_check = ShareLinkCheck::start(db.clone());
     actix_web::web::Data::new(AppState {
         config,
         database_pools: DatabasePoolMonitor::new(&db, &maintenance),
@@ -877,8 +853,7 @@ pub(crate) async fn database_test_state(pool_size: usize) -> actix_web::web::Dat
         body_memory: BodyMemory::new(8),
         recursive_operation_limiter,
         interactive_operation_limiter,
-        unproven_links: QueuedMutationLimiter::for_links(2, 1, 8, 4).unproven(),
-        proven_links: crate::passwords::UseCounter::small(PROVEN_LINK_WINDOW),
+        share_link_check,
         link_operation_limiter: QueuedMutationLimiter::for_links(2, 1, 8, 4),
         storage_operations: AsyncOperationService::new(1, 1, 4, 2),
         url_signing: AsyncOperationService::new(1, 1, 4, 2),
@@ -1253,10 +1228,7 @@ mod tests {
                 "pub async fn acquire_interactive_operation(",
                 "interactive_operation_limiter",
             ),
-            (
-                "pub async fn acquire_link_operation(",
-                "link_operation_limiter",
-            ),
+            ("async fn acquire_link_operation(", "link_operation_limiter"),
         ] {
             let helper = source
                 .split_once(start)
@@ -1353,8 +1325,6 @@ mod tests {
             places.push(place);
         }
         assert_eq!(places.len(), 4);
-        // Links that never opened anything get half of the places.
-        assert_eq!(links.unproven().global.available_permits(), 22);
         drop(links.try_acquire_now("visitor").expect("room for others"));
     }
 

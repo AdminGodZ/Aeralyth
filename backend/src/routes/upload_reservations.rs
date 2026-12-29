@@ -145,7 +145,7 @@ where
 {
     let usage = match pipeline(client, [owner_usage(owner_id)]).await {
         Ok([usage]) => PendingUsage::read(&usage),
-        Err(failure) => return error::ErrorInternalServerError(failure),
+        Err(failure) => return crate::db::http_error(failure),
     };
     usage
         .and_then(|mut usage| usage.reserve(amount, storage_quota_bytes))
@@ -171,7 +171,7 @@ where
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if reserved.affected != 1 {
         return Err(reservation_refusal(client, owner_id, amount, storage_quota_bytes).await);
     }
@@ -280,7 +280,7 @@ where
         &[&owner_id, &share_link_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     share_link_pending_limit_error(pending.get("link_pending"), pending.get("links_pending"))
 }
 

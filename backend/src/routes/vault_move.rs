@@ -179,10 +179,7 @@ pub async fn move_node(
 
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     // Share coverage is compared below; holding the owner's topology lock keeps
     // a share from being created or rotated between that check and the move.
     let recheck = SessionRecheck::new(&state, &request, &user)?;
@@ -224,7 +221,7 @@ pub async fn move_node(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     recheck.confirm(&session)?;
     confirm_signing_identities(&identities, &active_identities)?;
     let Some(file) = file.first() else {
@@ -305,7 +302,7 @@ pub async fn move_node(
                     &[&node_id, &user.id, &levels_left],
                 )
                 .await
-                .map_err(error::ErrorInternalServerError)?
+                .map_err(crate::db::http_error)?
                 .get::<_, bool>("too_deep"));
         if too_deep {
             return Err(error::ErrorConflict(
@@ -409,7 +406,7 @@ fn move_write_error(failure: tokio_postgres::Error) -> actix_web::Error {
             error::ErrorConflict("A folder can't be moved into one of its own subfolders.")
         }
         Some("40001" | "40P01") => error::ErrorConflict("node head changed; regenerate the record"),
-        _ => error::ErrorInternalServerError(failure),
+        _ => crate::db::http_error(failure),
     }
 }
 

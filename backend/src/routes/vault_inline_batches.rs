@@ -160,10 +160,7 @@ async fn reserve_planned_uploads(
         .collect::<Vec<_>>();
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let [_, valid_parents, existing_nodes, uploading, _, usage] = pipeline(
         &transaction,
         [
@@ -208,7 +205,7 @@ async fn reserve_planned_uploads(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let valid_parents = valid_parents
         .rows
         .iter()
@@ -345,12 +342,9 @@ async fn reserve_planned_uploads(
             ],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
 
     outcomes.extend(
@@ -396,10 +390,7 @@ pub(super) async fn publish_inline_batch(
     let candidate_ids = CandidateIds::new(publications, &candidates);
     let recheck = SessionRecheck::new(state, request, user)?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let mut transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let mut transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let [uploads, nodes, heads, shares] = candidate_ids.reads(&user.id);
     let opened = pipeline(
         &transaction,
@@ -451,7 +442,7 @@ pub(super) async fn publish_inline_batch(
                     transaction
                         .batch_execute("ROLLBACK TO SAVEPOINT inline_batch")
                         .await
-                        .map_err(error::ErrorInternalServerError)?;
+                        .map_err(crate::db::http_error)?;
                     log::warn!(
                         "inline publication batch fell back to per-file publication: {failure}"
                     );
@@ -465,11 +456,8 @@ pub(super) async fn publish_inline_batch(
             transaction
                 .rollback()
                 .await
-                .map_err(error::ErrorInternalServerError)?;
-            transaction = client
-                .transaction()
-                .await
-                .map_err(error::ErrorInternalServerError)?;
+                .map_err(crate::db::http_error)?;
+            transaction = client.transaction().await.map_err(crate::db::http_error)?;
             let [_, session, active_identities] = pipeline(
                 &transaction,
                 [
@@ -479,7 +467,7 @@ pub(super) async fn publish_inline_batch(
                 ],
             )
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
             recheck.confirm(&session)?;
             confirm_signing_identities(identities, &active_identities)?;
         }
@@ -495,14 +483,14 @@ pub(super) async fn publish_inline_batch(
         let savepoint = transaction
             .transaction()
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         let published = async {
             let reads = pipeline(
                 &savepoint,
                 publication_reads(&user.id, publication.upload, publication.decoded),
             )
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
             publish_record_in_transaction(
                 &savepoint,
                 user,
@@ -520,13 +508,10 @@ pub(super) async fn publish_inline_batch(
         } else {
             savepoint.rollback().await
         };
-        finished.map_err(error::ErrorInternalServerError)?;
+        finished.map_err(crate::db::http_error)?;
         outcomes[index] = Some(published);
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(outcomes
         .into_iter()
@@ -1102,7 +1087,7 @@ async fn publish_batch(
     writes.push(metadata_usage(&user.id));
     let written = pipeline_all(transaction, &writes)
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     if written[published].affected != published_upload_ids.len() as u64 {
         return Err(error::ErrorConflict("upload state changed; retry"));
     }

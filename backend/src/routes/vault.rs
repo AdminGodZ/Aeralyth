@@ -1214,18 +1214,12 @@ pub async fn claim_migration(
     require_header_csrf(&state, &request).await?;
     require_configured_vault(&user)?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let candidate = query_opt_cached(&transaction, MIGRATION_CLAIM_QUERY, &[&user.id])
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let Some(candidate) = candidate else {
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         drop(client);
         return Ok(HttpResponse::Ok().json(MigrationClaimResponse {
             node: None,
@@ -1246,7 +1240,7 @@ pub async fn claim_migration(
         &[&user.id, &node_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if let Some(stale_upload) = stale_upload {
         let upload_id: String = stale_upload.get("id");
         execute_cached(
@@ -1255,11 +1249,8 @@ pub async fn claim_migration(
             &[&[upload_id].as_slice(), &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         return Ok(HttpResponse::Conflict()
             .body("an interrupted migration upload is being cleaned up; retry shortly"));
     }
@@ -1269,7 +1260,7 @@ pub async fn claim_migration(
         &[&user.id, &node_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let entry_type: String = candidate.get("entry_type");
     let legacy_object_key =
         (entry_type == "file").then(|| stored_object_key(&user.id, candidate.get("storage_name")));
@@ -1278,7 +1269,7 @@ pub async fn claim_migration(
             &[&node_id, &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     execute_cached(
         &transaction,
         "
@@ -1293,14 +1284,14 @@ pub async fn claim_migration(
         &[&node_id, &user.id, &legacy_object_key],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     execute_cached(
         &transaction,
         "DELETE FROM file_shares WHERE file_id = $1",
         &[&node_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let response = MigrationNodeResponse {
         node_id: node_id.clone(),
         parent_id: candidate.get("parent_id"),
@@ -1315,10 +1306,7 @@ pub async fn claim_migration(
         last_modified: candidate.get("last_modified"),
         download_url: (entry_type == "file").then(|| format!("/api/files/{node_id}/download")),
     };
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     drop(client);
     Ok(HttpResponse::Ok().json(MigrationClaimResponse {
@@ -1346,10 +1334,7 @@ pub async fn setup(
     let password_hash = require_account_password(&state, &request, &user, &material).await?;
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_account_for_mutation(&transaction, &user).await?;
     // The vault is encrypted with the password that was just checked, so that
     // one still has to be the account's.
@@ -1363,7 +1348,7 @@ pub async fn setup(
         &[&user.id, &password_hash],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if password_is_current.is_none() {
         return Ok(HttpResponse::Conflict().body("the password was changed; sign in again"));
     }
@@ -1400,7 +1385,7 @@ pub async fn setup(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
 
     if inserted != 1 {
         return Ok(HttpResponse::Conflict().body("vault is already configured"));
@@ -1424,7 +1409,7 @@ pub async fn setup(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if state.config.e2ee_mode == E2eeMode::Migrate {
         execute_cached(
             &transaction,
@@ -1438,12 +1423,9 @@ pub async fn setup(
             &[&user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(HttpResponse::Created().json(VaultMutationResponse { vault_version: 1 }))
 }
@@ -1780,10 +1762,7 @@ pub async fn change_one_password(
     }
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     validate_password_account_state(&transaction, &user, body.vault.is_some()).await?;
     let changed = execute_cached(
         &transaction,
@@ -1806,7 +1785,7 @@ pub async fn change_one_password(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if changed != 1 {
         return Ok(HttpResponse::Conflict().body("password changed concurrently; try again"));
     }
@@ -1830,7 +1809,7 @@ pub async fn change_one_password(
             ],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         if changed != 1 {
             return Ok(HttpResponse::Conflict().body("vault material changed; unlock again"));
         }
@@ -1841,11 +1820,8 @@ pub async fn change_one_password(
         &[&user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(super::auth::signed_out(HttpResponse::NoContent(), state.config.cookie_secure).finish())
 }
@@ -2175,10 +2151,7 @@ async fn stage_vault_upload(
         _ => None,
     };
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let upload_lock_key = format!("vault-upload:{}:{}", user.id, body.node_id);
     let recheck = SessionRecheck::new(state, request, user)?;
     // Uploads are locked before their node, in the order a publication takes.
@@ -2242,7 +2215,7 @@ async fn stage_vault_upload(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     recheck.confirm(&session)?;
     if parent_id.is_some() && parent.first().is_none() {
         return Err(error::ErrorBadRequest("encrypted parent folder is invalid"));
@@ -2263,10 +2236,7 @@ async fn stage_vault_upload(
     }
     if let Some(row) = resumed.first() {
         let upload = vault_upload_from_row(row);
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         drop(client);
         state.db.release_request_connection().await;
         return Ok(StagedUpload {
@@ -2311,7 +2281,7 @@ async fn stage_vault_upload(
             ],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     }
     let replacement_credit = existing_node
         .filter(|node| node.get::<_, String>("entry_type") == "file")
@@ -2370,18 +2340,12 @@ async fn stage_vault_upload(
             transaction
                 .batch_execute("ROLLBACK TO SAVEPOINT superseded")
                 .await
-                .map_err(error::ErrorInternalServerError)?;
-            transaction
-                .commit()
-                .await
-                .map_err(error::ErrorInternalServerError)?;
+                .map_err(crate::db::http_error)?;
+            transaction.commit().await.map_err(crate::db::http_error)?;
         }
         return Err(refusal);
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     state.db.release_request_connection().await;
 
@@ -2969,10 +2933,7 @@ pub async fn publish_record(
 
     let _recursive_permit = state.acquire_recursive_operation(&user.id).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let recheck = SessionRecheck::new(&state, &request, &user)?;
     let [_, session, active_identities, file, head, shares, usage] = pipeline(
         &transaction,
@@ -2997,7 +2958,7 @@ pub async fn publish_record(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     recheck.confirm(&session)?;
     confirm_signing_identities(&identities, &active_identities)?;
     let Some(file) = file.first() else {
@@ -3038,12 +2999,9 @@ pub async fn publish_record(
     writes.push(metadata_usage(&user.id));
     let written = pipeline_all(&transaction, &writes)
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, written.last())?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(HttpResponse::Ok().json(PublishResponse {
         node_id: node_id.clone(),
@@ -3648,12 +3606,9 @@ pub async fn share_plan(
         .read_only(true)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let snapshot = subtree_snapshot(&transaction, &node_id, &user.id).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     drop(_recursive_permit);
     let response = run_publication_decode(&state, &user.id, move || {
@@ -3756,7 +3711,7 @@ pub async fn share_sync_jobs(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     drop(client);
     let unbound_share_keys = unbound.first().is_some_and(|row| row.get("unbound"));
     let jobs = jobs
@@ -3795,10 +3750,7 @@ pub async fn publish_share_directory(
     let _recursive_permit = state.acquire_recursive_operation(&principal.id).await?;
     crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_share_topology(&transaction, &principal.id).await?;
     let job = query_opt_cached(
         &transaction,
@@ -3826,7 +3778,7 @@ pub async fn publish_share_directory(
         &[&node_id, &principal.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let Some(job) = job else {
         return Ok(HttpResponse::NoContent().finish());
     };
@@ -3857,7 +3809,7 @@ pub async fn publish_share_directory(
         &[&node_id, &principal.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if shares.is_empty() {
         if body.directory_cbor.is_some()
             || body.directory_signature.is_some()
@@ -3873,11 +3825,8 @@ pub async fn publish_share_directory(
             &[&node_id, &principal.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         return Ok(HttpResponse::NoContent().finish());
     }
 
@@ -3911,10 +3860,7 @@ pub async fn publish_share_directory(
             "active shares changed; refresh the share directory",
         ));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     drop(_recursive_permit);
     let validation_node_id = node_id.clone();
@@ -4019,10 +3965,7 @@ pub async fn publish_share_directory(
     let _recursive_permit = state.acquire_recursive_operation(&principal.id).await?;
     crate::auth::revalidate_principal(&state, &request).await?;
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let [_, usage] = pipeline(
         &transaction,
         [
@@ -4031,7 +3974,7 @@ pub async fn publish_share_directory(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let current_snapshot =
         load_share_directory_snapshot(&transaction, &node_id, &principal.id, true).await?;
     let Some(current_snapshot) = current_snapshot else {
@@ -4056,7 +3999,7 @@ pub async fn publish_share_directory(
         &[&principal.id, &node_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     insert_share_wrappers(
         &transaction,
         material.iter(),
@@ -4088,7 +4031,7 @@ pub async fn publish_share_directory(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let [_, written] = pipeline(
         &transaction,
         [
@@ -4099,12 +4042,9 @@ pub async fn publish_share_directory(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     confirm_metadata_allowance(state.config.metadata_quota_bytes, &usage, Some(&written))?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -4474,7 +4414,7 @@ pub async fn pending_epoch_rotation(
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let share = query_opt_cached(
         &transaction,
         "
@@ -4493,7 +4433,7 @@ pub async fn pending_epoch_rotation(
         &[&share_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let Some(share) = share else {
         return Ok(HttpResponse::NotFound().finish());
     };
@@ -4512,10 +4452,7 @@ pub async fn pending_epoch_rotation(
         .unwrap_or_default();
     let retained_recipients =
         load_epoch_rotation_recipients(&transaction, &share_id, &revoked_recipient_id).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     drop(_recursive_permit);
     let validation_share_id = share_id.clone();
@@ -4568,7 +4505,7 @@ pub async fn begin_epoch_rotation(
             .read_only(true)
             .start()
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         let share = query_opt_cached(
             &transaction,
             "
@@ -4580,7 +4517,7 @@ pub async fn begin_epoch_rotation(
             &[&share_id, &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         let Some(share) = share else {
             return Ok(HttpResponse::NotFound().finish());
         };
@@ -4593,7 +4530,7 @@ pub async fn begin_epoch_rotation(
                 &[&share_id, &body.revoked_recipient_id],
             )
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         if recipient.is_none() {
             return Err(error::ErrorBadRequest("active share recipient not found"));
         }
@@ -4608,10 +4545,7 @@ pub async fn begin_epoch_rotation(
                 .unwrap_or_default(),
             snapshot,
         );
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         drop(client);
         values
     };
@@ -4778,7 +4712,7 @@ async fn load_epoch_rotation_recipients(
         &[&share_id, &revoked_recipient_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     Ok(recipient_rows
         .into_iter()
         .map(|row| EpochRecipientMaterial {
@@ -4926,13 +4860,10 @@ pub async fn publish_epoch_rotation(
             .read_only(true)
             .start()
             .await
-            .map_err(error::ErrorInternalServerError)?;
+            .map_err(crate::db::http_error)?;
         let snapshot =
             load_epoch_publication_snapshot(&transaction, &share_id, &user.id, false).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         drop(client);
         snapshot
     };
@@ -5128,10 +5059,7 @@ pub async fn abort_epoch_rotation(
     require_header_csrf(&state, &request).await?;
     let (share_id, pending_epoch) = path.into_inner();
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     lock_share_topology(&transaction, &user.id).await?;
     let share = query_opt_cached(
         &transaction,
@@ -5143,7 +5071,7 @@ pub async fn abort_epoch_rotation(
         &[&share_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     let Some(share) = share else {
         return Ok(HttpResponse::NoContent().finish());
     };
@@ -5156,14 +5084,14 @@ pub async fn abort_epoch_rotation(
         &[&share_id, &pending_epoch],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     execute_cached(
         &transaction,
         "DELETE FROM vault_share_epochs WHERE share_id = $1 AND epoch = $2 AND status = 'pending'",
         &[&share_id, &pending_epoch],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     execute_cached(
         &transaction,
         "
@@ -5175,11 +5103,8 @@ pub async fn abort_epoch_rotation(
         &[&share_id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(HttpResponse::NoContent().finish())
 }
@@ -5508,22 +5433,19 @@ async fn read_owned_subtree_snapshot(
         .read_only(true)
         .start()
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     let root_exists = query_opt_cached(&transaction, "SELECT 1 FROM visible_files AS files WHERE id = $1 AND owner_id = $2 AND e2ee_state = 'encrypted' AND state = 'active'",
             &[&root_node_id, &owner_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
         .is_some();
     let snapshot = if root_exists {
         Some(subtree_snapshot(&transaction, root_node_id, owner_id).await?)
     } else {
         None
     };
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     drop(client);
     Ok(snapshot)
 }
@@ -5654,7 +5576,7 @@ async fn load_share_directory_snapshot(
     };
     let Some(job) = query_opt_cached(transaction, job_query, &[&node_id, &owner_id])
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
     else {
         return Ok(None);
     };
@@ -5706,7 +5628,7 @@ async fn load_share_directory_snapshot(
     };
     let shares = query_cached(transaction, share_query, &[&node_id, &owner_id])
         .await
-        .map_err(error::ErrorInternalServerError)?
+        .map_err(crate::db::http_error)?
         .into_iter()
         .map(|row| {
             (
@@ -5744,7 +5666,7 @@ async fn subtree_snapshot(
         },
     )
     .await
-    .map_err(error::ErrorInternalServerError)?
+    .map_err(crate::db::http_error)?
     else {
         return Err(error::ErrorConflict(
             "shared subtree is empty or incomplete",
@@ -5785,7 +5707,7 @@ async fn subtree_snapshot(
             &[&ids, &owner_id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
         snapshot.extend(rows.into_iter().map(|row| {
             let node_id: String = row.get("id");
             let (parent_id, depth) = hierarchy
@@ -6454,10 +6376,7 @@ async fn publish_record_transaction(
     metadata: Option<&ObjectMetadata>,
 ) -> Result<Option<PublishResponse>> {
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let recheck = SessionRecheck::new(state, request, user)?;
     let [staged, node, head, shares, usage] = publication_reads(&user.id, upload, decoded);
     let [
@@ -6483,7 +6402,7 @@ async fn publish_record_transaction(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     recheck.confirm(&session)?;
     confirm_signing_identities(identities, &active_identities)?;
     if staged
@@ -6502,10 +6421,7 @@ async fn publish_record_transaction(
         state.config.metadata_quota_bytes,
     )
     .await?;
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
     Ok(Some(published))
 }
 
@@ -6621,7 +6537,7 @@ async fn publish_record_in_transaction(
                     &[&upload.node_id, &user.id],
                 )
                 .await
-                .map_err(error::ErrorInternalServerError)?;
+                .map_err(crate::db::http_error)?;
                 if migration
                     .as_ref()
                     .map(|row| row.get::<_, String>("state"))
@@ -7032,10 +6948,7 @@ async fn publish_folder_batch_transaction(
     }
 
     let mut client = state.db.get().await.map_err(crate::db::http_error)?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    let transaction = client.transaction().await.map_err(crate::db::http_error)?;
     let external_parent_ids = external_parent_ids.into_iter().collect::<Vec<_>>();
     let recheck = SessionRecheck::new(state, request, user)?;
     let [_, session, active_identities, existing, parents, usage] = pipeline(
@@ -7077,7 +6990,7 @@ async fn publish_folder_batch_transaction(
         ],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     recheck.confirm(&session)?;
     confirm_signing_identities(identities, &active_identities)?;
     let existing = existing.rows;
@@ -7121,10 +7034,7 @@ async fn publish_folder_batch_transaction(
                 share_sync_required: row.get("share_sync_required"),
             });
         }
-        transaction
-            .commit()
-            .await
-            .map_err(error::ErrorInternalServerError)?;
+        transaction.commit().await.map_err(crate::db::http_error)?;
         return Ok(response);
     }
 
@@ -7310,12 +7220,9 @@ async fn publish_folder_batch_transaction(
             &[&sync_node_ids, &user.id],
         )
         .await
-        .map_err(error::ErrorInternalServerError)?;
+        .map_err(crate::db::http_error)?;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(error::ErrorInternalServerError)?;
+    transaction.commit().await.map_err(crate::db::http_error)?;
 
     Ok(decoded
         .iter()
@@ -8374,7 +8281,7 @@ async fn lock_account_for_mutation(
         &[&user.id, &user.role],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if account.is_none() {
         return Err(error::ErrorUnauthorized(
             "authentication changed; retry request",
@@ -8386,7 +8293,7 @@ async fn lock_account_for_mutation(
         &[&user.session_id, &user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?;
+    .map_err(crate::db::http_error)?;
     if session.is_none() {
         return Err(error::ErrorUnauthorized(
             "authentication changed; retry request",
@@ -8407,7 +8314,7 @@ async fn validate_password_account_state(
         &[&user.id],
     )
     .await
-    .map_err(error::ErrorInternalServerError)?
+    .map_err(crate::db::http_error)?
     .get(0);
     if configured != includes_vault {
         return Err(error::ErrorConflict(
@@ -8466,9 +8373,8 @@ where
         .run(user_id, move || {
             let bytes =
                 decode_account_content(bytes, encoding).map_err(portable_publication_error)?;
-            let body = serde_json::from_slice::<Body>(&bytes).map_err(|failure| {
-                portable_publication_error(error::JsonPayloadError::Deserialize(failure).into())
-            })?;
+            let body =
+                serde_json::from_slice::<Body>(&bytes).map_err(portable_json_publication_error)?;
             validate(body).map_err(portable_publication_error)
         })
         .await
@@ -9209,8 +9115,9 @@ fn portable_publication_error(error: actix_web::Error) -> (u16, String) {
     )
 }
 
-fn portable_json_publication_error(error: serde_json::Error) -> (u16, String) {
-    (400, format!("vault publication JSON is invalid: {error}"))
+/// Does not repeat what the parser says, which names fields and quotes values.
+fn portable_json_publication_error(_: serde_json::Error) -> (u16, String) {
+    (400, "vault publication JSON is invalid".to_owned())
 }
 
 fn encode_json_response<T: Serialize>(value: &T) -> std::result::Result<Bytes, (u16, String)> {

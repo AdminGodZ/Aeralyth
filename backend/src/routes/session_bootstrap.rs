@@ -64,7 +64,7 @@ pub async fn bootstrap(state: web::Data<AppState>, request: HttpRequest) -> Resu
     let Some(cookie) = request_session_cookie(&state, &request) else {
         return Ok(unauthorized());
     };
-    let token_hash = hash_session_token(cookie.value());
+    let token_hash = hash_session_token(cookie);
     // This snapshot precedes all dashboard data reads. Events published after
     // it remain replayable, including mutations waiting in the outbox.
     let row = state
