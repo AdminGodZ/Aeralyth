@@ -80,6 +80,7 @@ for (const path of ["/health", "/login", "/api/health", "/workers/none.js"]) {
     path,
   );
   assert.ok(answer.headers["strict-transport-security"], path);
+  assert.match(single(answer, "x-robots-tag"), /noindex/u, path);
 }
 // A real address may hold encoded brackets, percent signs and dots.
 for (const path of [
