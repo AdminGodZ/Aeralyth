@@ -156,6 +156,28 @@ for (const path of ["/_next/webpack-hmr", "/login", "/api/health"]) {
 }
 
 if (!proxyOnly) {
+  // Conditions that a file cannot meet do not matter where nothing is resumed.
+  for (const [name, value] of [
+    ["range", "bytes=99999999-"],
+    ["if-match", '"x"'],
+    ["if-unmodified-since", "Mon, 01 Jan 2024 00:00:00 GMT"],
+  ]) {
+    for (const path of ["/aeralyth_logo_light.svg", "/download-sw.js"]) {
+      const { status } = await get(path, { ...passed, [name]: value });
+      assert.equal(status, 200, `${path} with ${name}`);
+    }
+  }
+  // Cookies of other sites cost a page nothing, however many there are.
+  const cookie = Array.from({ length: 3_000 }, (_, name) => `${name}=`);
+  const started = performance.now();
+  const redirected = await get("/files", {
+    ...passed,
+    cookie: cookie.join(";"),
+  });
+  assert.equal(redirected.status, 307);
+  const milliseconds = performance.now() - started;
+  assert.ok(milliseconds < 1_000, `3,000 cookies took ${milliseconds} ms`);
+
   // No page has the name of a file, and none is rendered to say so.
   const missing = await get("/favicon.ico", passed);
   assert.equal(missing.status, 404);

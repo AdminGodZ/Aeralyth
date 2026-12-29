@@ -604,7 +604,7 @@ function CreateUserDialog({ csrfToken }: { csrfToken: string }) {
                 required
                 minLength={3}
                 maxLength={32}
-                pattern="[A-Za-z0-9_.-]{3,32}"
+                pattern="[A-Za-z0-9_.\-]{3,32}"
                 placeholder="username"
               />
             </div>
@@ -706,7 +706,7 @@ function InviteUserDialog({ csrfToken }: { csrfToken: string }) {
                 required
                 minLength={3}
                 maxLength={32}
-                pattern="[A-Za-z0-9_.-]{3,32}"
+                pattern="[A-Za-z0-9_.\-]{3,32}"
                 placeholder="username"
               />
             </div>
@@ -949,7 +949,7 @@ function EditUserDialog({
                 required
                 minLength={3}
                 maxLength={32}
-                pattern="[A-Za-z0-9_.-]{3,32}"
+                pattern="[A-Za-z0-9_.\-]{3,32}"
               />
             </div>
             <div className="grid gap-4 sm:grid-cols-2">

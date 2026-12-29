@@ -374,6 +374,9 @@ describe("Railway production deployment", () => {
       [api, "respond @openedByAnotherSite"],
       [pages, "respond @notReading"],
       [pages, "request_header -Upgrade"],
+      [pages, "request_header -Range"],
+      [pages, "request_header -If-Match"],
+      [pages, "request_header -If-Unmodified-Since"],
     ]) {
       expect(route.indexOf(refusal), refusal).toBeGreaterThan(-1);
       expect(route.indexOf(refusal), refusal).toBeLessThan(
