@@ -12,11 +12,11 @@ if (!origin)
   );
 
 /** Reads a response without decoding it, which `fetch` would do silently. */
-function read(path, encoding) {
+function read(path, encoding, headers = {}) {
   return new Promise((resolve, reject) => {
     request(
       new URL(path, origin),
-      { headers: { "Accept-Encoding": encoding } },
+      { headers: { "Accept-Encoding": encoding, ...headers } },
       (response) => {
         const chunks = [];
         response.on("data", (chunk) => chunks.push(chunk));
@@ -81,6 +81,17 @@ for (const path of assets) {
   checked += 1;
 }
 assert.ok(checked > 0, "No built asset was large enough to compress");
+
+// A refusal of what one visitor asked for must not be kept for the others.
+for (const [headers, status] of [
+  [{ "If-Match": '"other"' }, 412],
+  [{ "If-Unmodified-Since": "Mon, 01 Jan 1990 00:00:00 GMT" }, 412],
+  [{ Range: "bytes=999999999-" }, 416],
+]) {
+  const refused = await read(script, "identity", headers);
+  assert.equal(refused.status, status);
+  assert.equal(refused.headers["cache-control"], undefined);
+}
 
 const missing = await read("/_next/static/chunks/missing-0000.js", "br");
 assert.equal(missing.status, 404);
